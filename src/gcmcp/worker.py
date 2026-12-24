@@ -795,7 +795,7 @@ class GCmcpWorker:
 
     def execute_task(self, row: dict[str, Any]) -> None:
         task = TaskSpec.from_row(row, default_timeout=self.task_timeout)
-        mutex_key = db.resolve_mutex_key(task.cwd, task.project_root)
+        mutex_key: str | None = row.get("_mutex_key") if isinstance(row.get("_mutex_key"), str) else None
         is_read_only = db.is_read_only_task(row)
         locked_session_key = (task.runner, task.session_id) if task.session_id else None
 
@@ -847,6 +847,8 @@ class GCmcpWorker:
                     pass
 
         try:
+            if mutex_key is None:
+                mutex_key = db.resolve_mutex_key(task.cwd, task.project_root)
             runner = self.registry.get(task.runner)
             if runner is None:
                 raise ValueError(f"Unknown runner: {task.runner!r}")
@@ -1277,14 +1279,15 @@ class GCmcpWorker:
 
             # 3. Release in-memory project RW lock, session lock & active tracking inside innermost guard.
             with self._lock:
-                if is_read_only:
-                    remaining = self._busy_read_counts.get(mutex_key, 0) - 1
-                    if remaining <= 0:
-                        self._busy_read_counts.pop(mutex_key, None)
+                if mutex_key is not None:
+                    if is_read_only:
+                        remaining = self._busy_read_counts.get(mutex_key, 0) - 1
+                        if remaining <= 0:
+                            self._busy_read_counts.pop(mutex_key, None)
+                        else:
+                            self._busy_read_counts[mutex_key] = remaining
                     else:
-                        self._busy_read_counts[mutex_key] = remaining
-                else:
-                    self._busy_write_cwds.discard(mutex_key)
+                        self._busy_write_cwds.discard(mutex_key)
                 if locked_session_key is not None:
                     self._busy_sessions.discard(locked_session_key)
                 self._active_cancel_events.pop(task.task_id, None)
@@ -1348,23 +1351,59 @@ class GCmcpWorker:
             if row is None:
                 break
 
-            runner_obj = self.registry.get(str(row["runner"]))
-            is_shell_pool = runner_obj is not None and runner_obj.pool_type == "shell"
-            is_ro = db.is_read_only_task(row)
-            mutex_key = db.resolve_mutex_key(row["cwd"], row["project_root"])
+            mutex_key: str | None = None
+            lock_acquired = False
+            is_ro = False
             row_sid = row.get("session_id")
-            with self._lock:
-                if is_ro:
-                    self._busy_read_counts[mutex_key] = self._busy_read_counts.get(mutex_key, 0) + 1
-                else:
-                    self._busy_write_cwds.add(mutex_key)
-                if row_sid:
-                    self._busy_sessions.add((str(row["runner"]), str(row_sid)))
+            session_key = (str(row["runner"]), str(row_sid)) if row_sid else None
+            try:
+                runner_obj = self.registry.get(str(row["runner"]))
+                is_shell_pool = runner_obj is not None and runner_obj.pool_type == "shell"
+                is_ro = db.is_read_only_task(row)
+                claimed_mk = row.get("_mutex_key")
+                mutex_key = claimed_mk if isinstance(claimed_mk, str) else db.resolve_mutex_key(row["cwd"], row["project_root"])
+                row["_mutex_key"] = mutex_key
+                with self._lock:
+                    if is_ro:
+                        self._busy_read_counts[mutex_key] = self._busy_read_counts.get(mutex_key, 0) + 1
+                    else:
+                        self._busy_write_cwds.add(mutex_key)
+                    if session_key is not None:
+                        self._busy_sessions.add(session_key)
+                    lock_acquired = True
 
-            fut = executor.submit(self.execute_task, row)
-            target_pool = self._active_shell_futures if is_shell_pool else self._active_agent_futures
-            with self._lock:
-                target_pool.add(fut)
+                fut = executor.submit(self.execute_task, row)
+                target_pool = self._active_shell_futures if is_shell_pool else self._active_agent_futures
+                with self._lock:
+                    target_pool.add(fut)
+            except Exception as exc:
+                logger.error("Failed dispatching claimed task %s: %s", row.get("id"), exc)
+                self._commit_terminal_with_retry(
+                    {
+                        "task_id": str(row["id"]),
+                        "status": "failed",
+                        "exit_code": -1,
+                        "summary": f"Worker dispatch error: {exc}"[:4000],
+                        "failure_class": "runtime_error",
+                    }
+                )
+                if lock_acquired:
+                    with self._lock:
+                        if mutex_key is not None:
+                            if is_ro:
+                                rem = self._busy_read_counts.get(mutex_key, 0) - 1
+                                if rem <= 0:
+                                    self._busy_read_counts.pop(mutex_key, None)
+                                else:
+                                    self._busy_read_counts[mutex_key] = rem
+                            else:
+                                self._busy_write_cwds.discard(mutex_key)
+                        if session_key is not None:
+                            self._busy_sessions.discard(session_key)
+                watcher = self._watcher
+                if watcher is not None:
+                    watcher.notify_internal()
+                continue
 
             def _on_done(done_fut: Future[None], pool: set[Future[None]] = target_pool) -> None:
                 with self._lock:

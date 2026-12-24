@@ -214,7 +214,8 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
                         FROM tasks
                         WHERE session_id = ?
                           AND started_at IS NOT NULL
-                          AND status IN ('done', 'failed', 'cancelled');
+                          AND status IN ('done', 'failed', 'cancelled')
+                          AND COALESCE(failure_class, '') NOT IN ('protocol_error', 'crash_recovery', 'io_error');
                         """,
                         (sid,),
                     ).fetchall()
@@ -666,6 +667,7 @@ def claim_next_task(
             ).fetchall()
 
             chosen: sqlite3.Row | None = None
+            chosen_proj_key: str | None = None
             writer_waiting_projects: set[str] = set()
             for cand in pending_rows:
                 proj_key = config.path_comparison_key(cand["project_root"])
@@ -680,6 +682,7 @@ def claim_next_task(
                         continue
                     if proj_key not in write_busy and proj_key not in writer_waiting_projects:
                         chosen = cand
+                        chosen_proj_key = proj_key
                         break
                 else:
                     if (
@@ -690,6 +693,7 @@ def claim_next_task(
                         and proj_key not in writer_waiting_projects
                     ):
                         chosen = cand
+                        chosen_proj_key = proj_key
                         break
                     writer_waiting_projects.add(proj_key)
 
@@ -708,7 +712,10 @@ def claim_next_task(
             )
             claimed_row = conn.execute("SELECT * FROM tasks WHERE id = ?;", (chosen["id"],)).fetchone()
             conn.execute("COMMIT;")
-            return _row_to_dict(claimed_row)
+            claimed_dict = _row_to_dict(claimed_row)
+            if claimed_dict is not None and chosen_proj_key is not None:
+                claimed_dict["_mutex_key"] = chosen_proj_key
+            return claimed_dict
         except Exception:
             conn.execute("ROLLBACK;")
             raise

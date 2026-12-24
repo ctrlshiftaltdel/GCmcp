@@ -834,3 +834,133 @@ def test_r4_p1_3_pathconf_failure_or_exception_fails_closed(tmp_path: Path, monk
     assert config.detect_path_case_sensitivity(proj) is None
     with pytest.raises(RuntimeError, match="case sensitivity"):
         config.paths_overlap(proj, root / "other_proj")
+
+
+def test_r5_p1_1_migration_ignores_untrusted_failure_classes(tmp_path: Path) -> None:
+    """R5 P1-1: Phase 1 migration MUST treat crash_recovery / io_error / protocol_error-only history as 'unknown'."""
+    bus_dir = tmp_path / "legacy_bus_r5"
+    bus_dir.mkdir()
+    proj = str(tmp_path / "proj")
+    db_file = db.get_db_path(bus_dir)
+
+    sids = {
+        "crash_recovery": str(uuid.uuid4()),
+        "io_error": str(uuid.uuid4()),
+        "protocol_error": str(uuid.uuid4()),
+    }
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        f"""
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            runner TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            project_root TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'workspace',
+            approval_mode TEXT NOT NULL DEFAULT 'default',
+            model TEXT,
+            effort TEXT,
+            group_id TEXT,
+            parent_task_id TEXT,
+            session_id TEXT,
+            client_request_id TEXT,
+            read_only INTEGER NOT NULL DEFAULT 0,
+            read_only_downgraded INTEGER NOT NULL DEFAULT 0,
+            read_only_reason TEXT,
+            write_policy TEXT NOT NULL DEFAULT '',
+            effective_write_policy TEXT,
+            timeout_seconds INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending',
+            cancel_requested INTEGER NOT NULL DEFAULT 0,
+            worker_pid INTEGER,
+            child_pgid INTEGER,
+            exit_code INTEGER,
+            failure_class TEXT,
+            live_activity TEXT,
+            summary TEXT,
+            git_diff_stat TEXT,
+            token_usage_json TEXT,
+            denied_actions_json TEXT,
+            log_path TEXT,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT
+        );
+        CREATE TABLE session_bindings (
+            session_id TEXT PRIMARY KEY,
+            runner TEXT NOT NULL,
+            project_root TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO tasks (id, runner, prompt, cwd, project_root, mode, write_policy, session_id, effective_write_policy, status, failure_class, created_at, started_at)
+        VALUES
+            ('task_1700000000_00000501', 'codex', 'a', '{proj}', '{proj}', 'workspace', '', '{sids["crash_recovery"]}', 'workspace', 'failed', 'crash_recovery', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00'),
+            ('task_1700000000_00000502', 'codex', 'b', '{proj}', '{proj}', 'workspace', '', '{sids["io_error"]}', 'workspace', 'failed', 'io_error', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00'),
+            ('task_1700000000_00000503', 'codex', 'c', '{proj}', '{proj}', 'workspace', '', '{sids["protocol_error"]}', 'workspace', 'failed', 'protocol_error', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00');
+        INSERT INTO session_bindings (session_id, runner, project_root, created_at)
+        VALUES
+            ('{sids["crash_recovery"]}', 'codex', '{proj}', '2026-01-01T00:00:00+00:00'),
+            ('{sids["io_error"]}', 'codex', '{proj}', '2026-01-01T00:00:00+00:00'),
+            ('{sids["protocol_error"]}', 'codex', '{proj}', '2026-01-01T00:00:00+00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db.init_db(bus_dir)
+    for fc, sid in sids.items():
+        with pytest.raises(ValueError, match="unknown/ambiguous policy_domain"):
+            db.validate_session_binding(sid, "codex", proj, policy_domain="restricted", bus_dir=bus_dir)
+
+
+def test_r5_p1_2_path_probe_failure_after_claim_never_strands_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 P1-2: If case-sensitivity detection fails after claim, execute_task and _poll_and_dispatch MUST commit failed terminal state."""
+    proj, bus_dir, _, _ = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    db.init_db(bus_dir)
+
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner()]),
+    )
+
+    # 1. Direct execute_task when _mutex_key is absent and case-sensitivity fails -> failed, NOT stuck in running!
+    t1, _ = db.enqueue_task(runner="shell", prompt="echo hi", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed1 = db.claim_next_task(allowed_runners=["shell"], bus_dir=bus_dir)
+    assert claimed1 is not None
+    claimed1.pop("_mutex_key", None)
+
+    monkeypatch.setattr(config, "detect_path_case_sensitivity", lambda _p: None)
+    w.execute_task(claimed1)
+    row1 = db.get_task(t1["id"], bus_dir=bus_dir)
+    assert row1 is not None
+    assert row1["status"] == "failed"
+    assert row1["failure_class"] == "runtime_error"
+
+    # 2. _poll_and_dispatch if post-claim dispatch fails -> commits failed terminal state & releases locks!
+    monkeypatch.undo()
+    t2, _ = db.enqueue_task(runner="shell", prompt="echo hi2", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+
+    class _BoomExecutor:
+        def submit(self, *_args, **_kwargs):
+            raise RuntimeError("simulated executor failure")
+
+    dispatched = w._poll_and_dispatch(_BoomExecutor())  # type: ignore[arg-type]
+    assert dispatched == 0
+    row2 = db.get_task(t2["id"], bus_dir=bus_dir)
+    assert row2 is not None
+    assert row2["status"] == "failed"
+    assert row2["failure_class"] == "runtime_error"
+    assert w._busy_write_cwds == set()
+    assert w._busy_read_counts == {}
+
