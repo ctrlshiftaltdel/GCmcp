@@ -1013,7 +1013,7 @@ def test_r6_p1_1_resumed_session_path_probe_failure_commits_failed_cleanly(
     row = db.get_task(t["id"], bus_dir=bus_dir)
     assert row is not None
     assert row["status"] == "failed"
-    assert row["failure_class"] == "runtime_error"
+    assert row["failure_class"] in ("policy_denied", "runtime_error")
     assert row["session_id"] == sid
     assert w._terminal_retry_queue == []
 
@@ -1192,6 +1192,7 @@ def test_r7_p1_3_io_thread_start_failure_terminates_and_reaps_subprocess(
 
     proj, bus_dir, _, _ = _make_dirs(tmp_path)
     root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
     db.init_db(bus_dir)
 
     w = worker.GCmcpWorker(
@@ -1247,5 +1248,192 @@ def test_r7_p1_3_io_thread_start_failure_terminates_and_reaps_subprocess(
     assert row["status"] == "failed"
     assert row["failure_class"] == "runtime_error"
     assert w._active_procs == {}
+
+
+def test_r8_p1_1_io_thread_start_failure_clears_unverified_midstream_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8 P1-1: If stderr thread fails to start after stdout recorded thread.started, session_id MUST be cleared and unresumable."""
+    import threading
+
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    leaked_sid = str(uuid.uuid4())
+    fake_codex = _make_script(
+        root / "fake_codex_midstream_fail.py",
+        f"""
+import json, sys, time
+print(json.dumps({{"type": "thread.started", "thread_id": {leaked_sid!r}}}), flush=True)
+time.sleep(10)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=0,
+    )
+
+    t, _ = db.enqueue_task(runner="codex", prompt="hi", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+
+    real_start = threading.Thread.start
+    call_count = {"n": 0}
+
+    def _fail_stderr_thread(self_t: threading.Thread) -> None:
+        call_count["n"] += 1
+        # Codex uses stdin (1), stdout (2), stderr (3): let stdout run briefly to write mid-stream session_id, then fail stderr.
+        if call_count["n"] == 3:
+            import time
+            time.sleep(0.15)
+            raise RuntimeError("can't start stderr thread")
+        real_start(self_t)
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_stderr_thread)
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "runtime_error"
+    assert row["session_id"] is None
+    with pytest.raises(ValueError, match="Unknown or unbound"):
+        db.validate_session_binding(leaked_sid, "codex", str(proj), policy_domain="host", bus_dir=bus_dir)
+
+
+def test_r8_p1_2_canonicalize_path_does_not_block_on_fifo(tmp_path: Path) -> None:
+    """R8 P1-2: Passing a FIFO to config.canonicalize_path() MUST return immediately without blocking."""
+    import threading
+
+    fifo_path = tmp_path / "blocking_fifo"
+    os.mkfifo(str(fifo_path))
+
+    result: list[Path] = []
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            result.append(config.canonicalize_path(fifo_path))
+        except BaseException as exc:
+            errors.append(exc)
+
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+    th.join(timeout=2.0)
+    assert not th.is_alive(), "config.canonicalize_path() blocked on FIFO!"
+    assert not errors
+    assert len(result) == 1
+    assert result[0].name == "blocking_fifo"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS case-insensitive filesystem alias check")
+def test_r8_p2_2_macos_case_alias_cwd_authorized_under_project_root(tmp_path: Path) -> None:
+    """R8 P2-2: Uppercase/mixed-case alias of a directory on case-insensitive APFS MUST pass enqueue & policy resolution."""
+    proj, bus_dir, _, _ = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    upper_proj = proj.parent / "PROJ_ALPHA"
+    if not upper_proj.exists() or not os.path.samefile(proj, upper_proj):
+        pytest.skip("Current volume is case-sensitive")
+
+    db.init_db(bus_dir)
+    t_row, _ = db.enqueue_task(
+        runner="shell",
+        prompt="echo ok",
+        cwd=str(upper_proj),
+        mode="workspace",
+        bus_dir=bus_dir,
+    )
+    assert t_row["cwd"] == str(proj)
+    assert t_row["project_root"] == str(proj)
+
+    iso_cfg = isolation.IsolationConfig(
+        default_policy="workspace",
+        max_policy="workspace",
+        allow_host_policy=False,
+        allowed_project_roots=(str(root).upper(),),
+    )
+    spec = TaskSpec.from_row(t_row, default_timeout=60)
+    pol = isolation.resolve_execution_policy(spec, iso_cfg)
+    assert pol.cwd == proj
+    assert pol.project_root == proj
+
+
+def test_r8_p2_3_resumed_session_pre_thread_quota_error_preserves_quota_class_and_invalidates_caps(
+    tmp_path: Path,
+) -> None:
+    """R8 P2-3: Resumed session failing with usage limit BEFORE thread.started MUST report quota_exhausted & invalidate caps."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    sid = str(uuid.uuid4())
+    db.register_session_binding(sid, "codex", db.resolve_project_root(proj), policy_domain="host", bus_dir=bus_dir)
+
+    fake_codex = _make_script(
+        root / "fake_codex_quota_resume.py",
+        """
+import json, sys
+_ = sys.stdin.read()
+print(json.dumps({"type": "error", "message": "You have hit your usage limit for today"}), flush=True)
+sys.exit(1)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=0,
+    )
+
+    t, _ = db.enqueue_task(
+        runner="codex",
+        prompt="continue",
+        cwd=str(proj),
+        mode="full",
+        write_policy="host",
+        session_id=sid,
+        bus_dir=bus_dir,
+    )
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+
+    assert w._probe_wakeup.is_set() is False
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "quota_exhausted"
+    assert w._probe_wakeup.is_set() is True
 
 

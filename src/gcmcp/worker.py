@@ -811,6 +811,7 @@ class GCmcpWorker:
         summary = ""
         session_id: str | None = task.session_id
         clear_session_id = False
+        new_session_confirmed = False
         git_diff_stat: str | None = None
         token_usage: dict[str, int] | None = None
         denied_actions: list[str] = []
@@ -1183,8 +1184,12 @@ class GCmcpWorker:
                 resume_session_mismatch = bool(
                     task.session_id
                     and (
-                        (parsed.terminal_state is not None and parsed.session_id != task.session_id)
-                        or (parsed.session_id is not None and parsed.session_id != task.session_id)
+                        (parsed.session_id is not None and parsed.session_id != task.session_id)
+                        or (
+                            proc_rc == 0
+                            and parsed.terminal_state == "completed"
+                            and parsed.session_id != task.session_id
+                        )
                     )
                 )
                 protocol_failed = (not parsed.protocol_valid) or (parsed.terminal_state in ("failed", "incomplete"))
@@ -1194,6 +1199,8 @@ class GCmcpWorker:
                         clear_session_id = True
                 else:
                     session_id = parsed.session_id or session_id
+                    if task.session_id is None and session_id:
+                        new_session_confirmed = True
                 token_usage = parsed.token_usage
                 denied_actions = parsed.denied_actions
                 if cancelled:
@@ -1294,12 +1301,17 @@ class GCmcpWorker:
                 isolation.cleanup_private_task_tmp(self.config.bus_dir, task.task_id, task_tmp_identity)
 
             # 2. P0-3 STRICT ORDER: Commit terminal DB state BEFORE releasing mutex & waking main loop.
+            # Never leave an unverified mid-stream session_id on a newly created task that exited abnormally.
+            if task.session_id is None and not new_session_confirmed:
+                session_id = None
+                clear_session_id = True
             # Only write a new session_bindings row for newly established sessions (resumed sessions are already bound).
             should_record_binding = bool(
                 task.session_id is None
+                and new_session_confirmed
                 and session_id
                 and not clear_session_id
-                and failure_class not in ("protocol_error", "io_error", "policy_denied", "validation_error", "crash_recovery")
+                and failure_class not in ("protocol_error", "io_error", "policy_denied", "validation_error", "crash_recovery", "runtime_error")
             )
             self._commit_terminal_with_retry(
                 {

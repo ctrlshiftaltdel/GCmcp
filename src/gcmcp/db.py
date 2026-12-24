@@ -219,7 +219,7 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
                         WHERE session_id = ?
                           AND started_at IS NOT NULL
                           AND status IN ('done', 'failed', 'cancelled')
-                          AND COALESCE(failure_class, '') NOT IN ('protocol_error', 'crash_recovery', 'io_error');
+                          AND COALESCE(failure_class, '') NOT IN ('protocol_error', 'crash_recovery', 'io_error', 'runtime_error', 'policy_denied', 'validation_error');
                         """,
                         (sid,),
                     ).fetchall()
@@ -402,7 +402,7 @@ def _validate_session_binding_conn(
             WHERE session_id = ?
               AND started_at IS NOT NULL
               AND status IN ('done', 'failed', 'cancelled')
-              AND COALESCE(failure_class, '') NOT IN ('protocol_error', 'crash_recovery', 'io_error');
+              AND COALESCE(failure_class, '') NOT IN ('protocol_error', 'crash_recovery', 'io_error', 'runtime_error', 'policy_denied', 'validation_error');
             """,
             (session_id,),
         ).fetchall()
@@ -514,7 +514,7 @@ def enqueue_task(
     """
     resolved_bus = get_bus_dir(bus_dir)
     _ensure_db_initialized(resolved_bus)
-    canonical_cwd = os.path.realpath(os.path.expanduser(cwd))
+    canonical_cwd = str(config.canonicalize_path(cwd))
     project_root = resolve_project_root(canonical_cwd)
 
     req_id = client_request_id.strip() if isinstance(client_request_id, str) and client_request_id.strip() else None

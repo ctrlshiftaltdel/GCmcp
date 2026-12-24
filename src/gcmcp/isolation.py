@@ -11,7 +11,7 @@ import stat
 import sys
 from typing import Any
 
-from gcmcp import db
+from gcmcp import config as cfg_mod, db
 from gcmcp.runners.base import (
     ApprovalMode,
     ExecutionMode,
@@ -45,7 +45,7 @@ def _parse_path_list(raw: str | None) -> tuple[str, ...]:
         cleaned = entry.strip()
         if not cleaned:
             continue
-        roots.append(os.path.realpath(os.path.expanduser(cleaned)))
+        roots.append(str(cfg_mod.canonicalize_path(cleaned)))
     return tuple(dict.fromkeys(roots))
 
 
@@ -92,7 +92,7 @@ def _broad_forbidden_roots() -> set[Path]:
 
 def is_overly_broad_root(path: str | Path) -> bool:
     try:
-        resolved = Path(os.path.realpath(str(path)))
+        resolved = cfg_mod.canonicalize_path(path)
     except OSError:
         return True
     return resolved in _broad_forbidden_roots()
@@ -100,9 +100,9 @@ def is_overly_broad_root(path: str | Path) -> bool:
 
 def _is_within_root(target: Path, root: Path) -> bool:
     try:
-        t = Path(os.path.realpath(str(target)))
-        r = Path(os.path.realpath(str(root)))
-    except OSError:
+        t = Path(cfg_mod.path_comparison_key(target))
+        r = Path(cfg_mod.path_comparison_key(root))
+    except (OSError, RuntimeError):
         return False
     return t == r or r in t.parents
 
@@ -294,11 +294,11 @@ def resolve_execution_policy(
     """
     validate_config(config)
 
-    canonical_root = Path(os.path.realpath(task.project_root))
+    canonical_root = cfg_mod.canonicalize_path(task.project_root)
     if not canonical_root.is_dir():
         raise IsolationError(f"Project root does not exist: {task.project_root}")
 
-    canonical_cwd = Path(os.path.realpath(task.cwd))
+    canonical_cwd = cfg_mod.canonicalize_path(task.cwd)
     if not canonical_cwd.is_dir():
         raise IsolationError(f"Working directory does not exist: {task.cwd}")
     if not _is_within_root(canonical_cwd, canonical_root):

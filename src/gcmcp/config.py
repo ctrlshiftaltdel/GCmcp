@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from typing import Any
@@ -168,7 +169,7 @@ def is_path_case_sensitive(path: str | Path) -> bool:
 
 
 def canonicalize_path(path: str | Path) -> Path:
-    """Resolve symlinks AND recover exact kernel on-disk case on macOS (APFS/HFS+ case-insensitive aliases)."""
+    """Resolve symlinks AND recover exact kernel on-disk case on macOS without blocking on special files."""
     resolved = Path(os.path.realpath(os.path.expanduser(str(path))))
     if sys.platform != "darwin":
         return resolved
@@ -176,13 +177,27 @@ def canonicalize_path(path: str | Path) -> Path:
 
     cur = resolved
     tail_parts: list[str] = []
-    while not cur.exists() and cur.parent != cur:
+    while cur.parent != cur:
+        try:
+            st = os.lstat(str(cur))
+        except OSError:
+            tail_parts.append(cur.name)
+            cur = cur.parent
+            continue
+        if stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode):
+            break
+        # Never open FIFOs, sockets, or device nodes (would block or have side effects).
         tail_parts.append(cur.name)
         cur = cur.parent
-    if cur.exists():
+    try:
+        st = os.lstat(str(cur))
+    except OSError:
+        st = None
+    if st is not None and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
         fd: int | None = None
+        open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
-            fd = os.open(str(cur), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            fd = os.open(str(cur), open_flags)
             raw = fcntl.fcntl(fd, _DARWIN_F_GETPATH, b"\x00" * 1024)
             kernel_path = raw.split(b"\x00", 1)[0].decode("utf-8", errors="surrogateescape")
             if kernel_path:
