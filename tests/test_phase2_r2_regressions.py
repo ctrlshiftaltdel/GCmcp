@@ -2114,5 +2114,66 @@ sys.exit(0)
     assert row["failure_class"] == "ok"
 
 
+def test_r14_p2_1_session_mismatch_beats_broken_pipe_and_quota_error(tmp_path: Path) -> None:
+    """R14 P2-1: Confirmed session_id mismatch MUST classify as protocol_error even on stdin BrokenPipeError."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    sid_a = str(uuid.uuid4())
+    sid_b = str(uuid.uuid4())
+    db.register_session_binding(sid_a, "codex", db.resolve_project_root(proj), policy_domain="host", bus_dir=bus_dir)
+
+    fake_codex = _make_script(
+        root / "fake_codex_mismatch_broken_pipe.py",
+        f"""
+import json, sys
+sys.stdin.close()
+print(json.dumps({{"type": "thread.started", "thread_id": {sid_b!r}}}), flush=True)
+print(json.dumps({{"type": "error", "message": "quota exceeded"}}), flush=True)
+sys.exit(1)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=1,
+        startup_retry_delay=0.01,
+    )
+    t, _ = db.enqueue_task(
+        runner="codex",
+        prompt="Z" * (256 * 1024),
+        cwd=str(proj),
+        mode="full",
+        write_policy="host",
+        session_id=sid_a,
+        bus_dir=bus_dir,
+    )
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "protocol_error"
+    assert w._probe_wakeup.is_set() is False
+
+
+
 
 

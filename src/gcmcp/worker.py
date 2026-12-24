@@ -1269,6 +1269,15 @@ class GCmcpWorker:
                     failure_class = "timeout"
                     note = "Task timed out or stalled."
                     summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
+                elif resume_session_mismatch:
+                    status = "failed"
+                    exit_code = proc_rc if proc_rc not in (None, 0) else -4
+                    failure_class = "protocol_error"
+                    note = (
+                        f"Resume session_id mismatch: requested {task.session_id!r}, "
+                        f"runner emitted {parsed.session_id!r}."
+                    )
+                    summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
                 elif io_incomplete:
                     status = "failed"
                     exit_code = proc_rc if proc_rc not in (None, 0) else -6
@@ -1292,15 +1301,6 @@ class GCmcpWorker:
                             else "Subprocess stream pump did not drain before timeout."
                         )
                         summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
-                elif resume_session_mismatch:
-                    status = "failed"
-                    exit_code = proc_rc if proc_rc not in (None, 0) else -4
-                    failure_class = "protocol_error"
-                    note = (
-                        f"Resume session_id mismatch: requested {task.session_id!r}, "
-                        f"runner emitted {parsed.session_id!r}."
-                    )
-                    summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
                 elif proc_rc == 0 and not protocol_failed:
                     status = "done"
                     exit_code = 0
