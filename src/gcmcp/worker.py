@@ -426,20 +426,21 @@ def _collect_git_diff_stat(
 
 
 def _iter_bounded_lines_bytes(pipe: IO[bytes], max_bytes: int = MAX_STREAM_LINE_BYTES) -> Iterator[str]:
-    """Yield newline-delimited UTF-8 lines capped strictly at `max_bytes` raw bytes without buffering OOM."""
+    """Yield newline-delimited UTF-8 lines capped strictly at `max_bytes` raw bytes without EOF boundary false positives."""
     while True:
-        raw = pipe.readline(max_bytes)
+        raw = pipe.readline(max_bytes + 1)
         if not raw:
             break
-        if len(raw) < max_bytes or raw.endswith(b"\n"):
+        if len(raw) <= max_bytes:
             yield raw.decode("utf-8", errors="replace")
             continue
         prefix = raw[:4096].decode("utf-8", errors="replace")
         truncated = prefix + "...[line truncated: exceeded stream line limit]...\n"
-        while True:
-            discard = pipe.readline(65536)
-            if not discard or discard.endswith(b"\n"):
-                break
+        if not raw.endswith(b"\n"):
+            while True:
+                discard = pipe.readline(65536)
+                if not discard or discard.endswith(b"\n"):
+                    break
         yield truncated
 
 
@@ -472,6 +473,7 @@ class _AttemptContext:
     last_out_mono: float = field(default_factory=time.monotonic)
     last_activity_write_mono: float = 0.0
     root_idle_since: float | None = None
+    io_error: str | None = None
 
 
 def send_notification(title: str, message: str) -> None:
@@ -642,6 +644,7 @@ class GCmcpWorker:
         fallback["exit_code"] = -4
         fallback["failure_class"] = "protocol_error"
         fallback["session_id"] = None
+        fallback["clear_session_id"] = True
         fallback["summary"] = f"Session binding conflict: {exc}"[:4000]
         return fallback
 
@@ -779,6 +782,7 @@ class GCmcpWorker:
         exit_code: int | None = None
         summary = ""
         session_id: str | None = task.session_id
+        clear_session_id = False
         git_diff_stat: str | None = None
         token_usage: dict[str, int] | None = None
         denied_actions: list[str] = []
@@ -894,16 +898,27 @@ class GCmcpWorker:
                 idle_timed_out = False
                 root_idle_timed_out = False
                 io_incomplete = False
+                io_error_detail: str | None = None
+                clear_session_id = False
                 proc_rc: int | None = None
 
-                def _feed_stdin(pipe: IO[bytes] | None, payload: bytes) -> None:
+                def _feed_stdin(pipe: IO[bytes] | None, payload: bytes, ctx: _AttemptContext) -> None:
                     if pipe is None:
                         return
                     try:
-                        pipe.write(payload)
+                        view = memoryview(payload)
+                        total = 0
+                        while total < len(payload):
+                            written = pipe.write(view[total:])
+                            if written is None or written <= 0:
+                                with ctx.state_lock:
+                                    ctx.io_error = ctx.io_error or "stdin short write (0 bytes)"
+                                break
+                            total += written
                         pipe.flush()
-                    except (BrokenPipeError, OSError):
-                        pass
+                    except (BrokenPipeError, OSError) as exc:
+                        with ctx.state_lock:
+                            ctx.io_error = ctx.io_error or f"stdin write error: {exc}"
                     finally:
                         try:
                             pipe.close()
@@ -968,6 +983,9 @@ class GCmcpWorker:
                                     )
                                 except Exception:
                                     pass
+                    except Exception as exc:
+                        with ctx.state_lock:
+                            ctx.io_error = ctx.io_error or f"{stream_name} pump error: {exc}"
                     finally:
                         try:
                             pipe.close()
@@ -981,6 +999,7 @@ class GCmcpWorker:
                     idle_timed_out = False
                     root_idle_timed_out = False
                     io_incomplete = False
+                    io_error_detail = None
                     use_stdin = built.stdin_data is not None
 
                     # Atomic pre-launch shutdown/cancel check + active proc registration (P0-7).
@@ -1016,7 +1035,7 @@ class GCmcpWorker:
                     if use_stdin and built.stdin_data is not None:
                         t_in = threading.Thread(
                             target=_feed_stdin,
-                            args=(proc.stdin, built.stdin_data.encode("utf-8")),
+                            args=(proc.stdin, built.stdin_data.encode("utf-8"), ctx),
                             daemon=True,
                         )
                         t_in.start()
@@ -1072,10 +1091,14 @@ class GCmcpWorker:
                         t_in.join(timeout=join_timeout)
                     t_out.join(timeout=join_timeout)
                     t_err.join(timeout=join_timeout)
+                    with ctx.state_lock:
+                        io_error_detail = ctx.io_error
+                        stderr_tail_text = "".join(ctx.stderr_tail_chunks)
                     io_incomplete = (
                         t_out.is_alive()
                         or t_err.is_alive()
                         or (t_in is not None and t_in.is_alive())
+                        or (io_error_detail is not None)
                     )
                     proc_rc = proc.returncode
                     with ctx.parser_lock:
@@ -1084,8 +1107,6 @@ class GCmcpWorker:
                             aux_files=built.aux_files,
                             prefer_error=(proc_rc != 0),
                         )
-                    with ctx.state_lock:
-                        stderr_tail_text = "".join(ctx.stderr_tail_chunks)
                     classification = runner.classify_failure(
                         exit_code=proc_rc,
                         parsed=parsed,
@@ -1125,11 +1146,15 @@ class GCmcpWorker:
                         or (parsed.session_id is not None and parsed.session_id != task.session_id)
                     )
                 )
-                if not resume_session_mismatch:
+                protocol_failed = (not parsed.protocol_valid) or (parsed.terminal_state in ("failed", "incomplete"))
+                if io_incomplete or resume_session_mismatch or protocol_failed:
+                    if task.session_id is None:
+                        session_id = None
+                        clear_session_id = True
+                else:
                     session_id = parsed.session_id or session_id
                 token_usage = parsed.token_usage
                 denied_actions = parsed.denied_actions
-                protocol_failed = (not parsed.protocol_valid) or (parsed.terminal_state in ("failed", "incomplete"))
                 if cancelled:
                     status = "cancelled"
                     exit_code = proc_rc if proc_rc is not None else -15
@@ -1146,7 +1171,11 @@ class GCmcpWorker:
                     status = "failed"
                     exit_code = proc_rc if proc_rc not in (None, 0) else -6
                     failure_class = "io_error"
-                    note = "Subprocess stream pump did not drain before timeout."
+                    note = (
+                        f"Subprocess I/O stream error ({io_error_detail})."
+                        if io_error_detail
+                        else "Subprocess stream pump did not drain before timeout."
+                    )
                     summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
                 elif resume_session_mismatch:
                     status = "failed"
@@ -1231,6 +1260,7 @@ class GCmcpWorker:
                     "exit_code": exit_code,
                     "summary": summary[:4000],
                     "session_id": session_id,
+                    "clear_session_id": clear_session_id,
                     "git_diff_stat": git_diff_stat,
                     "token_usage": token_usage,
                     "denied_actions": denied_actions or None,

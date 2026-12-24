@@ -288,10 +288,10 @@ def test_p1_4_legacy_phase1_session_bindings_migration_backfill_and_fail_closed(
             project_root TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
-        INSERT INTO tasks (id, runner, prompt, cwd, project_root, session_id, effective_write_policy, status, created_at)
+        INSERT INTO tasks (id, runner, prompt, cwd, project_root, session_id, effective_write_policy, status, created_at, started_at)
         VALUES
-            ('task_1700000000_00000101', 'agy', 'h', '{proj}', '{proj}', '{sid_host}', 'host', 'done', '2026-01-01T00:00:00+00:00'),
-            ('task_1700000000_00000102', 'agy', 'r', '{proj}', '{proj}', '{sid_rest}', 'workspace', 'done', '2026-01-01T00:00:00+00:00');
+            ('task_1700000000_00000101', 'agy', 'h', '{proj}', '{proj}', '{sid_host}', 'host', 'done', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00'),
+            ('task_1700000000_00000102', 'agy', 'r', '{proj}', '{proj}', '{sid_rest}', 'workspace', 'done', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00');
         INSERT INTO session_bindings (session_id, runner, project_root, created_at)
         VALUES
             ('{sid_host}', 'agy', '{proj}', '2026-01-01T00:00:00+00:00'),

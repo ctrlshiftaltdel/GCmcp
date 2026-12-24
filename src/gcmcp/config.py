@@ -118,6 +118,65 @@ def is_network_filesystem(path: str | Path) -> tuple[bool, str | None]:
     return fstype in NETWORK_FS_TYPES, fstype
 
 
+_DARWIN_F_GETPATH = 50
+
+
+def canonicalize_path(path: str | Path) -> Path:
+    """Resolve symlinks AND recover exact kernel on-disk case on macOS (APFS/HFS+ case-insensitive aliases)."""
+    resolved = Path(os.path.realpath(os.path.expanduser(str(path))))
+    if sys.platform != "darwin":
+        return resolved
+    import fcntl
+
+    cur = resolved
+    tail_parts: list[str] = []
+    while not cur.exists() and cur.parent != cur:
+        tail_parts.append(cur.name)
+        cur = cur.parent
+    if cur.exists():
+        fd: int | None = None
+        try:
+            fd = os.open(str(cur), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            raw = fcntl.fcntl(fd, _DARWIN_F_GETPATH, b"\x00" * 1024)
+            kernel_path = raw.split(b"\x00", 1)[0].decode("utf-8", errors="surrogateescape")
+            if kernel_path:
+                cur = Path(kernel_path)
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    for part in reversed(tail_parts):
+        cur = cur / part
+    return cur
+
+
+def path_comparison_key(path: str | Path) -> str:
+    """Canonical path string normalized for case-insensitive filesystems (macOS/Windows)."""
+    canon = str(canonicalize_path(path))
+    if sys.platform in ("darwin", "win32"):
+        return canon.casefold()
+    return canon
+
+
+def paths_overlap(a: str | Path, b: str | Path) -> bool:
+    """Fail-closed overlap check (equal or ancestor/descendant), resilient to macOS case aliases."""
+    ca = canonicalize_path(a)
+    cb = canonicalize_path(b)
+    if ca.exists() and cb.exists():
+        try:
+            if os.path.samefile(ca, cb):
+                return True
+        except OSError:
+            pass
+    pa = Path(path_comparison_key(ca))
+    pb = Path(path_comparison_key(cb))
+    return pa == pb or pa in pb.parents or pb in pa.parents
+
+
 @dataclass(frozen=True)
 class WorkerConfig:
     bus_dir: Path

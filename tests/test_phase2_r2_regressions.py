@@ -1,0 +1,430 @@
+"""Regression tests for PR #1 Round-2 Codex blind-review findings (P0-1, P1-1..P1-5, P2-1..P2-4)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import subprocess
+import sys
+import uuid
+
+import pytest
+
+from gcmcp import config, db, isolation, worker
+from gcmcp.runners import RunnerRegistry
+from gcmcp.runners.base import (
+    BuiltCommand,
+    FailureClassification,
+    ParsedRunResult,
+    PoolType,
+    ResolvedExecutionPolicy,
+    RunnerCapabilities,
+    SandboxWriteSpec,
+    TaskSpec,
+)
+from gcmcp.runners.codex import CodexRunner, CodexStreamParser
+from gcmcp.runners.shell import ShellRunner, ShellStreamParser
+
+
+def _make_script(path: Path, body: str) -> Path:
+    path.write_text(f"#!/usr/bin/env python3\n{body}\n", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def _make_dirs(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    root = config.canonicalize_path(tmp_path)
+    proj = root / "proj_alpha"
+    bus_dir = root / "bus"
+    codex_src = root / "dot_codex"
+    codex_home_root = root / "codex_home_buckets"
+    for d in (proj, bus_dir, codex_src, codex_home_root):
+        d.mkdir(parents=True, exist_ok=True)
+    (codex_src / "auth.json").write_text('{"token": "secret"}\n', encoding="utf-8")
+    (codex_src / "config.toml").write_text('model = "gpt-6.3-astra"\n', encoding="utf-8")
+    return proj, bus_dir, codex_src, codex_home_root
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS case-insensitive filesystem alias check")
+def test_r2_p0_1_macos_case_alias_overlap_and_mutex_key(tmp_path: Path) -> None:
+    """R2 P0-1: Case aliases (PROJ_ALPHA vs proj_alpha) MUST be detected as overlapping and share the same mutex key & bucket."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    upper_proj = proj.parent / "PROJ_ALPHA"
+    if not upper_proj.exists() or not os.path.samefile(proj, upper_proj):
+        pytest.skip("Current volume is case-sensitive")
+
+    assert config.paths_overlap(proj, upper_proj) is True
+    assert config.paths_overlap(codex_src, codex_src.parent / "DOT_CODEX") is True
+    assert db.resolve_mutex_key(proj) == db.resolve_mutex_key(upper_proj)
+
+    # CodexRunner rejects uppercase alias of codex_source_dir as CODEX_HOME or project_root!
+    upper_src = codex_src.parent / "DOT_CODEX"
+    root = config.canonicalize_path(tmp_path)
+    iso_cfg = isolation.IsolationConfig(
+        default_policy="workspace",
+        max_policy="workspace",
+        allow_host_policy=False,
+        allowed_project_roots=(str(root),),
+    )
+    bad_runner = CodexRunner(
+        codex_bin="/usr/bin/true",
+        codex_home_root=upper_src,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    t = TaskSpec(
+        task_id="task_1700000000_00000201",
+        runner="codex",
+        prompt="hi",
+        cwd=str(proj),
+        project_root=str(proj),
+        mode="read_only",
+    )
+    pol = isolation.resolve_execution_policy(t, iso_cfg)
+    with pytest.raises(isolation.IsolationError, match="overlapping"):
+        bad_runner.build_command(t, pol, tmp_path)
+
+    # Bucket path for lower & upper alias of the same project MUST be identical!
+    good_runner = CodexRunner(
+        codex_bin="/usr/bin/true",
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    t_upper = TaskSpec(
+        task_id="task_1700000000_00000202",
+        runner="codex",
+        prompt="hi",
+        cwd=str(upper_proj),
+        project_root=str(upper_proj),
+        mode="read_only",
+    )
+    pol_upper = isolation.resolve_execution_policy(t_upper, iso_cfg)
+    assert good_runner._compute_bucket_path(pol) == good_runner._compute_bucket_path(pol_upper)
+
+
+def test_r2_p1_1_fsm_rejects_item_before_turn_and_error_after_completed() -> None:
+    """R2 P1-1: item.completed in INIT and error after turn.completed MUST both fail protocol validation."""
+    sid = str(uuid.uuid4())
+
+    # 1. item.completed in INIT injects nothing and marks protocol_valid=False
+    p1 = CodexStreamParser()
+    p1.feed_line(
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": "injected"}}) + "\n",
+        stream="stdout",
+    )
+    p1.feed_line(json.dumps({"type": "thread.started", "thread_id": sid}) + "\n", stream="stdout")
+    p1.feed_line(json.dumps({"type": "turn.started"}) + "\n", stream="stdout")
+    p1.feed_line(json.dumps({"type": "turn.completed"}) + "\n", stream="stdout")
+    r1 = p1.finalize(exit_code=0, aux_files={})
+    assert r1.protocol_valid is False
+    assert r1.terminal_state == "failed"
+
+    # 2. error event after turn.completed invalidates protocol
+    p2 = CodexStreamParser()
+    p2.feed_line(json.dumps({"type": "thread.started", "thread_id": sid}) + "\n", stream="stdout")
+    p2.feed_line(json.dumps({"type": "turn.started"}) + "\n", stream="stdout")
+    p2.feed_line(json.dumps({"type": "turn.completed"}) + "\n", stream="stdout")
+    p2.feed_line(json.dumps({"type": "error", "message": "late error"}) + "\n", stream="stdout")
+    r2 = p2.finalize(exit_code=0, aux_files={})
+    assert r2.protocol_valid is False
+    assert r2.terminal_state == "failed"
+
+
+def test_r2_p1_2_protocol_failure_does_not_persist_session_binding(tmp_path: Path) -> None:
+    """R2 P1-2: A new task that emits thread.started and then violates protocol MUST NOT leave session_id or session_bindings."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    leaked_sid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    fake_codex = _make_script(
+        root / "fake_codex_proto_fail.py",
+        f"""
+import json, sys
+_ = sys.stdin.read()
+print(json.dumps({{"type": "thread.started", "thread_id": {leaked_sid!r}}}), flush=True)
+print(json.dumps({{"type": "turn.started"}}), flush=True)
+# Truncate without turn.completed -> protocol_error!
+sys.exit(0)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=0,
+    )
+    t, _ = db.enqueue_task(runner="codex", prompt="truncate", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "protocol_error"
+    assert row["session_id"] is None
+    with pytest.raises(ValueError, match="Unknown or unbound"):
+        db.validate_session_binding(leaked_sid, "codex", str(proj), bus_dir=bus_dir)
+
+
+def test_r2_p1_3_lone_unicode_surrogate_does_not_wedge_running(tmp_path: Path) -> None:
+    """R2 P1-3: Lone UTF-16 surrogate \\ud800 in JSONL output is sanitized and commits cleanly without SQLite UnicodeEncodeError."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    fake_codex = _make_script(
+        root / "fake_codex_surrogate.py",
+        r"""
+import sys
+_ = sys.stdin.read()
+sys.stdout.write('{"type":"thread.started","thread_id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"}\n')
+sys.stdout.write('{"type":"turn.started"}\n')
+sys.stdout.write('{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"bad \\ud800 surrogate"}}\n')
+sys.stdout.write('{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\n')
+sys.stdout.flush()
+sys.exit(0)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=0,
+    )
+    t, _ = db.enqueue_task(runner="codex", prompt="surrogate", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "done"
+    assert "surrogate" in (row["summary"] or "")
+    assert w._terminal_retry_queue == []
+
+
+def test_r2_p1_4_migration_rejects_null_effective_policy_and_unstarted_tasks(tmp_path: Path) -> None:
+    """R2 P1-4: Migration treats tasks with NULL effective_write_policy or NULL started_at as 'unknown' (fail-closed)."""
+    bus_dir = tmp_path / "legacy_bus_r2"
+    bus_dir.mkdir()
+    proj = str(tmp_path / "proj")
+    db_file = db.get_db_path(bus_dir)
+
+    sid_null_eff = str(uuid.uuid4())
+    sid_unstarted = str(uuid.uuid4())
+    sid_mixed = str(uuid.uuid4())
+
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        f"""
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            runner TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            project_root TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'workspace',
+            approval_mode TEXT NOT NULL DEFAULT 'default',
+            model TEXT,
+            effort TEXT,
+            group_id TEXT,
+            parent_task_id TEXT,
+            session_id TEXT,
+            client_request_id TEXT,
+            read_only INTEGER NOT NULL DEFAULT 0,
+            read_only_downgraded INTEGER NOT NULL DEFAULT 0,
+            read_only_reason TEXT,
+            write_policy TEXT NOT NULL DEFAULT '',
+            effective_write_policy TEXT,
+            timeout_seconds INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending',
+            cancel_requested INTEGER NOT NULL DEFAULT 0,
+            worker_pid INTEGER,
+            child_pgid INTEGER,
+            exit_code INTEGER,
+            failure_class TEXT,
+            live_activity TEXT,
+            summary TEXT,
+            git_diff_stat TEXT,
+            token_usage_json TEXT,
+            denied_actions_json TEXT,
+            log_path TEXT,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT
+        );
+        CREATE TABLE session_bindings (
+            session_id TEXT PRIMARY KEY,
+            runner TEXT NOT NULL,
+            project_root TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO tasks (id, runner, prompt, cwd, project_root, mode, write_policy, session_id, effective_write_policy, status, created_at, started_at)
+        VALUES
+            ('task_1700000000_00000211', 'agy', 'a', '{proj}', '{proj}', 'workspace', '', '{sid_null_eff}', NULL, 'done', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00'),
+            ('task_1700000000_00000212', 'agy', 'b', '{proj}', '{proj}', 'workspace', '', '{sid_unstarted}', 'workspace', 'pending', '2026-01-01T00:00:00+00:00', NULL),
+            ('task_1700000000_00000213', 'agy', 'c', '{proj}', '{proj}', 'workspace', '', '{sid_mixed}', 'workspace', 'done', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00'),
+            ('task_1700000000_00000214', 'agy', 'd', '{proj}', '{proj}', 'full', 'host', '{sid_mixed}', 'host', 'done', '2026-01-01T00:00:02+00:00', '2026-01-01T00:00:03+00:00');
+        INSERT INTO session_bindings (session_id, runner, project_root, created_at)
+        VALUES
+            ('{sid_null_eff}', 'agy', '{proj}', '2026-01-01T00:00:00+00:00'),
+            ('{sid_unstarted}', 'agy', '{proj}', '2026-01-01T00:00:00+00:00'),
+            ('{sid_mixed}', 'agy', '{proj}', '2026-01-01T00:00:00+00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db.init_db(bus_dir)
+    for bad_sid in (sid_null_eff, sid_unstarted, sid_mixed):
+        with pytest.raises(ValueError, match="unknown/ambiguous policy_domain"):
+            db.validate_session_binding(bad_sid, "agy", proj, policy_domain="restricted", bus_dir=bus_dir)
+
+
+def test_r2_p1_5_io_thread_error_triggers_io_incomplete_and_blocks_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 P1-5: An exception inside _iter_bounded_lines_bytes records ctx.io_error -> io_error, no retry."""
+    proj, bus_dir, _, _ = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    attempts_file = root / "io_err_attempts.txt"
+    fake_bin = _make_script(
+        root / "fake_io_err.py",
+        f"""
+with open({str(attempts_file)!r}, "a") as f:
+    f.write("1\\n")
+print("hello", flush=True)
+""",
+    )
+
+    class _RetryableDummyRunner:
+        name = "dummy_io"
+        pool_type: PoolType = "agent"
+
+        def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
+            return None
+
+        def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
+            return RunnerCapabilities(name=self.name, available=True)
+
+        def sandbox_write_spec(self, env: dict[str, str], policy: ResolvedExecutionPolicy) -> SandboxWriteSpec:
+            return SandboxWriteSpec()
+
+        def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path) -> BuiltCommand:
+            return BuiltCommand(argv=[str(fake_bin)])
+
+        def create_stream_parser(self) -> ShellStreamParser:
+            return ShellStreamParser()
+
+        def classify_failure(self, *, exit_code: int | None, parsed: ParsedRunResult, stderr_tail: str) -> FailureClassification:
+            return FailureClassification(failure_class="startup_error", retryable_startup=True)
+
+    def _boom_reader(pipe, max_bytes=worker.MAX_STREAM_LINE_BYTES):
+        raise OSError("simulated pipe read failure")
+
+    monkeypatch.setattr(worker, "_iter_bounded_lines_bytes", _boom_reader)
+
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), _RetryableDummyRunner()]),
+        startup_retry_max=2,
+        startup_retry_delay=0.01,
+    )
+    t, _ = db.enqueue_task(runner="dummy_io", prompt="go", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["dummy_io"], bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "io_error"
+    assert "simulated pipe read failure" in (row["summary"] or "")
+    assert len(attempts_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_r2_p2_1_structured_transient_startup_error_beats_stderr_rate_limit() -> None:
+    """R2 P2-1: Structured 'connection reset by peer' beats stderr 'rate limit' and classifies as retryable startup_error."""
+    runner = CodexRunner(codex_bin="/usr/bin/true")
+    p = runner.create_stream_parser()
+    p.feed_line(json.dumps({"type": "turn.failed", "error": {"message": "connection reset by peer"}}) + "\n", stream="stdout")
+    parsed = p.finalize(exit_code=1, aux_files={}, prefer_error=True)
+    cls = runner.classify_failure(exit_code=1, parsed=parsed, stderr_tail="WARN: HTTP 429 rate limit")
+    assert cls.failure_class == "startup_error"
+    assert cls.retryable_startup is True
+
+
+def test_r2_p2_2_cross_pool_writer_barrier_blocks_later_writers_too(tmp_path: Path) -> None:
+    """R2 P2-2: Pending codex writer on project P blocks a later shell WRITER when claiming shell pool."""
+    bus_dir = tmp_path / "bus"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    db.init_db(bus_dir)
+
+    t_w_codex, _ = db.enqueue_task(runner="codex", prompt="edit 1", cwd=str(proj), mode="workspace", bus_dir=bus_dir)
+    t_w_shell, _ = db.enqueue_task(runner="shell", prompt="touch a", cwd=str(proj), read_only=False, bus_dir=bus_dir)
+
+    # Agent pool is busy (so only shell pool is claiming); shell writer MUST NOT jump ahead of earlier codex writer!
+    assert db.claim_next_task(allowed_runners=["shell"], bus_dir=bus_dir) is None
+
+    # When agent pool claims, earlier codex writer runs first.
+    c1 = db.claim_next_task(allowed_runners=["codex", "shell"], bus_dir=bus_dir)
+    assert c1 is not None and c1["id"] == t_w_codex["id"]
+    db.complete_task(task_id=c1["id"], status="done", exit_code=0, summary="ok", bus_dir=bus_dir)
+    c2 = db.claim_next_task(allowed_runners=["shell"], bus_dir=bus_dir)
+    assert c2 is not None and c2["id"] == t_w_shell["id"]
+
+
+def test_r2_p2_3_exact_max_bytes_eof_line_without_newline_is_not_truncated() -> None:
+    """R2 P2-3: A final line of exact `max_bytes` length with no trailing newline at EOF MUST NOT be truncated."""
+    exact_payload = b"X" * 1024
+    lines = list(worker._iter_bounded_lines_bytes(io.BytesIO(exact_payload), max_bytes=1024))
+    assert lines == ["X" * 1024]
+
+    # And max_bytes + 1 ending in newline truncates only that line without eating the next line!
+    over_plus_next = (b"Y" * 1024) + b"\nnext\n"
+    lines2 = list(worker._iter_bounded_lines_bytes(io.BytesIO(over_plus_next), max_bytes=1024))
+    assert len(lines2) == 2
+    assert "line truncated" in lines2[0]
+    assert lines2[1] == "next\n"

@@ -122,9 +122,7 @@ def _validate_cli_token(name: str, value: str) -> None:
 
 
 def _paths_overlap(a: Path, b: Path) -> bool:
-    ra = Path(os.path.realpath(str(a)))
-    rb = Path(os.path.realpath(str(b)))
-    return ra == rb or ra in rb.parents or rb in ra.parents
+    return cfg_mod.paths_overlap(a, b)
 
 
 def _validate_codex_home_root(
@@ -141,17 +139,17 @@ def _validate_codex_home_root(
         raise isolation.IsolationError(
             f"Refusing project_root ({project_root}) overlapping Codex credential source ({codex_source_dir})"
         )
-    resolved = Path(os.path.realpath(str(codex_home_root)))
-    home_real = Path(os.path.realpath(str(Path.home())))
+    resolved = cfg_mod.canonicalize_path(codex_home_root)
+    home_real = cfg_mod.canonicalize_path(Path.home())
     broad_forbidden = {
-        Path("/"),
-        home_real,
-        home_real / ".cache",
-        Path(os.path.realpath("/tmp")),
-        Path(os.path.realpath("/var")),
-        Path(os.path.realpath("/Users")) if Path("/Users").exists() else Path("/"),
+        cfg_mod.path_comparison_key("/"),
+        cfg_mod.path_comparison_key(home_real),
+        cfg_mod.path_comparison_key(home_real / ".cache"),
+        cfg_mod.path_comparison_key("/tmp"),
+        cfg_mod.path_comparison_key("/var"),
+        cfg_mod.path_comparison_key("/Users") if Path("/Users").exists() else cfg_mod.path_comparison_key("/"),
     }
-    if resolved in broad_forbidden:
+    if cfg_mod.path_comparison_key(resolved) in broad_forbidden:
         raise isolation.IsolationError(
             f"Refusing overly broad GCMCP_CODEX_HOME root: {resolved}"
         )
@@ -285,9 +283,9 @@ class CodexStreamParser:
             itype = str(item.get("type") or "")
             if itype in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
                 self._side_effects_started = True
-            if self._state in ("COMPLETED", "FAILED"):
-                self._fail_protocol(f"Unexpected {ev_type} after terminal state {self._state}")
-                return StreamUpdate(log_text="", is_progress=True)
+            if self._state != "TURN_STARTED":
+                self._fail_protocol(f"Illegal {ev_type} in state {self._state}")
+                return StreamUpdate(log_text=f"[protocol_error] {self._protocol_error_reason}\n", is_progress=True)
             phase = ev_type.split(".", 1)[1]
             activity = _extract_item_activity(item, phase)
 
@@ -380,6 +378,13 @@ class CodexStreamParser:
             msg = str(obj.get("message") or obj.get("error") or "").strip()
             if msg:
                 self._last_error_event = msg
+            if self._state in ("COMPLETED", "FAILED", "PROTOCOL_ERROR"):
+                self._fail_protocol(f"Unexpected error event after terminal state {self._state}")
+                return StreamUpdate(
+                    log_text=f"[protocol_error] {self._protocol_error_reason}\n",
+                    live_activity="protocol_error",
+                    is_progress=True,
+                )
             return StreamUpdate(
                 log_text=f"[error] {msg}\n",
                 live_activity="error",
@@ -444,8 +449,15 @@ class CodexStreamParser:
             body = answer_text or raw_stdout or raw_stderr or "(no output)"
             summary = _truncate_tail(body, MAX_SUMMARY_CHARS)
 
+        clean_summary = summary.encode("utf-8", errors="replace").decode("utf-8")
+        clean_struct_err = (
+            structured_error.encode("utf-8", errors="replace").decode("utf-8")
+            if structured_error is not None
+            else None
+        )
+
         return ParsedRunResult(
-            summary=summary,
+            summary=clean_summary,
             session_id=self._session_id if protocol_valid else None,
             token_usage=self._usage,
             denied_actions=[],
@@ -453,7 +465,7 @@ class CodexStreamParser:
             protocol_valid=protocol_valid,
             side_effects_started=self._side_effects_started,
             error_code=error_code,
-            structured_error=structured_error,
+            structured_error=clean_struct_err,
         )
 
 
@@ -634,7 +646,8 @@ class CodexRunner:
             bus_dir=self._bus_dir(),
             codex_source_dir=self.codex_source_dir,
         )
-        proj_hash = hashlib.sha256(str(policy.project_root).encode("utf-8")).hexdigest()[:16]
+        proj_key = cfg_mod.path_comparison_key(policy.project_root)
+        proj_hash = hashlib.sha256(proj_key.encode("utf-8")).hexdigest()[:16]
         return root / policy.policy_domain / proj_hash
 
     def _prepare_codex_bucket(self, policy: ResolvedExecutionPolicy) -> Path:
@@ -811,11 +824,30 @@ class CodexRunner:
         if exit_code == 0 and parsed.protocol_valid and parsed.terminal_state == "completed":
             return FailureClassification(failure_class="ok")
 
-        # P2-1: Strictly prioritize structured stream errors BEFORE stderr fallback!
+        transient_tokens = (
+            "connection reset by peer",
+            "tls handshake timeout",
+            "temporary failure in name resolution",
+            "dns error",
+            "unexpected eof",
+            "connection refused",
+            "i/o timeout",
+            "network is unreachable",
+        )
+        zero_tokens = parsed.token_usage is None or parsed.token_usage.get("total_tokens", 0) == 0
+
+        # P2-1: Evaluate ALL structured stream error classes (including transient startup errors) BEFORE stderr!
         if parsed.structured_error:
             hit = _classify_error_text(parsed.structured_error)
             if hit is not None:
                 return hit
+            if not parsed.side_effects_started and zero_tokens:
+                if any(tok in parsed.structured_error.lower() for tok in transient_tokens):
+                    return FailureClassification(
+                        failure_class="startup_error",
+                        retryable_startup=True,
+                        reason="transient_startup_error",
+                    )
             if not parsed.protocol_valid or parsed.error_code == "protocol_error":
                 return FailureClassification(failure_class="protocol_error", reason=parsed.error_code or "protocol_error")
 
@@ -823,31 +855,13 @@ class CodexRunner:
             hit = _classify_error_text(stderr_tail)
             if hit is not None:
                 return hit
-
-        zero_tokens = parsed.token_usage is None or parsed.token_usage.get("total_tokens", 0) == 0
-        diag_text = f"{parsed.structured_error or ''}\n{stderr_tail or ''}".lower()
-        if (
-            not parsed.side_effects_started
-            and zero_tokens
-            and any(
-                tok in diag_text
-                for tok in (
-                    "connection reset by peer",
-                    "tls handshake timeout",
-                    "temporary failure in name resolution",
-                    "dns error",
-                    "unexpected eof",
-                    "connection refused",
-                    "i/o timeout",
-                    "network is unreachable",
-                )
-            )
-        ):
-            return FailureClassification(
-                failure_class="startup_error",
-                retryable_startup=True,
-                reason="transient_startup_error",
-            )
+            if not parsed.side_effects_started and zero_tokens:
+                if any(tok in stderr_tail.lower() for tok in transient_tokens):
+                    return FailureClassification(
+                        failure_class="startup_error",
+                        retryable_startup=True,
+                        reason="transient_startup_error",
+                    )
 
         if not parsed.protocol_valid or (exit_code == 0 and parsed.terminal_state == "incomplete"):
             return FailureClassification(failure_class="protocol_error", reason=parsed.error_code or "incomplete_stream")
