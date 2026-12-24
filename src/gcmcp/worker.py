@@ -1230,7 +1230,6 @@ class GCmcpWorker:
                     exit_code = proc_rc if proc_rc not in (None, 0) else -6
                     if (
                         not stream_io_incomplete
-                        and proc_rc not in (None, 0)
                         and parsed.protocol_valid
                         and parsed.terminal_state == "failed"
                         and classification.failure_class in ("quota_exhausted", "rate_limited", "auth_error")

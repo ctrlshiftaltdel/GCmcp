@@ -655,20 +655,35 @@ def claim_next_task(
         # 2. Acquire write lock only when pending work actually exists.
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            read_busy: set[str] = {config.path_comparison_key(p) for p in (busy_read_cwds or ())}
-            write_busy: set[str] = {config.path_comparison_key(p) for p in (busy_write_cwds or ())} | {
-                config.path_comparison_key(p) for p in (busy_cwds or ())
-            }
+            def _safe_busy_keys(path_or_key: str) -> tuple[str, ...]:
+                try:
+                    return (config.path_comparison_key(path_or_key),)
+                except (RuntimeError, OSError):
+                    raw = str(path_or_key)
+                    try:
+                        canon = str(config.canonicalize_path(raw))
+                    except OSError:
+                        canon = raw
+                    return tuple(dict.fromkeys((raw, raw.lower(), canon, canon.lower())))
+
+            read_busy: set[str] = set()
+            for p in (busy_read_cwds or ()):
+                read_busy.update(_safe_busy_keys(p))
+            write_busy: set[str] = set()
+            for p in (busy_write_cwds or ()):
+                write_busy.update(_safe_busy_keys(p))
+            for p in (busy_cwds or ()):
+                write_busy.update(_safe_busy_keys(p))
             active_sessions: set[tuple[str, str]] = set(busy_sessions or ())
             running_rows = conn.execute(
                 "SELECT runner, project_root, mode, write_policy, read_only, read_only_downgraded, session_id FROM tasks WHERE status = 'running';"
             ).fetchall()
             for r in running_rows:
-                pkey = config.path_comparison_key(r["project_root"])
+                pkeys = _safe_busy_keys(r["project_root"])
                 if is_read_only_task(r):
-                    read_busy.add(pkey)
+                    read_busy.update(pkeys)
                 else:
-                    write_busy.add(pkey)
+                    write_busy.update(pkeys)
                 sid = r["session_id"]
                 if sid:
                     active_sessions.add((str(r["runner"]), str(sid)))

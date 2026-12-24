@@ -234,7 +234,7 @@ class CodexStreamParser:
 
         try:
             obj = json.loads(line_s)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             if "[line truncated: exceeded stream line limit]" in line_s:
                 self._fail_protocol("Structured JSONL event exceeded stream line limit and was truncated")
             else:
@@ -584,7 +584,12 @@ def _classify_error_text(text: str) -> FailureClassification | None:
             "not logged in",
         )
     ):
-        return FailureClassification(failure_class="auth_error", reason="auth_error")
+        return FailureClassification(
+            failure_class="auth_error",
+            retryable_startup=False,
+            invalidate_capabilities=True,
+            reason="auth_error",
+        )
     return None
 
 
@@ -828,10 +833,10 @@ class CodexRunner:
         parsed: ParsedRunResult,
         stderr_tail: str,
     ) -> FailureClassification:
-        if exit_code == 124:
-            return FailureClassification(failure_class="timeout")
         if parsed.error_code == "protocol_error":
             return FailureClassification(failure_class="protocol_error", retryable_startup=False, reason="protocol_error")
+        if exit_code == 124:
+            return FailureClassification(failure_class="timeout")
         if exit_code == 0 and parsed.protocol_valid and parsed.terminal_state == "completed":
             return FailureClassification(failure_class="ok")
 

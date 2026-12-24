@@ -1574,3 +1574,106 @@ sys.exit(1)
     assert w._probe_wakeup.is_set() is True
 
 
+def test_r10_p1_1_running_project_path_probe_failure_does_not_block_other_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R10 P1-1: If a RUNNING project's volume fails case-sensitivity detection, other healthy projects MUST still be claimed."""
+    root = config.canonicalize_path(tmp_path)
+    proj_running = root / "proj_running"
+    proj_healthy = root / "proj_healthy"
+    bus_dir = root / "bus"
+    for d in (proj_running, proj_healthy, bus_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj_running), check=True)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj_healthy), check=True)
+    db.init_db(bus_dir)
+
+    t_run, _ = db.enqueue_task(runner="shell", prompt="echo run", cwd=str(proj_running), mode="workspace", bus_dir=bus_dir)
+    c_run = db.claim_next_task(allowed_runners=["shell"], bus_dir=bus_dir)
+    assert c_run is not None and c_run["id"] == t_run["id"]
+
+    t_ok, _ = db.enqueue_task(runner="shell", prompt="echo ok", cwd=str(proj_healthy), mode="workspace", bus_dir=bus_dir)
+
+    real_detect = config.detect_path_case_sensitivity
+    run_str = str(proj_running)
+
+    def _flaky_detect(p: str | Path) -> bool | None:
+        if run_str in str(p):
+            return None
+        return real_detect(p)
+
+    monkeypatch.setattr(config, "detect_path_case_sensitivity", _flaky_detect)
+
+    claimed = db.claim_next_task(
+        busy_write_cwds={str(proj_running)},
+        allowed_runners=["shell"],
+        bus_dir=bus_dir,
+    )
+    assert claimed is not None
+    assert claimed["id"] == t_ok["id"]
+
+
+def test_r10_p2_1_to_p2_4_codex_parser_and_broken_pipe_edge_cases(tmp_path: Path) -> None:
+    """R10 P2-1..P2-4: Huge int ValueError -> protocol_error; exit 124 after protocol_error stays protocol_error; auth_error & rc=0 BrokenPipe preserve class and invalidate caps."""
+    runner = CodexRunner(codex_bin="/usr/bin/true")
+
+    # P2-3 + P2-4: 5000-digit integer JSON line -> protocol_error (no uncaught ValueError), and exit_code=124 stays protocol_error!
+    p = runner.create_stream_parser()
+    p.feed_line('{"n":' + ("9" * 5000) + "}\n", stream="stdout")
+    parsed = p.finalize(exit_code=124, aux_files={}, prefer_error=True)
+    assert parsed.protocol_valid is False
+    assert parsed.error_code == "protocol_error"
+    cls = runner.classify_failure(exit_code=124, parsed=parsed, stderr_tail="")
+    assert cls.failure_class == "protocol_error"
+    assert cls.retryable_startup is False
+
+    # P2-1: auth_error sets invalidate_capabilities=True
+    p_auth = runner.create_stream_parser()
+    p_auth.feed_line(json.dumps({"type": "error", "message": "401 Unauthorized"}) + "\n", stream="stdout")
+    cls_auth = runner.classify_failure(exit_code=1, parsed=p_auth.finalize(exit_code=1, aux_files={}, prefer_error=True), stderr_tail="")
+    assert cls_auth.failure_class == "auth_error"
+    assert cls_auth.invalidate_capabilities is True
+
+    # P2-2: rc=0 + BrokenPipe + structured quota_exhausted -> preserves quota_exhausted & invalidates caps!
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    fake_codex = _make_script(
+        root / "fake_codex_rc0_quota.py",
+        """
+import json, sys
+print(json.dumps({"type": "error", "message": "quota exceeded"}), flush=True)
+sys.exit(0)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=0,
+    )
+    t, _ = db.enqueue_task(runner="codex", prompt="X" * (256 * 1024), cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "quota_exhausted"
+    assert w._probe_wakeup.is_set() is True
+
+
