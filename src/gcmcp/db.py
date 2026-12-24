@@ -1,0 +1,1131 @@
+"""SQLite WAL task queue, permanent session binding, trusted log I/O, and crash recovery for GCmcp."""
+
+from __future__ import annotations
+
+from collections import deque
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import subprocess
+import threading
+import time
+import uuid
+from typing import Any, Iterator
+
+from gcmcp import config, wake
+
+TASK_ID_RE = re.compile(r"^task_\d+_[0-9a-f]{8}$")
+VALID_STATUSES = ("pending", "running", "done", "failed", "cancelled")
+TERMINAL_STATUSES = ("done", "failed", "cancelled")
+VALID_MODES = ("read_only", "workspace", "full")
+VALID_APPROVAL_MODES = ("default", "auto")
+MAX_LOG_SLICE_BYTES = 65536
+PRUNE_DELETE_BATCH_SIZE = 500
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_BUS_DIRS: set[str] = set()
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    runner TEXT NOT NULL,
+    group_id TEXT,
+    parent_task_id TEXT,
+    client_request_id TEXT,
+    cwd TEXT NOT NULL,
+    project_root TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    approval_mode TEXT NOT NULL DEFAULT 'default',
+    model TEXT,
+    effort TEXT,
+    session_id TEXT,
+    read_only INTEGER NOT NULL DEFAULT 0,
+    read_only_downgraded INTEGER NOT NULL DEFAULT 0,
+    read_only_reason TEXT,
+    write_policy TEXT NOT NULL DEFAULT '',
+    effective_write_policy TEXT,
+    timeout_seconds INTEGER,
+    status TEXT NOT NULL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    worker_pid INTEGER,
+    child_pgid INTEGER,
+    exit_code INTEGER,
+    summary TEXT,
+    git_diff_stat TEXT,
+    token_usage_json TEXT,
+    denied_actions_json TEXT,
+    failure_class TEXT,
+    log_path TEXT NOT NULL,
+    live_activity TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_status_runner_created
+    ON tasks(status, runner, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_group_created
+    ON tasks(group_id, created_at);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_client_request_id
+    ON tasks(client_request_id)
+    WHERE client_request_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_tasks_session_binding
+    ON tasks(session_id, runner, project_root)
+    WHERE session_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS session_bindings (
+    session_id TEXT PRIMARY KEY,
+    runner TEXT NOT NULL,
+    project_root TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def generate_task_id() -> str:
+    return f"task_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+
+
+def is_valid_task_id(task_id: str | None) -> bool:
+    return bool(isinstance(task_id, str) and TASK_ID_RE.match(task_id))
+
+
+def get_bus_dir(bus_dir: str | Path | None = None) -> Path:
+    return config.get_bus_dir(bus_dir)
+
+
+def get_db_path(bus_dir: str | Path | None = None) -> Path:
+    return get_bus_dir(bus_dir) / "bus.db"
+
+
+def get_logs_dir(bus_dir: str | Path | None = None) -> Path:
+    return get_bus_dir(bus_dir) / "logs"
+
+
+def get_capabilities_path(bus_dir: str | Path | None = None) -> Path:
+    return get_bus_dir(bus_dir) / "capabilities.json"
+
+
+def resolve_project_root(cwd: str | Path) -> str:
+    """Resolve canonical project root (git toplevel if inside a repo, else realpath(cwd))."""
+    canonical = os.path.realpath(str(cwd))
+    if not os.path.isdir(canonical):
+        return canonical
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "rev-parse", "--show-toplevel"],
+            cwd=canonical,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return os.path.realpath(proc.stdout.strip())
+    except Exception:
+        pass
+    return canonical
+
+
+def resolve_mutex_key(cwd: str | Path, project_root: str | Path | None = None) -> str:
+    """Per-project mutual exclusion key."""
+    if project_root:
+        return os.path.realpath(str(project_root))
+    return resolve_project_root(cwd)
+
+
+@contextmanager
+def _db_conn(bus_dir: str | Path | None = None, *, timeout: float = 15.0) -> Iterator[sqlite3.Connection]:
+    resolved_bus = get_bus_dir(bus_dir)
+    resolved_bus.mkdir(parents=True, exist_ok=True)
+    db_path = resolved_bus / "bus.db"
+    conn = sqlite3.connect(str(db_path), timeout=timeout, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        # P1-2: Do NOT run PRAGMA journal_mode=WAL on every connection (WAL is persisted in DB header by init_db).
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        yield conn
+    finally:
+        conn.close()
+
+
+def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False) -> Path:
+    resolved_bus = get_bus_dir(bus_dir)
+    if enforce_local_fs:
+        is_net, fstype = config.is_network_filesystem(resolved_bus)
+        if is_net:
+            raise RuntimeError(
+                f"Refusing SQLite WAL bus_dir on network filesystem ({fstype}): {resolved_bus}. "
+                "Use a local filesystem directory or set GCMCP_ALLOW_NETWORK_FS=1 to override."
+            )
+    resolved_bus.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(resolved_bus, 0o700)
+    except OSError:
+        pass
+    get_logs_dir(resolved_bus).mkdir(parents=True, exist_ok=True)
+    with _db_conn(resolved_bus) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.executescript(SCHEMA_SQL)
+    with _INIT_LOCK:
+        _INITIALIZED_BUS_DIRS.add(str(resolved_bus))
+    return resolved_bus / "bus.db"
+
+
+def _ensure_db_initialized(resolved_bus: Path) -> None:
+    key = str(resolved_bus)
+    db_file = resolved_bus / "bus.db"
+    with _INIT_LOCK:
+        if key in _INITIALIZED_BUS_DIRS and db_file.is_file():
+            return
+    init_db(resolved_bus)
+
+
+def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    d = dict(row)
+    d["read_only"] = bool(d.get("read_only"))
+    d["read_only_downgraded"] = bool(d.get("read_only_downgraded"))
+    d["cancel_requested"] = bool(d.get("cancel_requested"))
+    for src_key, dst_key in (
+        ("token_usage_json", "token_usage"),
+        ("denied_actions_json", "denied_actions"),
+    ):
+        raw = d.pop(src_key, None)
+        if raw:
+            try:
+                d[dst_key] = json.loads(raw)
+            except json.JSONDecodeError:
+                d[dst_key] = None
+        else:
+            d[dst_key] = None
+    return d
+
+
+def _record_session_binding_conn(
+    conn: sqlite3.Connection,
+    session_id: str | None,
+    runner: str,
+    project_root: str,
+) -> None:
+    if not session_id:
+        return
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO session_bindings (session_id, runner, project_root, created_at)
+        VALUES (?, ?, ?, ?);
+        """,
+        (session_id, runner, os.path.realpath(project_root), utc_now_iso()),
+    )
+
+
+def register_session_binding(
+    session_id: str,
+    runner: str,
+    project_root: str,
+    *,
+    bus_dir: str | Path | None = None,
+) -> None:
+    """Explicitly register a session_id -> (runner, project_root) binding in permanent storage."""
+    resolved_bus = get_bus_dir(bus_dir)
+    _ensure_db_initialized(resolved_bus)
+    with _db_conn(resolved_bus) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            _record_session_binding_conn(conn, session_id, runner, project_root)
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def _validate_session_binding_conn(
+    conn: sqlite3.Connection,
+    session_id: str,
+    runner: str,
+    project_root: str,
+) -> None:
+    """Fail-closed session binding check inside an active SQLite connection/transaction (P1-4)."""
+    if not session_id:
+        return
+    canonical_root = os.path.realpath(project_root)
+
+    binding = conn.execute(
+        "SELECT runner, project_root FROM session_bindings WHERE session_id = ? LIMIT 1;",
+        (session_id,),
+    ).fetchone()
+
+    if binding is None:
+        # Backward check for any pre-existing tasks row before migration.
+        task_row = conn.execute(
+            "SELECT runner, project_root FROM tasks WHERE session_id = ? LIMIT 1;",
+            (session_id,),
+        ).fetchone()
+        if task_row is not None:
+            binding = task_row
+            _record_session_binding_conn(conn, session_id, str(task_row["runner"]), str(task_row["project_root"]))
+
+    if binding is None:
+        raise ValueError(
+            f"Unknown or unbound session_id {session_id!r}; resuming external or unregistered sessions is refused (fail-closed)."
+        )
+
+    prev_runner = str(binding["runner"])
+    prev_root = os.path.realpath(str(binding["project_root"]))
+    if prev_runner != runner:
+        raise ValueError(
+            f"Session {session_id!r} belongs to runner={prev_runner!r}, cannot resume with runner={runner!r}"
+        )
+    if prev_root != canonical_root:
+        raise ValueError(
+            f"Cross-project session resume refused: session {session_id!r} is bound to "
+            f"{prev_root}, not {canonical_root}"
+        )
+
+
+def validate_session_binding(
+    session_id: str,
+    runner: str,
+    project_root: str,
+    *,
+    bus_dir: str | Path | None = None,
+) -> None:
+    """Enforce that session_id is permanently bound to (runner, project_root) — fail-closed."""
+    if not session_id:
+        return
+    resolved_bus = get_bus_dir(bus_dir)
+    _ensure_db_initialized(resolved_bus)
+    with _db_conn(resolved_bus) as conn:
+        _validate_session_binding_conn(conn, session_id, runner, project_root)
+
+
+def enqueue_task(
+    *,
+    runner: str,
+    prompt: str,
+    cwd: str,
+    mode: str = "workspace",
+    approval_mode: str = "default",
+    model: str | None = None,
+    effort: str | None = None,
+    session_id: str | None = None,
+    group_id: str | None = None,
+    parent_task_id: str | None = None,
+    client_request_id: str | None = None,
+    read_only: bool = False,
+    read_only_downgraded: bool = False,
+    read_only_reason: str | None = None,
+    write_policy: str = "",
+    timeout_seconds: int | None = None,
+    bus_dir: str | Path | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Insert a new pending task (or return existing deduplicated task by client_request_id).
+
+    Returns (task_dict, deduplicated).
+    Validates session binding atomically inside BEGIN IMMEDIATE (P1-4) and calls
+    wake.signal_wake() strictly AFTER transaction COMMIT.
+    """
+    resolved_bus = get_bus_dir(bus_dir)
+    _ensure_db_initialized(resolved_bus)
+    canonical_cwd = os.path.realpath(os.path.expanduser(cwd))
+    project_root = resolve_project_root(canonical_cwd)
+
+    req_id = client_request_id.strip() if isinstance(client_request_id, str) and client_request_id.strip() else None
+    clean_sid = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+    task_id = generate_task_id()
+    log_path = str(get_logs_dir(resolved_bus) / f"{task_id}.log")
+    now = utc_now_iso()
+
+    deduplicated = False
+    created_row: dict[str, Any] | None = None
+
+    with _db_conn(resolved_bus) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            if req_id is not None:
+                existing = conn.execute(
+                    "SELECT * FROM tasks WHERE client_request_id = ? LIMIT 1;",
+                    (req_id,),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute("COMMIT;")
+                    created_row = _row_to_dict(existing)
+                    assert created_row is not None
+                    return created_row, True
+
+            if clean_sid is not None:
+                _validate_session_binding_conn(conn, clean_sid, runner, project_root)
+
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, runner, group_id, parent_task_id, client_request_id,
+                    cwd, project_root, prompt, mode, approval_mode,
+                    model, effort, session_id,
+                    read_only, read_only_downgraded, read_only_reason,
+                    write_policy, timeout_seconds, status, log_path,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?);
+                """,
+                (
+                    task_id,
+                    runner,
+                    group_id,
+                    parent_task_id,
+                    req_id,
+                    canonical_cwd,
+                    project_root,
+                    prompt,
+                    mode,
+                    approval_mode,
+                    model,
+                    effort,
+                    clean_sid,
+                    1 if read_only else 0,
+                    1 if read_only_downgraded else 0,
+                    read_only_reason,
+                    write_policy or "",
+                    timeout_seconds,
+                    log_path,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?;", (task_id,)).fetchone()
+            conn.execute("COMMIT;")
+            created_row = _row_to_dict(row)
+        except sqlite3.IntegrityError:
+            conn.execute("ROLLBACK;")
+            if req_id is not None:
+                existing = conn.execute(
+                    "SELECT * FROM tasks WHERE client_request_id = ? LIMIT 1;",
+                    (req_id,),
+                ).fetchone()
+                if existing is not None:
+                    d = _row_to_dict(existing)
+                    assert d is not None
+                    return d, True
+            raise
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+    # Strictly outside DB transaction: wake the Worker.
+    wake.signal_wake(resolved_bus)
+    assert created_row is not None
+    return created_row, deduplicated
+
+
+def _is_mutex_exempt(task: dict[str, Any] | sqlite3.Row) -> bool:
+    """Only verified read-only shell tasks (not downgraded) bypass per-project mutex."""
+    return (
+        task["runner"] == "shell"
+        and bool(task["read_only"])
+        and not bool(task["read_only_downgraded"])
+    )
+
+
+def claim_next_task(
+    *,
+    busy_cwds: set[str] | None = None,
+    allowed_runners: list[str] | None = None,
+    worker_pid: int | None = None,
+    bus_dir: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Lock-free SELECT EXISTS pre-check followed by BEGIN IMMEDIATE atomic claim."""
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return None
+
+    runners = list(allowed_runners) if allowed_runners is not None else []
+    if allowed_runners is not None and not runners:
+        return None
+
+    with _db_conn(resolved_bus) as conn:
+        # 1. Lock-free read-only pre-check (filtered by allowed_runners) with explicit cur.close().
+        if runners:
+            placeholders = ",".join("?" for _ in runners)
+            cur = conn.execute(
+                f"SELECT EXISTS(SELECT 1 FROM tasks WHERE status = 'pending' AND runner IN ({placeholders}));",
+                runners,
+            )
+        else:
+            cur = conn.execute("SELECT EXISTS(SELECT 1 FROM tasks WHERE status = 'pending');")
+        exists_row = cur.fetchone()
+        cur.close()
+        if not exists_row or not exists_row[0]:
+            return None
+
+        # 2. Acquire write lock only when pending work actually exists.
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            busy = set(busy_cwds or ())
+            running_rows = conn.execute(
+                "SELECT runner, project_root, read_only, read_only_downgraded FROM tasks WHERE status = 'running';"
+            ).fetchall()
+            for r in running_rows:
+                if not _is_mutex_exempt(r):
+                    busy.add(os.path.realpath(r["project_root"]))
+
+            if runners:
+                placeholders = ",".join("?" for _ in runners)
+                pending_rows = conn.execute(
+                    f"SELECT * FROM tasks WHERE status = 'pending' AND runner IN ({placeholders}) ORDER BY created_at ASC, rowid ASC;",
+                    runners,
+                ).fetchall()
+            else:
+                pending_rows = conn.execute(
+                    "SELECT * FROM tasks WHERE status = 'pending' ORDER BY created_at ASC, rowid ASC;"
+                ).fetchall()
+
+            chosen: sqlite3.Row | None = None
+            for cand in pending_rows:
+                if _is_mutex_exempt(cand):
+                    chosen = cand
+                    break
+                proj_key = os.path.realpath(cand["project_root"])
+                if proj_key not in busy:
+                    chosen = cand
+                    break
+
+            if chosen is None:
+                conn.execute("COMMIT;")
+                return None
+
+            now = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'running', started_at = ?, updated_at = ?, worker_pid = ?
+                WHERE id = ? AND status = 'pending';
+                """,
+                (now, now, worker_pid or os.getpid(), chosen["id"]),
+            )
+            claimed_row = conn.execute("SELECT * FROM tasks WHERE id = ?;", (chosen["id"],)).fetchone()
+            conn.execute("COMMIT;")
+            return _row_to_dict(claimed_row)
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def set_task_runtime_meta(
+    task_id: str,
+    *,
+    child_pgid: int | None = None,
+    effective_write_policy: str | None = None,
+    live_activity: str | None = None,
+    session_id: str | None = None,
+    runner: str | None = None,
+    project_root: str | None = None,
+    bus_dir: str | Path | None = None,
+) -> None:
+    sets: list[str] = ["updated_at = ?"]
+    params: list[Any] = [utc_now_iso()]
+    if child_pgid is not None:
+        sets.append("child_pgid = ?")
+        params.append(int(child_pgid))
+    if effective_write_policy is not None:
+        sets.append("effective_write_policy = ?")
+        params.append(effective_write_policy)
+    if live_activity is not None:
+        sets.append("live_activity = ?")
+        params.append(live_activity[:300])
+    if session_id is not None:
+        sets.append("session_id = ?")
+        params.append(session_id)
+    params.append(task_id)
+    with _db_conn(bus_dir) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?;", params)
+            if session_id is not None:
+                if runner and project_root:
+                    _record_session_binding_conn(conn, session_id, runner, project_root)
+                else:
+                    row = conn.execute(
+                        "SELECT runner, project_root FROM tasks WHERE id = ? LIMIT 1;",
+                        (task_id,),
+                    ).fetchone()
+                    if row is not None:
+                        _record_session_binding_conn(conn, session_id, str(row["runner"]), str(row["project_root"]))
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def complete_task(
+    *,
+    task_id: str,
+    status: str,
+    exit_code: int | None,
+    summary: str,
+    session_id: str | None = None,
+    git_diff_stat: str | None = None,
+    token_usage: dict[str, int] | None = None,
+    denied_actions: list[str] | None = None,
+    failure_class: str | None = None,
+    effective_write_policy: str | None = None,
+    bus_dir: str | Path | None = None,
+) -> bool:
+    """Conditionally transition a running task to its terminal state and persist session binding."""
+    now = utc_now_iso()
+    with _db_conn(bus_dir) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?,
+                    exit_code = ?,
+                    summary = ?,
+                    session_id = COALESCE(?, session_id),
+                    git_diff_stat = ?,
+                    token_usage_json = ?,
+                    denied_actions_json = ?,
+                    failure_class = ?,
+                    effective_write_policy = COALESCE(?, effective_write_policy),
+                    updated_at = ?,
+                    finished_at = ?
+                WHERE id = ? AND status = 'running';
+                """,
+                (
+                    status,
+                    exit_code,
+                    summary,
+                    session_id,
+                    git_diff_stat,
+                    json.dumps(token_usage, ensure_ascii=False) if token_usage else None,
+                    json.dumps(denied_actions, ensure_ascii=False) if denied_actions else None,
+                    failure_class,
+                    effective_write_policy,
+                    now,
+                    now,
+                    task_id,
+                ),
+            )
+            updated = cur.rowcount > 0
+            if updated and session_id:
+                row = conn.execute(
+                    "SELECT runner, project_root FROM tasks WHERE id = ? LIMIT 1;",
+                    (task_id,),
+                ).fetchone()
+                if row is not None:
+                    _record_session_binding_conn(conn, session_id, str(row["runner"]), str(row["project_root"]))
+            conn.execute("COMMIT;")
+            return updated
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def cancel_task(task_id: str, *, bus_dir: str | Path | None = None) -> dict[str, Any]:
+    """Cancel a pending task immediately or request fast cancellation of a running task."""
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return {"found": False, "cancelled": False, "message": f"Task not found: {task_id}"}
+    now = utc_now_iso()
+    wake_needed = False
+
+    with _db_conn(resolved_bus) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = conn.execute("SELECT status FROM tasks WHERE id = ?;", (task_id,)).fetchone()
+            if row is None:
+                conn.execute("COMMIT;")
+                return {"found": False, "cancelled": False, "message": f"Task not found: {task_id}"}
+            cur_status = row["status"]
+            if cur_status == "pending":
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'cancelled', cancel_requested = 1, exit_code = -15,
+                        summary = 'Cancelled while pending.', updated_at = ?, finished_at = ?
+                    WHERE id = ? AND status = 'pending';
+                    """,
+                    (now, now, task_id),
+                )
+                conn.execute("COMMIT;")
+                return {"found": True, "cancelled": True, "was_running": False, "status": "cancelled"}
+            if cur_status == "running":
+                conn.execute(
+                    "UPDATE tasks SET cancel_requested = 1, updated_at = ? WHERE id = ? AND status = 'running';",
+                    (now, task_id),
+                )
+                conn.execute("COMMIT;")
+                wake_needed = True
+            else:
+                conn.execute("COMMIT;")
+                return {
+                    "found": True,
+                    "cancelled": False,
+                    "was_running": False,
+                    "status": cur_status,
+                    "message": f"Task already in terminal state: {cur_status}",
+                }
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+    if wake_needed:
+        wake.signal_wake(resolved_bus)
+    return {"found": True, "cancelled": True, "was_running": True, "status": "cancelling"}
+
+
+def is_cancel_requested(task_id: str, *, bus_dir: str | Path | None = None) -> bool:
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return False
+    with _db_conn(resolved_bus) as conn:
+        row = conn.execute("SELECT cancel_requested FROM tasks WHERE id = ?;", (task_id,)).fetchone()
+        return bool(row and row["cancel_requested"])
+
+
+def list_cancel_requested_running_ids(*, bus_dir: str | Path | None = None) -> list[str]:
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return []
+    with _db_conn(resolved_bus) as conn:
+        rows = conn.execute(
+            "SELECT id FROM tasks WHERE status = 'running' AND cancel_requested = 1;"
+        ).fetchall()
+        return [str(r["id"]) for r in rows]
+
+
+def list_running_tasks(*, bus_dir: str | Path | None = None) -> list[dict[str, Any]]:
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return []
+    with _db_conn(resolved_bus) as conn:
+        rows = conn.execute("SELECT * FROM tasks WHERE status = 'running';").fetchall()
+    return [d for d in (_row_to_dict(r) for r in rows) if d is not None]
+
+
+def recover_orphaned_tasks(*, bus_dir: str | Path | None = None) -> list[dict[str, Any]]:
+    """Mark stale `running` tasks left by a crashed Worker as `failed` and return their records."""
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return []
+    now = utc_now_iso()
+    recovered: list[dict[str, Any]] = []
+    with _db_conn(resolved_bus) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            rows = conn.execute("SELECT * FROM tasks WHERE status = 'running';").fetchall()
+            for r in rows:
+                d = _row_to_dict(r)
+                if d is not None:
+                    recovered.append(d)
+            if recovered:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'failed',
+                        exit_code = -9,
+                        failure_class = 'crash_recovery',
+                        summary = '[crash_recovery] Worker terminated unexpectedly while task was running.',
+                        updated_at = ?,
+                        finished_at = ?
+                    WHERE status = 'running';
+                    """,
+                    (now, now),
+                )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+    return recovered
+
+
+def get_task(task_id: str, *, bus_dir: str | Path | None = None) -> dict[str, Any] | None:
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return None
+    with _db_conn(resolved_bus) as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?;", (task_id,)).fetchone()
+        return _row_to_dict(row)
+
+
+def list_tasks(
+    *,
+    limit: int = 20,
+    status: str | None = None,
+    runner: str | None = None,
+    group_id: str | None = None,
+    bus_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return []
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    if runner:
+        clauses.append("runner = ?")
+        params.append(runner)
+    if group_id:
+        clauses.append("group_id = ?")
+        params.append(group_id)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    safe_limit = max(1, min(int(limit), 200))
+    params.append(safe_limit)
+    with _db_conn(resolved_bus) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM tasks {where} ORDER BY created_at DESC LIMIT ?;",
+            params,
+        ).fetchall()
+    return [d for d in (_row_to_dict(r) for r in rows) if d is not None]
+
+
+# --- Trusted log file I/O (A5 symlink/path-escape hardening) ---
+
+def open_trusted_logs_dir_fd(bus_dir: str | Path | None = None, *, create: bool = False) -> int:
+    bus_real = Path(os.path.realpath(str(get_bus_dir(bus_dir))))
+    logs_dir = bus_real / "logs"
+    if create:
+        bus_real.mkdir(parents=True, exist_ok=True)
+        if logs_dir.is_symlink():
+            raise PermissionError(f"Refusing symlink logs directory: {logs_dir}")
+        logs_dir.mkdir(exist_ok=True)
+    elif logs_dir.is_symlink():
+        raise PermissionError(f"Refusing symlink logs directory: {logs_dir}")
+
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    dir_fd = os.open(str(logs_dir), flags)
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"logs path is not a directory: {logs_dir}")
+    except Exception:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
+def open_trusted_log_for_write(task_id: str, *, bus_dir: str | Path | None = None) -> tuple[Any, Path]:
+    if not is_valid_task_id(task_id):
+        raise PermissionError(f"Invalid task_id for log write: {task_id!r}")
+    resolved_bus = get_bus_dir(bus_dir)
+    dir_fd = open_trusted_logs_dir_fd(resolved_bus, create=True)
+    filename = f"{task_id}.log"
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise PermissionError(f"Refusing non-regular task log: {filename}")
+        fh = os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+        return fh, get_logs_dir(resolved_bus) / filename
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def open_trusted_log_for_read(task_id: str, *, bus_dir: str | Path | None = None) -> tuple[Any, Path]:
+    if not is_valid_task_id(task_id):
+        raise PermissionError(f"Invalid task_id for log read: {task_id!r}")
+    resolved_bus = get_bus_dir(bus_dir)
+    dir_fd = open_trusted_logs_dir_fd(resolved_bus, create=False)
+    filename = f"{task_id}.log"
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(filename, flags, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise PermissionError(f"Refusing non-regular task log: {filename}")
+        fh = os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+        return fh, get_logs_dir(resolved_bus) / filename
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def read_trusted_log_slice(
+    task_id: str,
+    *,
+    start_line: int | None = None,
+    limit_lines: int = 80,
+    tail_lines: int = 80,
+    max_bytes: int = MAX_LOG_SLICE_BYTES,
+    bus_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Read either a 1-based line range [start_line, start_line+limit_lines) or trailing lines (byte-capped)."""
+    fh, _path = open_trusted_log_for_read(task_id, bus_dir=bus_dir)
+    safe_max_bytes = max(1024, int(max_bytes))
+    with fh:
+        if start_line is not None:
+            safe_start = max(1, int(start_line))
+            safe_limit = max(1, min(int(limit_lines), 500))
+            collected: list[str] = []
+            collected_bytes = 0
+            truncated_bytes = False
+            total_lines = 0
+            for idx, line in enumerate(fh, start=1):
+                total_lines = idx
+                if safe_start <= idx < safe_start + safe_limit:
+                    line_b = len(line.encode("utf-8", errors="replace"))
+                    if collected_bytes + line_b > safe_max_bytes:
+                        if not collected:
+                            collected.append(line[: max(1, safe_max_bytes // 4)] + "\n...[line truncated]...\n")
+                        truncated_bytes = True
+                    elif not truncated_bytes:
+                        collected.append(line)
+                        collected_bytes += line_b
+            end_line = safe_start + len(collected) - 1 if collected else 0
+            return {
+                "start_line": safe_start,
+                "end_line": end_line,
+                "total_lines": total_lines,
+                "has_more": (end_line < total_lines) or truncated_bytes if collected else False,
+                "truncated": truncated_bytes,
+                "content": "".join(collected),
+            }
+        safe_tail = max(1, min(int(tail_lines), 500))
+        buf: deque[str] = deque(maxlen=safe_tail)
+        total_lines = 0
+        for idx, line in enumerate(fh, start=1):
+            total_lines = idx
+            buf.append(line)
+        content = "".join(buf)
+        truncated_bytes = False
+        encoded = content.encode("utf-8", errors="replace")
+        if len(encoded) > safe_max_bytes:
+            content = "...[tail truncated to max bytes]...\n" + encoded[-safe_max_bytes:].decode("utf-8", errors="ignore")
+            truncated_bytes = True
+        return {
+            "total_lines": total_lines,
+            "truncated": truncated_bytes,
+            "content": content,
+        }
+
+
+def verify_trusted_service_log_target(
+    filename: str,
+    *,
+    bus_dir: str | Path | None = None,
+    create_dir: bool = True,
+) -> Path:
+    if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+        raise PermissionError(f"Invalid service log filename: {filename!r}")
+    resolved_bus = get_bus_dir(bus_dir)
+    dir_fd = open_trusted_logs_dir_fd(resolved_bus, create=create_dir)
+    os.close(dir_fd)
+    target = get_logs_dir(resolved_bus) / filename
+    if target.is_symlink():
+        raise PermissionError(f"Refusing symlink service log: {target}")
+    return target
+
+
+# --- Capabilities atomic read/write ---
+
+def write_capabilities(payload: dict[str, Any], *, bus_dir: str | Path | None = None) -> None:
+    resolved_bus = get_bus_dir(bus_dir)
+    resolved_bus.mkdir(parents=True, exist_ok=True)
+    target = get_capabilities_path(resolved_bus)
+    if target.is_symlink():
+        raise PermissionError(f"Refusing symlink capabilities.json: {target}")
+    tmp_path = resolved_bus / f".capabilities.{os.getpid()}.{threading.get_ident()}.tmp"
+    raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    fd = os.open(
+        str(tmp_path),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
+    try:
+        view = memoryview(raw_bytes)
+        written = 0
+        while written < len(raw_bytes):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("Short write (0 bytes) while writing capabilities.json")
+            written += n
+        os.fsync(fd)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+    try:
+        os.replace(str(tmp_path), str(target))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def read_capabilities(*, bus_dir: str | Path | None = None) -> dict[str, Any] | None:
+    target = get_capabilities_path(bus_dir)
+    if not target.is_file() or target.is_symlink():
+        return None
+    try:
+        return json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+# --- Pruning ---
+
+def prune_tasks(
+    *,
+    keep_days: int = 14,
+    keep_min: int = 50,
+    max_tasks: int = 500,
+    dry_run: bool = False,
+    bus_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Prune old terminal tasks and their logs (DB-first batched deletion; preserves session_bindings)."""
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return {
+            "deleted_tasks": 0,
+            "deleted_logs": 0,
+            "freed_bytes": 0,
+            "keep_days": keep_days,
+            "keep_min": keep_min,
+        }
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(0, keep_days))).isoformat(timespec="milliseconds")
+    with _db_conn(resolved_bus) as conn:
+        all_rows = conn.execute(
+            "SELECT id, status, created_at FROM tasks ORDER BY created_at DESC;"
+        ).fetchall()
+
+    protected_ids = {r["id"] for r in all_rows[: max(0, keep_min)]}
+    candidates: list[str] = []
+    for idx, r in enumerate(all_rows):
+        if r["status"] not in TERMINAL_STATUSES:
+            continue
+        if r["id"] in protected_ids:
+            continue
+        over_max = max_tasks > 0 and idx >= max_tasks
+        too_old = keep_days > 0 and str(r["created_at"]) < cutoff
+        if over_max or too_old:
+            candidates.append(str(r["id"]))
+
+    deleted_tasks = len(candidates)
+    deleted_logs = 0
+    freed_bytes = 0
+
+    if not candidates:
+        return {
+            "deleted_tasks": 0,
+            "deleted_logs": 0,
+            "freed_bytes": 0,
+            "keep_days": keep_days,
+            "keep_min": keep_min,
+        }
+
+    if dry_run:
+        dir_fd: int | None = None
+        try:
+            dir_fd = open_trusted_logs_dir_fd(resolved_bus, create=False)
+        except OSError:
+            dir_fd = None
+        try:
+            for tid in candidates:
+                if dir_fd is not None and is_valid_task_id(tid):
+                    try:
+                        st = os.lstat(f"{tid}.log", dir_fd=dir_fd)
+                        if stat.S_ISREG(st.st_mode):
+                            deleted_logs += 1
+                            freed_bytes += st.st_size
+                    except OSError:
+                        pass
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
+        return {
+            "deleted_tasks": deleted_tasks,
+            "deleted_logs": deleted_logs,
+            "freed_bytes": freed_bytes,
+            "keep_days": keep_days,
+            "keep_min": keep_min,
+        }
+
+    # Delete DB rows FIRST in safe batches (< SQLite 999 variable limit), then unlink logs.
+    actually_deleted = 0
+    with _db_conn(resolved_bus) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            for i in range(0, len(candidates), PRUNE_DELETE_BATCH_SIZE):
+                batch = candidates[i : i + PRUNE_DELETE_BATCH_SIZE]
+                placeholders = ",".join("?" for _ in batch)
+                cur = conn.execute(
+                    f"DELETE FROM tasks WHERE id IN ({placeholders}) AND status IN ('done', 'failed', 'cancelled');",
+                    batch,
+                )
+                actually_deleted += max(0, cur.rowcount)
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+    dir_fd = None
+    try:
+        dir_fd = open_trusted_logs_dir_fd(resolved_bus, create=False)
+    except OSError:
+        dir_fd = None
+    try:
+        for tid in candidates:
+            if dir_fd is not None and is_valid_task_id(tid):
+                fname = f"{tid}.log"
+                try:
+                    st = os.lstat(fname, dir_fd=dir_fd)
+                    if stat.S_ISREG(st.st_mode):
+                        os.unlink(fname, dir_fd=dir_fd)
+                        deleted_logs += 1
+                        freed_bytes += st.st_size
+                except OSError:
+                    pass
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+    return {
+        "deleted_tasks": actually_deleted,
+        "deleted_logs": deleted_logs,
+        "freed_bytes": freed_bytes,
+        "keep_days": keep_days,
+        "keep_min": keep_min,
+    }

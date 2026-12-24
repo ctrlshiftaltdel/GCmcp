@@ -1,0 +1,396 @@
+"""Deterministic host shell Runner with hardened verified read-only command allowlist."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shlex
+import shutil
+from typing import Literal
+
+from gcmcp import config
+from gcmcp.runners.base import (
+    BuiltCommand,
+    FailureClassification,
+    ParsedRunResult,
+    PoolType,
+    ResolvedExecutionPolicy,
+    RunnerCapabilities,
+    SandboxWriteSpec,
+    StreamUpdate,
+    TaskSpec,
+)
+
+# Shell metacharacters/expansion triggers that disqualify a command from verified read-only mutex exemption.
+_UNSAFE_SHELL_TOKENS = (";", "&&", "||", "|", ">", "<", "`", "$(", "$", "{", "}", "\n", "\r", "&")
+
+# Strictly read-only commands (NOTE: `env` is intentionally excluded because `env <cmd>` executes arbitrary commands).
+_SIMPLE_READONLY_CMDS = frozenset({
+    "ls", "pwd", "whoami", "id", "date", "uname", "which", "cat", "head", "tail",
+    "wc", "stat", "file", "du", "df", "grep", "egrep", "fgrep", "tree",
+    "realpath", "readlink", "dirname", "basename", "printenv", "ps",
+})
+
+_GIT_ALLOWED_GLOBAL_VALUE_FLAGS = frozenset({"-C", "--git-dir", "--work-tree"})
+_GIT_ALLOWED_GLOBAL_BOOL_FLAGS = frozenset({
+    "--no-pager",
+    "--no-optional-locks",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+})
+
+_GIT_READONLY_SUBCMDS = frozenset({
+    "status", "diff", "log", "show", "branch", "tag", "rev-parse", "ls-files",
+    "remote", "describe", "shortlog", "blame", "grep", "ls-tree", "cat-file",
+})
+
+_GIT_BRANCH_READONLY_FLAGS = frozenset({
+    "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list",
+    "--show-current", "--color", "--no-color", "--abbrev", "--no-abbrev",
+    "--merged", "--no-merged", "--contains", "--no-contains", "--points-at",
+    "--sort", "--format", "--column", "--no-column",
+})
+
+_GIT_TAG_READONLY_FLAGS = frozenset({
+    "-l", "--list", "-n", "--color", "--no-color",
+    "--merged", "--no-merged", "--contains", "--no-contains", "--points-at",
+    "--sort", "--format", "--column", "--no-column",
+})
+
+_GH_READONLY_PAIRS = frozenset({
+    ("pr", "view"), ("pr", "list"), ("pr", "checks"), ("pr", "diff"), ("pr", "status"),
+    ("run", "view"), ("run", "list"), ("run", "watch"),
+    ("issue", "view"), ("issue", "list"),
+    ("repo", "view"), ("workflow", "list"), ("workflow", "view"),
+})
+
+_FIND_MUTATING_FLAGS = frozenset({
+    "-delete", "-exec", "-execdir", "-ok", "-okdir",
+    "-fprint", "-fprint0", "-fprintf", "-fls",
+})
+
+MAX_SHELL_BUFFER_CHARS = 32768
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _is_trusted_wait_pr_ci_script(arg0: str) -> bool:
+    """Verify arg0 points to the installed trusted wait_pr_ci.sh script (not arbitrary ./wait_pr_ci.sh)."""
+    candidate = Path(os.path.expanduser(arg0))
+    if not candidate.is_absolute():
+        return False
+    try:
+        real_cand = Path(os.path.realpath(str(candidate)))
+    except OSError:
+        return False
+    if not real_cand.is_file():
+        return False
+    trusted_locations = {
+        Path(os.path.realpath(str(config.get_bus_dir() / "scripts" / "wait_pr_ci.sh"))),
+        Path(os.path.realpath(str(_PROJECT_ROOT / "scripts" / "wait_pr_ci.sh"))),
+    }
+    return real_cand in trusted_locations
+
+
+def _verify_git_readonly(argv: list[str]) -> tuple[bool, str | None]:
+    idx = 1
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok in _GIT_ALLOWED_GLOBAL_VALUE_FLAGS:
+            idx += 2
+            continue
+        if any(tok.startswith(f + "=") for f in ("--git-dir", "--work-tree")):
+            idx += 1
+            continue
+        if tok in _GIT_ALLOWED_GLOBAL_BOOL_FLAGS:
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            return False, f"git global flag {tok!r} is not allowed in read-only mode"
+        break
+
+    if idx >= len(argv):
+        return False, "git missing subcommand"
+
+    sub = argv[idx]
+    rest = argv[idx + 1 :]
+    if sub not in _GIT_READONLY_SUBCMDS:
+        return False, f"git subcommand {sub!r} is not in read-only allowlist"
+
+    if sub in ("diff", "show", "log"):
+        for arg in rest:
+            if arg == "--output" or arg.startswith("--output=") or arg == "--ext-diff":
+                return False, f"git {sub} flag {arg!r} is not allowed in read-only mode"
+        return True, None
+
+    if sub == "grep":
+        for arg in rest:
+            if (
+                arg == "-O"
+                or arg.startswith("-O")
+                or arg == "--open-files-in-pager"
+                or arg.startswith("--open-files-in-pager=")
+            ):
+                return False, f"git grep flag {arg!r} is not allowed in read-only mode"
+        return True, None
+
+    if sub == "branch":
+        # Allow listing/inspection flags only; disallow positional branch creation or mutating flags.
+        i = 0
+        saw_list = False
+        while i < len(rest):
+            arg = rest[i]
+            if arg == "--":
+                return (True, None) if saw_list else (False, "git branch '--' is only allowed with --list")
+            if saw_list and not arg.startswith("-"):
+                i += 1
+                continue
+            base_flag = arg.split("=", 1)[0]
+            if base_flag in _GIT_BRANCH_READONLY_FLAGS:
+                if arg in ("-l", "--list"):
+                    saw_list = True
+                    i += 1
+                    continue
+                if arg in ("--sort", "--format"):
+                    if i + 1 >= len(rest) or rest[i + 1].startswith("-"):
+                        return False, f"git branch flag {arg!r} requires a non-flag value"
+                    i += 2
+                    continue
+                if arg in ("--contains", "--no-contains", "--merged", "--no-merged", "--points-at"):
+                    if i + 1 < len(rest) and not rest[i + 1].startswith("-"):
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                i += 1
+                continue
+            return False, f"git branch argument {arg!r} is not allowed in read-only mode"
+        return True, None
+
+    if sub == "tag":
+        if not rest:
+            return True, None
+        i = 0
+        saw_list = False
+        while i < len(rest):
+            arg = rest[i]
+            if arg == "--":
+                return (True, None) if saw_list else (False, "git tag '--' is only allowed with --list")
+            if saw_list and not arg.startswith("-"):
+                i += 1
+                continue
+            base_flag = arg.split("=", 1)[0]
+            if base_flag in _GIT_TAG_READONLY_FLAGS or (arg.startswith("-n") and arg[2:].isdigit()):
+                if arg in ("-l", "--list"):
+                    saw_list = True
+                    i += 1
+                    continue
+                if arg in ("--sort", "--format"):
+                    if i + 1 >= len(rest) or rest[i + 1].startswith("-"):
+                        return False, f"git tag flag {arg!r} requires a non-flag value"
+                    i += 2
+                    continue
+                if arg in ("--contains", "--no-contains", "--merged", "--no-merged", "--points-at"):
+                    saw_list = True
+                    if i + 1 < len(rest) and not rest[i + 1].startswith("-"):
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                i += 1
+                continue
+            return False, f"git tag argument {arg!r} is not allowed in read-only mode"
+        return (True, None) if saw_list or not rest else (False, "git tag requires --list or read-only query flags")
+
+    if sub == "remote":
+        j = 0
+        while j < len(rest) and rest[j] in ("-v", "--verbose"):
+            j += 1
+        if j >= len(rest):
+            return True, None
+        if rest[j] in ("show", "get-url"):
+            return True, None
+        return False, f"git remote subcommand {rest[j]!r} is not allowed in read-only mode"
+
+    return True, None
+
+
+def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
+    """Verify whether a single-line shell command is strictly read-only for mutex exemption.
+
+    Returns (is_verified_readonly, reason_if_not).
+    """
+    cmd = (command or "").strip()
+    if not cmd:
+        return False, "empty command"
+    for tok in _UNSAFE_SHELL_TOKENS:
+        if tok in cmd:
+            return False, f"contains shell operator or multiline token {tok!r}"
+    try:
+        argv = shlex.split(cmd)
+    except ValueError as exc:
+        return False, f"failed to parse command: {exc}"
+    if not argv:
+        return False, "empty argv"
+
+    raw_prog = argv[0]
+
+    # Trusted installed wait_pr_ci.sh helper (absolute realpath match only).
+    if Path(raw_prog).name == "wait_pr_ci.sh":
+        if _is_trusted_wait_pr_ci_script(raw_prog):
+            return True, None
+        return False, f"untrusted wait_pr_ci.sh path {raw_prog!r}"
+
+    # Disallow arbitrary path-based executables (e.g. ./ls, /tmp/git) in read-only allowlist.
+    if "/" in raw_prog or "\\" in raw_prog:
+        return False, f"path-qualified executable {raw_prog!r} is not allowed in read-only mode"
+
+    prog = raw_prog
+
+    if prog in _SIMPLE_READONLY_CMDS:
+        return True, None
+
+    if prog == "rg":
+        for arg in argv[1:]:
+            if arg == "--pre" or arg.startswith("--pre="):
+                return False, "rg --pre is not allowed in read-only mode"
+        return True, None
+
+    if prog == "find":
+        for arg in argv[1:]:
+            if arg in _FIND_MUTATING_FLAGS:
+                return False, f"find contains mutating flag {arg!r}"
+        return True, None
+
+    if prog == "git":
+        return _verify_git_readonly(argv)
+
+    if prog == "gh":
+        if len(argv) >= 3 and (argv[1], argv[2]) in _GH_READONLY_PAIRS:
+            return True, None
+        return False, "gh subcommand is not in read-only allowlist"
+
+    return False, f"command {prog!r} is not in the verified read-only allowlist"
+
+
+def _append_bounded(buf: list[str], current_len: int, text: str, max_chars: int = MAX_SHELL_BUFFER_CHARS) -> int:
+    buf.append(text)
+    current_len += len(text)
+    if current_len > max_chars * 2:
+        joined = "".join(buf)
+        trimmed = joined[-max_chars:]
+        buf.clear()
+        buf.append(trimmed)
+        return len(trimmed)
+    return current_len
+
+
+class ShellStreamParser:
+    def __init__(self) -> None:
+        self._stdout: list[str] = []
+        self._stderr: list[str] = []
+        self._stdout_len = 0
+        self._stderr_len = 0
+
+    def feed_line(self, line: str, *, stream: Literal["stdout", "stderr"]) -> StreamUpdate:
+        if stream == "stderr":
+            self._stderr_len = _append_bounded(self._stderr, self._stderr_len, line)
+            return StreamUpdate(log_text=f"[stderr] {line}", is_progress=True)
+        self._stdout_len = _append_bounded(self._stdout, self._stdout_len, line)
+        return StreamUpdate(log_text=line, is_progress=True)
+
+    def finalize(
+        self,
+        *,
+        exit_code: int | None,
+        aux_files: dict[str, Path],
+        prefer_error: bool = False,
+    ) -> ParsedRunResult:
+        out = "".join(self._stdout).strip()
+        err = "".join(self._stderr).strip()
+        if out and err:
+            combined = f"{out}\n[stderr]\n{err}"
+        else:
+            combined = out or err or "(no output)"
+        if len(combined) > 4000:
+            prefix = "...[truncated; showing tail; see log_path for full output]\n"
+            combined = prefix + combined[-(4000 - len(prefix)) :].lstrip()
+        return ParsedRunResult(summary=combined)
+
+
+class ShellRunner:
+    name: str = "shell"
+    pool_type: PoolType = "shell"
+
+    def __init__(self, *, allow_host_commands: bool = True) -> None:
+        self.allow_host_commands = allow_host_commands
+        self.shell_bin = "/bin/bash" if Path("/bin/bash").exists() else (shutil.which("bash") or "/bin/sh")
+
+    def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
+        if not self.allow_host_commands:
+            raise PermissionError("Host shell commands are disabled on this Worker (GCMCP_ALLOW_HOST_COMMANDS=0)")
+        if not task.prompt.strip():
+            raise ValueError("Shell command cannot be empty")
+        if policy.mutex_exempt:
+            ok, reason = verify_readonly_shell_command(task.prompt)
+            if not ok:
+                raise PermissionError(f"Worker re-verification rejected read-only shell command: {reason}")
+
+    def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
+        avail = Path(self.shell_bin).is_file()
+        return RunnerCapabilities(
+            name=self.name,
+            available=avail and self.allow_host_commands,
+            binary=self.shell_bin,
+            version="posix-bash",
+            error=None if self.allow_host_commands else "disabled_by_config",
+        )
+
+    def sandbox_write_spec(
+        self,
+        env: dict[str, str],
+        policy: ResolvedExecutionPolicy,
+    ) -> SandboxWriteSpec:
+        return SandboxWriteSpec()
+
+    def build_command(
+        self,
+        task: TaskSpec,
+        policy: ResolvedExecutionPolicy,
+        task_tmp_dir: Path,
+    ) -> BuiltCommand:
+        if policy.mutex_exempt:
+            # Execute verified read-only commands directly as argv without /bin/bash -lc
+            # to eliminate any shell parsing/expansion divergence (P0-R2-1).
+            argv = shlex.split(task.prompt.strip())
+            if argv and argv[0].startswith("~"):
+                argv[0] = os.path.expanduser(argv[0])
+            return BuiltCommand(
+                argv=argv,
+                env_overrides={},
+                aux_files={},
+                text_stream=True,
+            )
+        return BuiltCommand(
+            argv=[self.shell_bin, "-lc", task.prompt],
+            env_overrides={},
+            aux_files={},
+            text_stream=True,
+        )
+
+    def create_stream_parser(self) -> ShellStreamParser:
+        return ShellStreamParser()
+
+    def classify_failure(
+        self,
+        *,
+        exit_code: int | None,
+        parsed: ParsedRunResult,
+        stderr_tail: str,
+    ) -> FailureClassification:
+        if exit_code == 0:
+            return FailureClassification(failure_class="ok")
+        if exit_code == 124:
+            return FailureClassification(failure_class="timeout")
+        return FailureClassification(failure_class="runtime_error")

@@ -1,0 +1,154 @@
+"""Centralized configuration and environment parsing for GCmcp."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+DEFAULT_BUS_DIR = Path.home() / ".gcmcp"
+PLIST_LABEL = "com.local.gcmcp.worker"
+
+VALID_WAKE_MODES = ("auto", "kqueue", "poll")
+NETWORK_FS_TYPES = frozenset({"smbfs", "nfs", "afpfs", "webdav", "cifs", "fuse.sshfs", "nfs4"})
+
+
+def parse_env_float(name: str, default: float, *, minimum: float | None = None, maximum: float | None = None) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        val = default
+    else:
+        try:
+            val = float(raw.strip())
+            if not math.isfinite(val):
+                val = default
+        except ValueError:
+            val = default
+    if minimum is not None:
+        val = max(minimum, val)
+    if maximum is not None:
+        val = min(maximum, val)
+    return val
+
+
+def parse_env_int(name: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        val = default
+    else:
+        try:
+            val = int(raw.strip())
+        except ValueError:
+            val = default
+    if minimum is not None:
+        val = max(minimum, val)
+    if maximum is not None:
+        val = min(maximum, val)
+    return val
+
+
+def parse_env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in ("1", "true", "yes", "on"):
+        return True
+    if cleaned in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def get_bus_dir(bus_dir: str | Path | None = None) -> Path:
+    """Resolve the GCmcp bus directory (default: ~/.gcmcp or GCMCP_BUS_DIR)."""
+    if bus_dir is not None:
+        return Path(os.path.expanduser(str(bus_dir))).resolve()
+    raw = os.environ.get("GCMCP_BUS_DIR")
+    if raw and raw.strip():
+        return Path(os.path.expanduser(raw.strip())).resolve()
+    return DEFAULT_BUS_DIR.resolve()
+
+
+def detect_filesystem_type(path: str | Path) -> str | None:
+    """Best-effort detection of the underlying filesystem type (for local FS enforcement)."""
+    target = Path(os.path.realpath(str(path)))
+    while not target.exists() and target.parent != target:
+        target = target.parent
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["/sbin/mount"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                best_mount = ""
+                best_fstype: str | None = None
+                target_str = str(target)
+                for line in proc.stdout.splitlines():
+                    # Format: <dev> on <mountpoint> (<fstype>, ...)
+                    if " on " not in line or "(" not in line:
+                        continue
+                    _, rest = line.split(" on ", 1)
+                    mount_part, opts_part = rest.rsplit(" (", 1)
+                    fstype = opts_part.split(",", 1)[0].rstrip(")").strip().lower()
+                    if target_str == mount_part or (
+                        mount_part == "/"
+                        or target_str.startswith(mount_part.rstrip("/") + "/")
+                    ):
+                        if len(mount_part) >= len(best_mount):
+                            best_mount = mount_part
+                            best_fstype = fstype
+                return best_fstype
+        except Exception:
+            return None
+    return None
+
+
+def is_network_filesystem(path: str | Path) -> tuple[bool, str | None]:
+    """Return (is_network_fs, fstype). SQLite WAL must run on a local filesystem."""
+    fstype = detect_filesystem_type(path)
+    if fstype is None:
+        return False, None
+    return fstype in NETWORK_FS_TYPES, fstype
+
+
+@dataclass(frozen=True)
+class WorkerConfig:
+    bus_dir: Path
+    wake_mode: str = "auto"
+    fallback_scan_seconds: float = 5.0
+    heartbeat_interval: float = 20.0
+    capabilities_interval: float = 300.0
+    prune_interval: float = 3600.0
+    prune_keep_days: int = 14
+    prune_keep_min: int = 50
+    max_agent_workers: int = 3
+    max_shell_workers: int = 4
+    enable_notifications: bool = False
+    allow_network_fs: bool = False
+
+    @classmethod
+    def from_env(cls, bus_dir: str | Path | None = None) -> "WorkerConfig":
+        resolved_bus = get_bus_dir(bus_dir)
+        raw_wake = (os.environ.get("GCMCP_WAKE_MODE") or "auto").strip().lower()
+        wake_mode = raw_wake if raw_wake in VALID_WAKE_MODES else "auto"
+        return cls(
+            bus_dir=resolved_bus,
+            wake_mode=wake_mode,
+            fallback_scan_seconds=parse_env_float("GCMCP_FALLBACK_SCAN_SECONDS", 5.0, minimum=0.05, maximum=60.0),
+            heartbeat_interval=parse_env_float("GCMCP_HEARTBEAT_INTERVAL", 20.0, minimum=1.0, maximum=120.0),
+            capabilities_interval=parse_env_float("GCMCP_CAPABILITIES_INTERVAL", 300.0, minimum=5.0, maximum=3600.0),
+            prune_interval=parse_env_float("GCMCP_PRUNE_INTERVAL", 3600.0, minimum=60.0, maximum=86400.0),
+            prune_keep_days=parse_env_int("GCMCP_PRUNE_KEEP_DAYS", 14, minimum=1, maximum=365),
+            prune_keep_min=parse_env_int("GCMCP_PRUNE_KEEP_MIN", 50, minimum=10, maximum=10000),
+            max_agent_workers=parse_env_int("GCMCP_MAX_AGENT_WORKERS", 3, minimum=1, maximum=16),
+            max_shell_workers=parse_env_int("GCMCP_MAX_SHELL_WORKERS", 4, minimum=1, maximum=16),
+            enable_notifications=parse_env_bool("GCMCP_ENABLE_NOTIFICATIONS", False),
+            allow_network_fs=parse_env_bool("GCMCP_ALLOW_NETWORK_FS", False),
+        )

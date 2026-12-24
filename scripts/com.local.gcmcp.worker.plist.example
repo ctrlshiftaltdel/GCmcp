@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.local.gcmcp.worker</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__HOME__/.gcmcp/bin/gcmcp-worker</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__PROJECT_ROOT__</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>__HOME__/.gcmcp/bin:/opt/homebrew/bin:/usr/local/bin:__HOME__/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>GCMCP_BUS_DIR</key>
+        <string>__HOME__/.gcmcp</string>
+        <key>GCMCP_WAKE_MODE</key>
+        <string>auto</string>
+        <key>GCMCP_FALLBACK_SCAN_SECONDS</key>
+        <string>5.0</string>
+        <key>GCMCP_DEFAULT_WRITE_POLICY</key>
+        <string>workspace</string>
+        <key>GCMCP_MAX_WRITE_POLICY</key>
+        <string>workspace</string>
+        <key>GCMCP_ALLOW_HOST_POLICY</key>
+        <string>0</string>
+        <key>GCMCP_ALLOW_AUTO_APPROVAL</key>
+        <string>0</string>
+        <key>GCMCP_ALLOWED_PROJECT_ROOTS</key>
+        <string>__HOME__/Projects</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>__HOME__/.gcmcp/logs/worker.launchd.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/.gcmcp/logs/worker.launchd.stderr.log</string>
+</dict>
+</plist>
