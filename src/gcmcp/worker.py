@@ -45,6 +45,39 @@ MAX_STREAM_LINE_CHARS = MAX_STREAM_LINE_BYTES
 MAX_STDERR_TAIL_BYTES = 64 * 1024
 MAX_GIT_DIFF_CHARS = 600
 LIVE_ACTIVITY_THROTTLE_SECONDS = 0.4
+_SUMMARY_TRUNC_MARKER = "...[truncated; showing tail; see log_path for full output]\n"
+
+
+def _format_bounded_summary(prefix: str, body: str, max_chars: int = 4000) -> str:
+    """Combine `prefix` + `body` within `max_chars` while preserving any trailing `[hint] ...` line."""
+    combined = f"{prefix}{body}"
+    if len(combined) <= max_chars:
+        return combined
+
+    hint_suffix = ""
+    head = body
+    nl_idx = body.rfind("\n")
+    if nl_idx != -1 and body[nl_idx + 1 :].startswith("[hint] "):
+        candidate_hint = body[nl_idx:]
+        if len(prefix) + len(candidate_hint) <= max_chars:
+            hint_suffix = candidate_hint
+            head = body[:nl_idx]
+
+    if hint_suffix:
+        was_truncated = head.startswith(_SUMMARY_TRUNC_MARKER)
+        if was_truncated:
+            head = head[len(_SUMMARY_TRUNC_MARKER) :]
+        avail = max_chars - len(prefix) - len(hint_suffix)
+        if avail <= 0:
+            return (prefix + hint_suffix)[:max_chars]
+        if not was_truncated and len(head) <= avail:
+            return f"{prefix}{head}{hint_suffix}"
+        if avail > len(_SUMMARY_TRUNC_MARKER):
+            tail = head[-(avail - len(_SUMMARY_TRUNC_MARKER)) :].lstrip()
+            return f"{prefix}{_SUMMARY_TRUNC_MARKER}{tail}{hint_suffix}"
+        return f"{prefix}{head[-avail:]}{hint_suffix}"
+
+    return combined[:max_chars]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1322,7 +1355,10 @@ class GCmcpWorker:
                         summary = f"{note}\n{parsed.summary}"
                     else:
                         failure_class = classification.failure_class
-                        summary = f"{task.runner} exited with code {exit_code}.\n{parsed.summary}"
+                        summary = _format_bounded_summary(
+                            f"{task.runner} exited with code {exit_code}.\n",
+                            parsed.summary,
+                        )
                     if classification.invalidate_capabilities:
                         self.invalidate_capabilities()
 

@@ -74,8 +74,9 @@ _FIND_MUTATING_FLAGS = frozenset({
 MAX_SHELL_BUFFER_CHARS = 32768
 MAX_SHELL_SUMMARY_CHARS = 4000
 _SSH_CONTROLMASTER_HINT = (
-    '[hint] macOS Seatbelt 沙盒禁止写入 ~/.ssh 与 /tmp，SSH ControlMaster 绑定失败。'
-    '请显式传入 -o ControlMaster=no，或为 git 设置 GIT_SSH_COMMAND="ssh -o ControlMaster=no"。'
+    '[hint] 可能是 macOS Seatbelt 沙盒与 SSH ControlMaster 冲突（沙盒禁止写入 ~/.ssh 与 /tmp）。'
+    '请显式传入 -o ControlMaster=no -o ControlPath=none，或为 git 设置 '
+    'GIT_SSH_COMMAND="ssh -o ControlMaster=no -o ControlPath=none"。'
 )
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -297,9 +298,13 @@ class ShellStreamParser:
         self._stderr: list[str] = []
         self._stdout_len = 0
         self._stderr_len = 0
+        self._saw_ssh_controlmaster_bind_err = False
 
     def feed_line(self, line: str, *, stream: Literal["stdout", "stderr"]) -> StreamUpdate:
         if stream == "stderr":
+            low = line.lower()
+            if "unix_listener: cannot bind" in low and "operation not permitted" in low:
+                self._saw_ssh_controlmaster_bind_err = True
             self._stderr_len = _append_bounded(self._stderr, self._stderr_len, line)
             return StreamUpdate(log_text=f"[stderr] {line}", is_progress=True)
         self._stdout_len = _append_bounded(self._stdout, self._stdout_len, line)
@@ -319,13 +324,8 @@ class ShellStreamParser:
         else:
             combined = out or err or "(no output)"
 
-        err_lower = err.lower()
         hint_suffix = ""
-        if (
-            exit_code not in (None, 0)
-            and "unix_listener: cannot bind" in err_lower
-            and "operation not permitted" in err_lower
-        ):
+        if exit_code not in (None, 0) and self._saw_ssh_controlmaster_bind_err:
             hint_suffix = f"\n{_SSH_CONTROLMASTER_HINT}"
 
         max_body = MAX_SHELL_SUMMARY_CHARS - len(hint_suffix)
