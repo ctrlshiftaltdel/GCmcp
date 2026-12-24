@@ -118,6 +118,7 @@ class ParsedRunResult:
     protocol_valid: bool = True
     side_effects_started: bool = False
     error_code: str | None = None
+    structured_error: str | None = None
 
 
 @dataclass(frozen=True)

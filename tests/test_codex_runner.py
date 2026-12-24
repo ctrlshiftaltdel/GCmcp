@@ -146,9 +146,13 @@ def test_codex_bucket_isolation_domain_split_and_overlap_rejection(tmp_path: Pat
         allow_pos = sbpl.index(f'(allow file-write* (subpath "{bucket_a_ro}"))')
         deny_auth_pos = sbpl.index(f'(deny file-write* (literal "{bucket_a_ro / "auth.json"}"))')
         deny_cfg_pos = sbpl.index(f'(deny file-write* (literal "{bucket_a_ro / "config.toml"}"))')
+        deny_src_auth_pos = sbpl.index(f'(deny file-write* (literal "{codex_src / "auth.json"}"))')
+        deny_src_cfg_pos = sbpl.index(f'(deny file-write* (literal "{codex_src / "config.toml"}"))')
         assert deny_auth_pos > allow_pos
         assert deny_cfg_pos > allow_pos
-        assert str(codex_src) not in sbpl
+        assert deny_src_auth_pos > allow_pos
+        assert deny_src_cfg_pos > allow_pos
+        assert f'(allow file-write* (subpath "{codex_src}"))' not in sbpl
         assert str(bucket_b_ro) not in sbpl
     finally:
         isolation.cleanup_private_task_tmp(bus_dir, t_a_ro.task_id, identity)
@@ -163,6 +167,19 @@ def test_codex_bucket_isolation_domain_split_and_overlap_rejection(tmp_path: Pat
         )
         with pytest.raises(isolation.IsolationError, match="overlapping"):
             bad_runner.build_command(t_a_ro, p_a_ro, tmp_dir)
+
+    # P0-2: project_root overlapping codex_source_dir MUST also fail closed!
+    t_overlap_src = TaskSpec(
+        task_id="task_1700000000_00000009",
+        runner="codex",
+        prompt="bad proj",
+        cwd=str(codex_src),
+        project_root=str(codex_src),
+        mode="workspace",
+    )
+    p_overlap_src = isolation.resolve_execution_policy(t_overlap_src, iso_cfg)
+    with pytest.raises(isolation.IsolationError, match="Codex credential source"):
+        runner.build_command(t_overlap_src, p_overlap_src, tmp_dir)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt enforcement requires macOS")

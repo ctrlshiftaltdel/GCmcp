@@ -1,7 +1,8 @@
-"""OpenAI Codex CLI (`codex`) Runner plugin with bucketed CODEX_HOME isolation and pure JSONL parser."""
+"""OpenAI Codex CLI (`codex`) Runner plugin with bucketed CODEX_HOME isolation and strict JSONL state machine."""
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -10,7 +11,6 @@ import re
 import shutil
 import subprocess
 import threading
-import time
 from typing import Any, Literal
 
 from gcmcp import config as cfg_mod, isolation
@@ -134,8 +134,13 @@ def _validate_codex_home_root(
     bus_dir: Path,
     codex_source_dir: Path,
 ) -> Path:
-    """Fail-closed validation of `GCMCP_CODEX_HOME` root before bucket creation."""
+    """Fail-closed validation of `GCMCP_CODEX_HOME` root & credential source overlap before bucket creation."""
     isolation.assert_no_symlink_components(codex_home_root)
+    isolation.assert_no_symlink_components(codex_source_dir)
+    if _paths_overlap(project_root, codex_source_dir):
+        raise isolation.IsolationError(
+            f"Refusing project_root ({project_root}) overlapping Codex credential source ({codex_source_dir})"
+        )
     resolved = Path(os.path.realpath(str(codex_home_root)))
     home_real = Path(os.path.realpath(str(Path.home())))
     broad_forbidden = {
@@ -189,22 +194,35 @@ def _extract_item_activity(item: dict[str, Any], phase: str) -> str | None:
 
 
 class CodexStreamParser:
-    """Pure JSONL event stream state machine for `codex exec --json` (no `-o` temp file)."""
+    """Strict finite-state JSONL event parser for `codex exec --json` (no `-o` temp file, bounded buffers).
+
+    Legal transitions:
+        INIT -> THREAD_STARTED -> TURN_STARTED -> COMPLETED | FAILED
+        (Any out-of-order, duplicate/conflicting thread_id, or post-terminal event -> PROTOCOL_ERROR)
+    """
 
     def __init__(self) -> None:
         self._stdout_lines: list[str] = []
         self._stderr_lines: list[str] = []
         self._stdout_len = 0
         self._stderr_len = 0
+        self._final_answer_buf: list[str] = []
+        self._final_answer_len = 0
+        self._agent_message_buf: list[str] = []
+        self._agent_message_len = 0
+
+        self._state: Literal["INIT", "THREAD_STARTED", "TURN_STARTED", "COMPLETED", "FAILED", "PROTOCOL_ERROR"] = "INIT"
+        self._protocol_error_reason: str | None = None
         self._session_id: str | None = None
         self._side_effects_started = False
-        self._terminal_state: TerminalState = None
         self._terminal_error: str | None = None
         self._last_error_event: str | None = None
-        self._final_answer_texts: list[str] = []
-        self._agent_message_texts: list[str] = []
         self._usage: dict[str, int] | None = None
-        self._valid_json_events = 0
+
+    def _fail_protocol(self, reason: str) -> None:
+        self._state = "PROTOCOL_ERROR"
+        if not self._protocol_error_reason:
+            self._protocol_error_reason = reason
 
     def feed_line(self, line: str, *, stream: Literal["stdout", "stderr"]) -> StreamUpdate:
         if stream == "stderr":
@@ -226,26 +244,39 @@ class CodexStreamParser:
         ev_type = obj.get("type")
         if not isinstance(ev_type, str):
             return StreamUpdate(log_text=line, is_progress=True)
-        self._valid_json_events += 1
 
         if ev_type == "thread.started":
             tid = obj.get("thread_id")
-            if isinstance(tid, str) and tid.strip():
-                self._session_id = tid.strip()
-            return StreamUpdate(
-                log_text=f"[thread.started] thread_id={self._session_id}\n",
-                session_id=self._session_id,
-                live_activity="thread_started",
-                is_progress=True,
-            )
+            if not isinstance(tid, str) or not UUID_RE.match(tid.strip()):
+                self._fail_protocol(f"Invalid non-UUID thread_id in thread.started: {tid!r}")
+                return StreamUpdate(log_text=f"[protocol_error] invalid thread_id={tid!r}\n", is_progress=True)
+            clean_tid = tid.strip()
+            if self._state == "INIT":
+                self._session_id = clean_tid
+                self._state = "THREAD_STARTED"
+                return StreamUpdate(
+                    log_text=f"[thread.started] thread_id={clean_tid}\n",
+                    session_id=clean_tid,
+                    live_activity="thread_started",
+                    is_progress=True,
+                )
+            if self._session_id != clean_tid:
+                self._fail_protocol(f"Conflicting thread_id: {self._session_id!r} vs {clean_tid!r}")
+            else:
+                self._fail_protocol(f"Duplicate thread.started in state {self._state}")
+            return StreamUpdate(log_text=f"[protocol_error] {self._protocol_error_reason}\n", is_progress=True)
 
         if ev_type == "turn.started":
             self._side_effects_started = True
-            return StreamUpdate(
-                log_text="[turn.started]\n",
-                live_activity="thinking",
-                is_progress=True,
-            )
+            if self._state == "THREAD_STARTED":
+                self._state = "TURN_STARTED"
+                return StreamUpdate(
+                    log_text="[turn.started]\n",
+                    live_activity="thinking",
+                    is_progress=True,
+                )
+            self._fail_protocol(f"Illegal turn.started in state {self._state}")
+            return StreamUpdate(log_text=f"[protocol_error] {self._protocol_error_reason}\n", is_progress=True)
 
         if ev_type in ("item.started", "item.updated", "item.completed"):
             item = obj.get("item")
@@ -254,15 +285,28 @@ class CodexStreamParser:
             itype = str(item.get("type") or "")
             if itype in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
                 self._side_effects_started = True
+            if self._state in ("COMPLETED", "FAILED"):
+                self._fail_protocol(f"Unexpected {ev_type} after terminal state {self._state}")
+                return StreamUpdate(log_text="", is_progress=True)
             phase = ev_type.split(".", 1)[1]
             activity = _extract_item_activity(item, phase)
 
             if ev_type == "item.completed" and itype == "agent_message":
                 text = str(item.get("text") or "").strip()
                 if text:
-                    self._agent_message_texts.append(text)
+                    sep = "\n\n" if self._agent_message_buf else ""
+                    self._agent_message_len = _append_bounded(
+                        self._agent_message_buf,
+                        self._agent_message_len,
+                        sep + text,
+                    )
                     if item.get("phase") == "final_answer":
-                        self._final_answer_texts.append(text)
+                        fsep = "\n\n" if self._final_answer_buf else ""
+                        self._final_answer_len = _append_bounded(
+                            self._final_answer_buf,
+                            self._final_answer_len,
+                            fsep + text,
+                        )
                     return StreamUpdate(
                         log_text=f"[agent_message] {text}\n",
                         live_activity=activity,
@@ -289,7 +333,10 @@ class CodexStreamParser:
             return StreamUpdate(log_text="", live_activity=activity, is_progress=True)
 
         if ev_type == "turn.completed":
-            self._terminal_state = "completed"
+            if self._state != "TURN_STARTED":
+                self._fail_protocol(f"Illegal turn.completed in state {self._state}")
+                return StreamUpdate(log_text=f"[protocol_error] {self._protocol_error_reason}\n", is_progress=True)
+            self._state = "COMPLETED"
             self._last_error_event = None
             raw_usage = obj.get("usage")
             if isinstance(raw_usage, dict):
@@ -311,7 +358,6 @@ class CodexStreamParser:
             )
 
         if ev_type == "turn.failed":
-            self._terminal_state = "failed"
             err = obj.get("error")
             msg = ""
             if isinstance(err, dict):
@@ -320,6 +366,10 @@ class CodexStreamParser:
                 msg = err.strip()
             if msg:
                 self._terminal_error = msg
+            if self._state in ("INIT", "THREAD_STARTED", "TURN_STARTED"):
+                self._state = "FAILED"
+            else:
+                self._fail_protocol(f"Illegal turn.failed in state {self._state}")
             return StreamUpdate(
                 log_text=f"[turn.failed] {msg}\n",
                 live_activity="turn_failed",
@@ -351,26 +401,39 @@ class CodexStreamParser:
 
         terminal_state: TerminalState
         protocol_valid: bool
-        if self._terminal_state == "completed":
+        error_code: str | None = None
+        structured_error: str | None = None
+
+        if self._state == "COMPLETED":
             terminal_state = "completed"
             protocol_valid = True
-        elif self._terminal_state == "failed":
+        elif self._state == "FAILED":
             terminal_state = "failed"
             protocol_valid = True
+            error_code = "turn_failed"
+            structured_error = self._terminal_error or self._last_error_event
+        elif self._state == "PROTOCOL_ERROR":
+            terminal_state = "failed"
+            protocol_valid = False
+            error_code = "protocol_error"
+            structured_error = self._protocol_error_reason or self._terminal_error
         elif self._last_error_event:
             terminal_state = "failed"
             protocol_valid = True
+            error_code = "error_event"
+            structured_error = self._last_error_event
         else:
             terminal_state = "incomplete"
             protocol_valid = False
+            error_code = "incomplete_stream"
 
-        answer_parts = self._final_answer_texts or self._agent_message_texts
-        answer_text = "\n\n".join(answer_parts).strip()
+        final_text = "".join(self._final_answer_buf).strip()
+        agent_text = "".join(self._agent_message_buf).strip()
+        answer_text = final_text or agent_text
 
-        if prefer_error or terminal_state in ("failed", "incomplete"):
+        if prefer_error or not protocol_valid or terminal_state in ("failed", "incomplete"):
             err = (
-                self._terminal_error
-                or self._last_error_event
+                structured_error
                 or raw_stderr
                 or answer_text
                 or raw_stdout
@@ -381,21 +444,16 @@ class CodexStreamParser:
             body = answer_text or raw_stdout or raw_stderr or "(no output)"
             summary = _truncate_tail(body, MAX_SUMMARY_CHARS)
 
-        error_code: str | None = None
-        if terminal_state == "failed":
-            error_code = "turn_failed"
-        elif terminal_state == "incomplete":
-            error_code = "incomplete_stream"
-
         return ParsedRunResult(
             summary=summary,
-            session_id=self._session_id,
+            session_id=self._session_id if protocol_valid else None,
             token_usage=self._usage,
             denied_actions=[],
             terminal_state=terminal_state,
             protocol_valid=protocol_valid,
             side_effects_started=self._side_effects_started,
             error_code=error_code,
+            structured_error=structured_error,
         )
 
 
@@ -456,6 +514,59 @@ def _read_models_cache(codex_source_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _classify_error_text(text: str) -> FailureClassification | None:
+    lower = text.lower()
+    if any(
+        tok in lower
+        for tok in (
+            "hit your usage limit",
+            "usage limit",
+            "quota exceeded",
+            "insufficient_quota",
+            "billing hard limit",
+            "credit balance",
+        )
+    ):
+        return FailureClassification(
+            failure_class="quota_exhausted",
+            retryable_startup=False,
+            invalidate_capabilities=True,
+            reason="quota_exhausted",
+        )
+    if any(
+        tok in lower
+        for tok in (
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "http 429",
+            "status 429",
+            "429 too many",
+        )
+    ):
+        return FailureClassification(
+            failure_class="rate_limited",
+            retryable_startup=False,
+            invalidate_capabilities=True,
+            reason="rate_limited",
+        )
+    if any(
+        tok in lower
+        for tok in (
+            "unauthorized",
+            "unauthenticated",
+            "invalid_api_key",
+            "invalid api key",
+            "401 unauthorized",
+            "login required",
+            "authentication failed",
+            "not logged in",
+        )
+    ):
+        return FailureClassification(failure_class="auth_error", reason="auth_error")
+    return None
+
+
 class CodexRunner:
     """Runner plugin for OpenAI Codex CLI (`codex-cli 0.180.0+`)."""
 
@@ -482,7 +593,7 @@ class CodexRunner:
         return self._explicit_bus_dir or cfg_mod.get_bus_dir()
 
     def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
-        del policy
+        isolation.validate_policy_combination(policy.mode, policy.effective_write_policy, policy.approval_mode)
         if not task.prompt.strip():
             raise ValueError("Task prompt cannot be empty")
         if task.effort and task.effort.strip().lower() not in VALID_CODEX_EFFORTS:
@@ -529,35 +640,61 @@ class CodexRunner:
     def _prepare_codex_bucket(self, policy: ResolvedExecutionPolicy) -> Path:
         """Create/validate isolated `(policy_domain, project_root_hash)` CODEX_HOME bucket with locked bindings."""
         bucket = self._compute_bucket_path(policy)
+        root = bucket.parents[1]
+        isolation.ensure_safe_runner_state_dir(root)
         lock = _get_bucket_lock(str(bucket))
+        lock_file = root / ".bucket.lock"
         with lock:
-            isolation.ensure_safe_runner_state_dir(bucket)
+            lf_fd = os.open(
+                str(lock_file),
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
             try:
-                os.chmod(bucket, 0o700)
-            except OSError:
-                pass
-            for entry_name in ("auth.json", "config.toml"):
-                src = self.codex_source_dir / entry_name
-                dst = bucket / entry_name
-                if src.exists() or src.is_symlink():
-                    if src.is_symlink() or not src.is_file():
-                        raise isolation.IsolationError(
-                            f"Refusing non-regular or symlink Codex source file: {src}"
-                        )
-                    src_real = Path(os.path.realpath(str(src)))
-                    if dst.is_dir() and not dst.is_symlink():
-                        raise isolation.IsolationError(
-                            f"Refusing unexpected directory at Codex bucket entry: {dst}"
-                        )
-                    if dst.is_symlink():
-                        if os.readlink(dst) != str(src_real):
+                fcntl.flock(lf_fd, fcntl.LOCK_EX)
+                isolation.ensure_safe_runner_state_dir(bucket)
+                try:
+                    os.chmod(bucket, 0o700)
+                except OSError as exc:
+                    raise isolation.IsolationError(f"Failed setting mode 0700 on Codex bucket {bucket}: {exc}") from exc
+
+                for entry_name in ("auth.json", "config.toml"):
+                    src = self.codex_source_dir / entry_name
+                    dst = bucket / entry_name
+                    if src.exists() or src.is_symlink():
+                        isolation.assert_no_symlink_components(src)
+                        if src.is_symlink() or not src.is_file():
+                            raise isolation.IsolationError(
+                                f"Refusing non-regular or symlink Codex source file: {src}"
+                            )
+                        src_real = Path(os.path.realpath(str(src)))
+                        if dst.is_dir() and not dst.is_symlink():
+                            raise isolation.IsolationError(
+                                f"Refusing unexpected directory at Codex bucket entry: {dst}"
+                            )
+                        if dst.is_symlink():
+                            if os.readlink(dst) != str(src_real):
+                                dst.unlink()
+                                dst.symlink_to(src_real)
+                        elif dst.exists():
                             dst.unlink()
                             dst.symlink_to(src_real)
-                    elif dst.exists():
-                        dst.unlink()
-                        dst.symlink_to(src_real)
+                        else:
+                            dst.symlink_to(src_real)
                     else:
-                        dst.symlink_to(src_real)
+                        # P1-6: Source missing -> never leave stale/unverified entry in bucket!
+                        if dst.is_dir() and not dst.is_symlink():
+                            raise isolation.IsolationError(
+                                f"Refusing unexpected directory at missing Codex entry: {dst}"
+                            )
+                        if dst.is_symlink() or dst.exists():
+                            dst.unlink()
+            finally:
+                try:
+                    fcntl.flock(lf_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(lf_fd)
         return bucket
 
     def sandbox_write_spec(
@@ -565,7 +702,7 @@ class CodexRunner:
         env: dict[str, str],
         policy: ResolvedExecutionPolicy,
     ) -> SandboxWriteSpec:
-        """Allow writes ONLY to this project+domain's CODEX_HOME bucket; deny auth.json & config.toml."""
+        """Allow writes ONLY to this project+domain's CODEX_HOME bucket; deny bucket + source credentials."""
         bucket_str = env.get("CODEX_HOME")
         if bucket_str:
             bucket = Path(bucket_str)
@@ -578,13 +715,21 @@ class CodexRunner:
             bucket = self._prepare_codex_bucket(policy)
 
         isolation.ensure_safe_runner_state_dir(bucket)
-        deny_literals = (
+        deny_list: list[Path] = [
             bucket / "auth.json",
             bucket / "config.toml",
-        )
+        ]
+        # P0-2: Also explicitly deny writes to the real credential source paths if source dir exists.
+        if self.codex_source_dir.is_dir() and not self.codex_source_dir.is_symlink():
+            deny_list.extend(
+                [
+                    self.codex_source_dir / "auth.json",
+                    self.codex_source_dir / "config.toml",
+                ]
+            )
         return SandboxWriteSpec(
             subpaths=(bucket,),
-            deny_literals=deny_literals,
+            deny_literals=tuple(deny_list),
         )
 
     def build_command(
@@ -594,33 +739,26 @@ class CodexRunner:
         task_tmp_dir: Path,
     ) -> BuiltCommand:
         del task_tmp_dir  # Pure JSONL stream; no `-o` output file in task_tmp_dir.
-        bucket = self._prepare_codex_bucket(policy)
+        # P2-2: Validate converged policy matrix BEFORE any filesystem side effects (_prepare_codex_bucket).
+        isolation.validate_policy_combination(policy.mode, policy.effective_write_policy, policy.approval_mode)
 
-        # Converged policy mapping (P0-3): only explicit legal combinations are accepted.
         bypass_sandbox = False
         if policy.effective_write_policy in ("readonly", "workspace"):
-            if policy.mode not in ("read_only", "workspace"):
-                raise isolation.IsolationError(
-                    f"Illegal restricted Codex policy combination: mode={policy.mode!r}, "
-                    f"effective_write_policy={policy.effective_write_policy!r}"
-                )
             # Outer macOS Seatbelt enforces readonly/workspace; disable nested Codex Seatbelt to avoid EPERM.
             global_flags = ["-a", "never", "-s", "danger-full-access", "-C", str(policy.cwd)]
         elif policy.mode == "full" and policy.effective_write_policy == "host":
             if policy.approval_mode == "auto":
                 global_flags = ["-C", str(policy.cwd)]
                 bypass_sandbox = True
-            elif policy.approval_mode == "default":
-                global_flags = ["-s", "workspace-write", "-C", str(policy.cwd)]
             else:
-                raise isolation.IsolationError(
-                    f"Unsupported approval_mode={policy.approval_mode!r} for Codex host execution"
-                )
+                global_flags = ["-s", "workspace-write", "-C", str(policy.cwd)]
         else:
             raise isolation.IsolationError(
                 f"Illegal Codex policy combination: mode={policy.mode!r}, "
                 f"effective_write_policy={policy.effective_write_policy!r}"
             )
+
+        bucket = self._prepare_codex_bucket(policy)
 
         sub_flags = ["--json", "--skip-git-repo-check"]
         if bypass_sandbox:
@@ -673,68 +811,26 @@ class CodexRunner:
         if exit_code == 0 and parsed.protocol_valid and parsed.terminal_state == "completed":
             return FailureClassification(failure_class="ok")
 
-        # Structured stream error takes precedence over stderr noise.
-        primary = (parsed.summary or "").lower()
-        fallback = (stderr_tail or "").lower()
-        combined = f"{primary}\n{fallback}"
+        # P2-1: Strictly prioritize structured stream errors BEFORE stderr fallback!
+        if parsed.structured_error:
+            hit = _classify_error_text(parsed.structured_error)
+            if hit is not None:
+                return hit
+            if not parsed.protocol_valid or parsed.error_code == "protocol_error":
+                return FailureClassification(failure_class="protocol_error", reason=parsed.error_code or "protocol_error")
 
-        if any(
-            tok in combined
-            for tok in (
-                "hit your usage limit",
-                "usage limit",
-                "quota exceeded",
-                "insufficient_quota",
-                "billing hard limit",
-                "credit balance",
-            )
-        ):
-            return FailureClassification(
-                failure_class="quota_exhausted",
-                retryable_startup=False,
-                invalidate_capabilities=True,
-                reason="quota_exhausted",
-            )
-
-        if any(
-            tok in combined
-            for tok in (
-                "rate limit",
-                "rate_limit",
-                "too many requests",
-                "http 429",
-                "status 429",
-                "429 too many",
-            )
-        ):
-            return FailureClassification(
-                failure_class="rate_limited",
-                retryable_startup=False,
-                invalidate_capabilities=True,
-                reason="rate_limited",
-            )
-
-        if any(
-            tok in combined
-            for tok in (
-                "unauthorized",
-                "unauthenticated",
-                "invalid_api_key",
-                "invalid api key",
-                "401 unauthorized",
-                "login required",
-                "authentication failed",
-                "not logged in",
-            )
-        ):
-            return FailureClassification(failure_class="auth_error", reason="auth_error")
+        if stderr_tail:
+            hit = _classify_error_text(stderr_tail)
+            if hit is not None:
+                return hit
 
         zero_tokens = parsed.token_usage is None or parsed.token_usage.get("total_tokens", 0) == 0
+        diag_text = f"{parsed.structured_error or ''}\n{stderr_tail or ''}".lower()
         if (
             not parsed.side_effects_started
             and zero_tokens
             and any(
-                tok in combined
+                tok in diag_text
                 for tok in (
                     "connection reset by peer",
                     "tls handshake timeout",
@@ -753,7 +849,7 @@ class CodexRunner:
                 reason="transient_startup_error",
             )
 
-        if exit_code == 0 and (not parsed.protocol_valid or parsed.terminal_state == "incomplete"):
-            return FailureClassification(failure_class="protocol_error", reason="incomplete_stream")
+        if not parsed.protocol_valid or (exit_code == 0 and parsed.terminal_state == "incomplete"):
+            return FailureClassification(failure_class="protocol_error", reason=parsed.error_code or "incomplete_stream")
 
         return FailureClassification(failure_class="runtime_error")

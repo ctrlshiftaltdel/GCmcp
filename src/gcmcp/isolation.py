@@ -185,18 +185,18 @@ class IsolationConfig:
                 config_error="; ".join(errors),
             )
 
-        allow_host = ((default_policy == "host") or (explicit_max == "host")) if explicit_allow_host is None else explicit_allow_host
+        allow_host = False if explicit_allow_host is None else explicit_allow_host
         if explicit_max is not None:
             max_policy = explicit_max
-            if max_policy == "host" and explicit_allow_host is False:
-                errors.append("Conflicting config: GCMCP_MAX_WRITE_POLICY='host' with GCMCP_ALLOW_HOST_POLICY=0")
+            if max_policy == "host" and not allow_host:
+                errors.append("Conflicting config: GCMCP_MAX_WRITE_POLICY='host' requires GCMCP_ALLOW_HOST_POLICY=1")
             elif max_policy != "host":
                 allow_host = False
         else:
             max_policy = "host" if allow_host else default_policy
 
         if default_policy == "host" and not allow_host:
-            errors.append("Conflicting config: GCMCP_DEFAULT_WRITE_POLICY='host' with GCMCP_ALLOW_HOST_POLICY=0")
+            errors.append("Conflicting config: GCMCP_DEFAULT_WRITE_POLICY='host' requires GCMCP_ALLOW_HOST_POLICY=1")
         if default_policy in POLICY_RANK and max_policy in POLICY_RANK:
             if POLICY_RANK[default_policy] > POLICY_RANK[max_policy]:
                 errors.append(
@@ -247,6 +247,32 @@ def validate_config(config: IsolationConfig) -> None:
     for root_entry in config.host_allowed_roots:
         if is_overly_broad_root(root_entry):
             raise IsolationError(f"Refusing overly broad authorized root in GCMCP_HOST_ALLOWED_ROOTS: {root_entry}")
+
+
+def validate_policy_combination(
+    mode: str,
+    effective_write_policy: str,
+    approval_mode: str,
+) -> None:
+    """Authoritative check of the converged (mode, effective_write_policy, approval_mode) matrix."""
+    if mode not in ("read_only", "workspace", "full"):
+        raise IsolationError(f"Unsupported execution mode: {mode!r}")
+    if effective_write_policy not in VALID_WRITE_POLICIES:
+        raise IsolationError(f"Unsupported effective_write_policy: {effective_write_policy!r}")
+    if approval_mode not in ("default", "auto"):
+        raise IsolationError(f"Unsupported approval_mode: {approval_mode!r}")
+    if mode == "read_only" and effective_write_policy != "readonly":
+        raise IsolationError(
+            f"Policy conflict: mode='read_only' requires effective_write_policy='readonly', got {effective_write_policy!r}"
+        )
+    if mode == "workspace" and effective_write_policy == "host":
+        raise IsolationError("Policy conflict: mode='workspace' cannot use effective_write_policy='host'")
+    if mode == "full" and effective_write_policy != "host":
+        raise IsolationError(
+            f"Policy conflict: mode='full' requires effective_write_policy='host', got {effective_write_policy!r}"
+        )
+    if effective_write_policy == "readonly" and approval_mode == "auto":
+        raise IsolationError("Policy conflict: approval_mode='auto' is not allowed with effective_write_policy='readonly'")
 
 
 def resolve_execution_policy(
@@ -335,10 +361,7 @@ def resolve_execution_policy(
             raise IsolationError("Policy conflict: default_policy='host' requires mode='full'")
         effective_wp = (requested_wp or config.default_policy)  # type: ignore[assignment]
 
-    if effective_wp == "host" and mode != "full":
-        raise IsolationError("Policy conflict: effective_write_policy='host' requires mode='full'")
-    if effective_wp == "readonly" and approval_mode == "auto":
-        raise IsolationError("Policy conflict: approval_mode='auto' is not allowed with effective_write_policy='readonly'")
+    validate_policy_combination(mode, effective_wp, approval_mode)
 
     max_pol = config.effective_max_policy()
     if POLICY_RANK[effective_wp] > POLICY_RANK[max_pol]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
+from dataclasses import dataclass, field
 from datetime import datetime
 import fcntl
 import logging
@@ -27,6 +28,7 @@ from gcmcp.runners.base import (
     FailureClassification,
     ParsedRunResult,
     ResolvedExecutionPolicy,
+    StreamEventParser,
     TaskSpec,
 )
 
@@ -38,7 +40,8 @@ DEFAULT_ROOT_IDLE_TIMEOUT = 75
 DEFAULT_STARTUP_RETRY_MAX = 2
 DEFAULT_STARTUP_RETRY_DELAY = 3.0
 DEFAULT_TASK_LOG_MAX_BYTES = 2 * 1024 * 1024
-MAX_STREAM_LINE_CHARS = 2 * 1024 * 1024
+MAX_STREAM_LINE_BYTES = 2 * 1024 * 1024
+MAX_STREAM_LINE_CHARS = MAX_STREAM_LINE_BYTES
 MAX_STDERR_TAIL_BYTES = 64 * 1024
 MAX_GIT_DIFF_CHARS = 600
 LIVE_ACTIVITY_THROTTLE_SECONDS = 0.4
@@ -422,8 +425,26 @@ def _collect_git_diff_stat(
     return text if len(text) <= MAX_GIT_DIFF_CHARS else text[: MAX_GIT_DIFF_CHARS - 20].rstrip() + "\n...[truncated]"
 
 
+def _iter_bounded_lines_bytes(pipe: IO[bytes], max_bytes: int = MAX_STREAM_LINE_BYTES) -> Iterator[str]:
+    """Yield newline-delimited UTF-8 lines capped strictly at `max_bytes` raw bytes without buffering OOM."""
+    while True:
+        raw = pipe.readline(max_bytes)
+        if not raw:
+            break
+        if len(raw) < max_bytes or raw.endswith(b"\n"):
+            yield raw.decode("utf-8", errors="replace")
+            continue
+        prefix = raw[:4096].decode("utf-8", errors="replace")
+        truncated = prefix + "...[line truncated: exceeded stream line limit]...\n"
+        while True:
+            discard = pipe.readline(65536)
+            if not discard or discard.endswith(b"\n"):
+                break
+        yield truncated
+
+
 def _iter_bounded_lines(pipe: IO[str], max_chars: int = MAX_STREAM_LINE_CHARS) -> Iterator[str]:
-    """Yield newline-delimited lines capped at `max_chars`; drain oversized lines without buffering OOM."""
+    """Yield newline-delimited text lines capped at `max_chars`; drain oversized lines without buffering OOM."""
     while True:
         chunk = pipe.readline(max_chars)
         if not chunk:
@@ -437,6 +458,20 @@ def _iter_bounded_lines(pipe: IO[str], max_chars: int = MAX_STREAM_LINE_CHARS) -
             if not discard or discard.endswith("\n"):
                 break
         yield truncated
+
+
+@dataclass
+class _AttemptContext:
+    """Isolated per-attempt mutable state so lingering pump threads cannot pollute a later attempt."""
+
+    parser: StreamEventParser
+    parser_lock: threading.Lock = field(default_factory=threading.Lock)
+    state_lock: threading.Lock = field(default_factory=threading.Lock)
+    stderr_tail_chunks: deque[str] = field(default_factory=deque)
+    stderr_tail_bytes: int = 0
+    last_out_mono: float = field(default_factory=time.monotonic)
+    last_activity_write_mono: float = 0.0
+    root_idle_since: float | None = None
 
 
 def send_notification(title: str, message: str) -> None:
@@ -471,7 +506,8 @@ class GCmcpWorker:
         self.config = worker_config or cfg_mod.WorkerConfig.from_env()
         self.iso_config = isolation_config or isolation.IsolationConfig.from_env()
         self.registry = registry or build_default_registry(
-            allow_host_commands=cfg_mod.parse_env_bool("GCMCP_ALLOW_HOST_COMMANDS", True)
+            allow_host_commands=cfg_mod.parse_env_bool("GCMCP_ALLOW_HOST_COMMANDS", True),
+            bus_dir=self.config.bus_dir,
         )
         self.register_signals = register_signals
         self.task_timeout = task_timeout
@@ -598,16 +634,46 @@ class GCmcpWorker:
                     break
                 self._probe_wakeup.wait(timeout=min(1.0, rem))
 
+    def _build_session_conflict_fallback_payload(
+        self, payload: dict[str, Any], exc: db.SessionBindingConflictError
+    ) -> dict[str, Any]:
+        fallback = dict(payload)
+        fallback["status"] = "failed"
+        fallback["exit_code"] = -4
+        fallback["failure_class"] = "protocol_error"
+        fallback["session_id"] = None
+        fallback["summary"] = f"Session binding conflict: {exc}"[:4000]
+        return fallback
+
     def _commit_terminal_with_retry(self, payload: dict[str, Any]) -> bool:
         delays = (0.05, 0.1, 0.2, 0.4, 0.8)
+        active_payload = payload
         for attempt in range(len(delays) + 1):
             try:
-                return db.complete_task(bus_dir=self.config.bus_dir, **payload)
+                return db.complete_task(bus_dir=self.config.bus_dir, **active_payload)
+            except db.SessionBindingConflictError as exc:
+                logger.error(
+                    "Session binding conflict committing terminal state for %s; recording failed terminal state without session_id: %s",
+                    active_payload["task_id"],
+                    exc,
+                )
+                active_payload = self._build_session_conflict_fallback_payload(active_payload, exc)
+                try:
+                    return db.complete_task(bus_dir=self.config.bus_dir, **active_payload)
+                except Exception as fb_exc:
+                    logger.error(
+                        "Failed immediate fallback commit for %s; queueing fallback retry: %s",
+                        active_payload["task_id"],
+                        fb_exc,
+                    )
+                    with self._lock:
+                        self._terminal_retry_queue.append(active_payload)
+                    return False
             except Exception as exc:
                 if attempt < len(delays):
                     logger.warning(
                         "Transient DB error committing terminal state for %s (attempt %d): %s",
-                        payload["task_id"],
+                        active_payload["task_id"],
                         attempt + 1,
                         exc,
                     )
@@ -615,11 +681,11 @@ class GCmcpWorker:
                 else:
                     logger.error(
                         "Exhausted retries committing terminal state for %s; queueing fallback retry: %s",
-                        payload["task_id"],
+                        active_payload["task_id"],
                         exc,
                     )
                     with self._lock:
-                        self._terminal_retry_queue.append(payload)
+                        self._terminal_retry_queue.append(active_payload)
                     return False
         return False
 
@@ -633,6 +699,12 @@ class GCmcpWorker:
         for item in pending:
             try:
                 db.complete_task(bus_dir=self.config.bus_dir, **item)
+            except db.SessionBindingConflictError as exc:
+                fallback = self._build_session_conflict_fallback_payload(item, exc)
+                try:
+                    db.complete_task(bus_dir=self.config.bus_dir, **fallback)
+                except Exception:
+                    still_failed.append(fallback)
             except Exception:
                 still_failed.append(item)
         if still_failed:
@@ -821,21 +893,94 @@ class GCmcpWorker:
                 timed_out = False
                 idle_timed_out = False
                 root_idle_timed_out = False
+                io_incomplete = False
                 proc_rc: int | None = None
 
+                def _feed_stdin(pipe: IO[bytes] | None, payload: bytes) -> None:
+                    if pipe is None:
+                        return
+                    try:
+                        pipe.write(payload)
+                        pipe.flush()
+                    except (BrokenPipeError, OSError):
+                        pass
+                    finally:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+
+                def _pump(pipe: IO[bytes] | None, stream_name: str, ctx: _AttemptContext) -> None:
+                    if pipe is None:
+                        return
+                    try:
+                        for line in _iter_bounded_lines_bytes(pipe):
+                            try:
+                                with ctx.parser_lock:
+                                    upd = ctx.parser.feed_line(line, stream=stream_name)  # type: ignore[arg-type]
+                            except Exception as exc:
+                                logger.debug("Stream parser error on %s (%s): %s", task.task_id, stream_name, exc)
+                                _append_log(f"[stderr] {line}" if stream_name == "stderr" else line)
+                                with ctx.state_lock:
+                                    ctx.last_out_mono = time.monotonic()
+                                continue
+
+                            now_p = time.monotonic()
+                            safe_sid: str | None = None
+                            if upd.session_id and (task.session_id is None or upd.session_id == task.session_id):
+                                safe_sid = upd.session_id
+                            should_write_meta = False
+                            with ctx.state_lock:
+                                ctx.last_out_mono = now_p
+                                if upd.root_idle_detected:
+                                    if ctx.root_idle_since is None:
+                                        ctx.root_idle_since = now_p
+                                elif upd.is_progress:
+                                    ctx.root_idle_since = None
+                                if safe_sid:
+                                    should_write_meta = True
+                                    ctx.last_activity_write_mono = now_p
+                                elif upd.live_activity and (now_p - ctx.last_activity_write_mono >= LIVE_ACTIVITY_THROTTLE_SECONDS):
+                                    should_write_meta = True
+                                    ctx.last_activity_write_mono = now_p
+
+                            if stream_name == "stderr":
+                                clipped = line if len(line) <= 4096 else line[:4096] + "...[stderr line clipped]\n"
+                                clipped_b = len(clipped.encode("utf-8", errors="replace"))
+                                with ctx.state_lock:
+                                    ctx.stderr_tail_chunks.append(clipped)
+                                    ctx.stderr_tail_bytes += clipped_b
+                                    while len(ctx.stderr_tail_chunks) > 40 or ctx.stderr_tail_bytes > MAX_STDERR_TAIL_BYTES:
+                                        old = ctx.stderr_tail_chunks.popleft()
+                                        ctx.stderr_tail_bytes -= len(old.encode("utf-8", errors="replace"))
+                            if upd.log_text:
+                                _append_log(upd.log_text)
+                            if should_write_meta:
+                                try:
+                                    db.set_task_runtime_meta(
+                                        task.task_id,
+                                        live_activity=upd.live_activity,
+                                        session_id=safe_sid,
+                                        runner=task.runner,
+                                        project_root=str(policy.project_root),
+                                        policy_domain=policy_domain,
+                                        bus_dir=self.config.bus_dir,
+                                    )
+                                except Exception:
+                                    pass
+                    finally:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+
                 for attempt in range(max_attempts):
-                    parser = runner.create_stream_parser()
-                    parser_lock = threading.Lock()
-                    stderr_tail_chunks: deque[str] = deque()
-                    stderr_tail_bytes = 0
-                    state_lock = threading.Lock()
-                    last_out_mono = time.monotonic()
-                    last_activity_write_mono = 0.0
-                    root_idle_since: float | None = None
+                    ctx = _AttemptContext(parser=runner.create_stream_parser())
                     cancelled = False
                     timed_out = False
                     idle_timed_out = False
                     root_idle_timed_out = False
+                    io_incomplete = False
                     use_stdin = built.stdin_data is not None
 
                     # Atomic pre-launch shutdown/cancel check + active proc registration (P0-7).
@@ -850,10 +995,8 @@ class GCmcpWorker:
                             stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            bufsize=1,
+                            text=False,
+                            bufsize=0,
                             start_new_session=True,
                         )
                         self._active_procs[task.task_id] = proc
@@ -869,91 +1012,16 @@ class GCmcpWorker:
                     except Exception:
                         pass
 
-                    def _feed_stdin(pipe: IO[str] | None, payload: str) -> None:
-                        if pipe is None:
-                            return
-                        try:
-                            pipe.write(payload)
-                            pipe.flush()
-                        except (BrokenPipeError, OSError):
-                            pass
-                        finally:
-                            try:
-                                pipe.close()
-                            except OSError:
-                                pass
-
-                    def _pump(pipe: IO[str] | None, stream_name: str) -> None:
-                        nonlocal last_out_mono, last_activity_write_mono, root_idle_since, stderr_tail_bytes
-                        if pipe is None:
-                            return
-                        try:
-                            for line in _iter_bounded_lines(pipe):
-                                try:
-                                    with parser_lock:
-                                        upd = parser.feed_line(line, stream=stream_name)  # type: ignore[arg-type]
-                                except Exception as exc:
-                                    logger.debug("Stream parser error on %s (%s): %s", task.task_id, stream_name, exc)
-                                    _append_log(f"[stderr] {line}" if stream_name == "stderr" else line)
-                                    with state_lock:
-                                        last_out_mono = time.monotonic()
-                                    continue
-
-                                now_p = time.monotonic()
-                                safe_sid: str | None = None
-                                if upd.session_id and (task.session_id is None or upd.session_id == task.session_id):
-                                    safe_sid = upd.session_id
-                                should_write_meta = False
-                                with state_lock:
-                                    last_out_mono = now_p
-                                    if upd.root_idle_detected:
-                                        if root_idle_since is None:
-                                            root_idle_since = now_p
-                                    elif upd.is_progress:
-                                        root_idle_since = None
-                                    if safe_sid:
-                                        should_write_meta = True
-                                        last_activity_write_mono = now_p
-                                    elif upd.live_activity and (now_p - last_activity_write_mono >= LIVE_ACTIVITY_THROTTLE_SECONDS):
-                                        should_write_meta = True
-                                        last_activity_write_mono = now_p
-
-                                if stream_name == "stderr":
-                                    clipped = line if len(line) <= 4096 else line[:4096] + "...[stderr line clipped]\n"
-                                    clipped_b = len(clipped.encode("utf-8", errors="replace"))
-                                    with state_lock:
-                                        stderr_tail_chunks.append(clipped)
-                                        stderr_tail_bytes += clipped_b
-                                        while len(stderr_tail_chunks) > 40 or stderr_tail_bytes > MAX_STDERR_TAIL_BYTES:
-                                            old = stderr_tail_chunks.popleft()
-                                            stderr_tail_bytes -= len(old.encode("utf-8", errors="replace"))
-                                if upd.log_text:
-                                    _append_log(upd.log_text)
-                                if should_write_meta:
-                                    try:
-                                        db.set_task_runtime_meta(
-                                            task.task_id,
-                                            live_activity=upd.live_activity,
-                                            session_id=safe_sid,
-                                            runner=task.runner,
-                                            project_root=str(policy.project_root),
-                                            policy_domain=policy_domain,
-                                            bus_dir=self.config.bus_dir,
-                                        )
-                                    except Exception:
-                                        pass
-                        finally:
-                            try:
-                                pipe.close()
-                            except OSError:
-                                pass
-
                     t_in: threading.Thread | None = None
                     if use_stdin and built.stdin_data is not None:
-                        t_in = threading.Thread(target=_feed_stdin, args=(proc.stdin, built.stdin_data), daemon=True)
+                        t_in = threading.Thread(
+                            target=_feed_stdin,
+                            args=(proc.stdin, built.stdin_data.encode("utf-8")),
+                            daemon=True,
+                        )
                         t_in.start()
-                    t_out = threading.Thread(target=_pump, args=(proc.stdout, "stdout"), daemon=True)
-                    t_err = threading.Thread(target=_pump, args=(proc.stderr, "stderr"), daemon=True)
+                    t_out = threading.Thread(target=_pump, args=(proc.stdout, "stdout", ctx), daemon=True)
+                    t_err = threading.Thread(target=_pump, args=(proc.stderr, "stderr", ctx), daemon=True)
                     t_out.start()
                     t_err.start()
 
@@ -964,9 +1032,9 @@ class GCmcpWorker:
                             _terminate_process_group(proc, grace_seconds=self.shutdown_grace_seconds)
                             break
                         now_m = time.monotonic()
-                        with state_lock:
-                            cur_last = last_out_mono
-                            cur_root_idle = root_idle_since
+                        with ctx.state_lock:
+                            cur_last = ctx.last_out_mono
+                            cur_root_idle = ctx.root_idle_since
                         if now_m - start_mono >= task.timeout_seconds:
                             timed_out = True
                             _terminate_process_group(proc, grace_seconds=self.shutdown_grace_seconds)
@@ -1004,23 +1072,31 @@ class GCmcpWorker:
                         t_in.join(timeout=join_timeout)
                     t_out.join(timeout=join_timeout)
                     t_err.join(timeout=join_timeout)
+                    io_incomplete = (
+                        t_out.is_alive()
+                        or t_err.is_alive()
+                        or (t_in is not None and t_in.is_alive())
+                    )
                     proc_rc = proc.returncode
-                    with parser_lock:
-                        parsed = parser.finalize(
+                    with ctx.parser_lock:
+                        parsed = ctx.parser.finalize(
                             exit_code=proc_rc,
                             aux_files=built.aux_files,
                             prefer_error=(proc_rc != 0),
                         )
+                    with ctx.state_lock:
+                        stderr_tail_text = "".join(ctx.stderr_tail_chunks)
                     classification = runner.classify_failure(
                         exit_code=proc_rc,
                         parsed=parsed,
-                        stderr_tail="".join(stderr_tail_chunks),
+                        stderr_tail=stderr_tail_text,
                     )
                     if (
                         not cancelled
                         and not timed_out
                         and not idle_timed_out
                         and not root_idle_timed_out
+                        and not io_incomplete
                         and classification.retryable_startup
                         and not parsed.side_effects_started
                         and attempt + 1 < max_attempts
@@ -1043,7 +1119,11 @@ class GCmcpWorker:
                     cancelled = True
 
                 resume_session_mismatch = bool(
-                    task.session_id and parsed.session_id and parsed.session_id != task.session_id
+                    task.session_id
+                    and (
+                        (parsed.terminal_state is not None and parsed.session_id != task.session_id)
+                        or (parsed.session_id is not None and parsed.session_id != task.session_id)
+                    )
                 )
                 if not resume_session_mismatch:
                     session_id = parsed.session_id or session_id
@@ -1061,6 +1141,12 @@ class GCmcpWorker:
                     exit_code = 124
                     failure_class = "timeout"
                     note = "Task timed out or stalled."
+                    summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
+                elif io_incomplete:
+                    status = "failed"
+                    exit_code = proc_rc if proc_rc not in (None, 0) else -6
+                    failure_class = "io_error"
+                    note = "Subprocess stream pump did not drain before timeout."
                     summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
                 elif resume_session_mismatch:
                     status = "failed"
