@@ -136,8 +136,8 @@ def _get_darwin_libc() -> Any:
     return _DARWIN_LIBC
 
 
-def is_path_case_sensitive(path: str | Path) -> bool:
-    """Detect whether the volume containing `path` is case-sensitive (volume-aware on macOS)."""
+def detect_path_case_sensitivity(path: str | Path) -> bool | None:
+    """Detect whether the volume containing `path` is case-sensitive (`True`), insensitive (`False`), or unknown (`None`)."""
     if sys.platform == "win32":
         return False
     if sys.platform != "darwin":
@@ -153,8 +153,18 @@ def is_path_case_sensitive(path: str | Path) -> bool:
         if val == 0:
             return False
     except Exception:
-        pass
-    return False
+        return None
+    return None
+
+
+def is_path_case_sensitive(path: str | Path) -> bool:
+    """Return filesystem case-sensitivity for `path`; fail-closed with RuntimeError if indeterminate."""
+    detected = detect_path_case_sensitivity(path)
+    if detected is None:
+        raise RuntimeError(
+            f"Unable to determine filesystem case sensitivity for path {path!r} (fail-closed)"
+        )
+    return detected
 
 
 def canonicalize_path(path: str | Path) -> Path:

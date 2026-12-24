@@ -379,7 +379,7 @@ def _validate_session_binding_conn(
 
     if binding is None:
         # Backward check for pre-existing terminal tasks rows only if ALL rows agree unambiguously.
-        # Never backfill from running/pending or protocol_error tasks.
+        # Never backfill from running/pending, protocol_error, crash_recovery, or io_error tasks.
         task_rows = conn.execute(
             """
             SELECT runner, project_root, effective_write_policy
@@ -387,7 +387,7 @@ def _validate_session_binding_conn(
             WHERE session_id = ?
               AND started_at IS NOT NULL
               AND status IN ('done', 'failed', 'cancelled')
-              AND COALESCE(failure_class, '') != 'protocol_error';
+              AND COALESCE(failure_class, '') NOT IN ('protocol_error', 'crash_recovery', 'io_error');
             """,
             (session_id,),
         ).fetchall()
@@ -944,6 +944,12 @@ def recover_orphaned_tasks(*, bus_dir: str | Path | None = None) -> list[dict[st
                     SET status = 'failed',
                         exit_code = -9,
                         failure_class = 'crash_recovery',
+                        session_id = CASE
+                            WHEN session_id IS NOT NULL
+                             AND EXISTS(SELECT 1 FROM session_bindings sb WHERE sb.session_id = tasks.session_id)
+                            THEN session_id
+                            ELSE NULL
+                        END,
                         summary = '[crash_recovery] Worker terminated unexpectedly while task was running.',
                         updated_at = ?,
                         finished_at = ?

@@ -235,6 +235,13 @@ class CodexStreamParser:
         try:
             obj = json.loads(line_s)
         except json.JSONDecodeError:
+            if "[line truncated: exceeded stream line limit]" in line_s:
+                self._fail_protocol("Structured JSONL event exceeded stream line limit and was truncated")
+                return StreamUpdate(
+                    log_text=f"[protocol_error] {self._protocol_error_reason}\n",
+                    live_activity="protocol_error",
+                    is_progress=True,
+                )
             return StreamUpdate(log_text=line, is_progress=True)
         if not isinstance(obj, dict):
             return StreamUpdate(log_text=line, is_progress=True)

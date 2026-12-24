@@ -733,3 +733,104 @@ def test_r3_p2_4_feed_stdin_partial_write_and_zero_byte_write() -> None:
     worker._feed_stdin_all(p_zero, b"hello", ctx_zero)  # type: ignore[arg-type]
     assert p_zero.closed is True
     assert ctx_zero.io_error is not None and "0 bytes" in ctx_zero.io_error
+
+
+def test_r4_p1_1_crash_recovery_clears_unconfirmed_session_and_blocks_backfill(tmp_path: Path) -> None:
+    """R4 P1-1: recover_orphaned_tasks() clears unconfirmed session_id and legacy backfill refuses crash_recovery."""
+    bus_dir = tmp_path / "bus"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    db.init_db(bus_dir)
+
+    sid = str(uuid.uuid4())
+    t, _ = db.enqueue_task(runner="codex", prompt="crash me", cwd=str(proj), mode="workspace", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    db.set_task_runtime_meta(t["id"], effective_write_policy="workspace", session_id=sid, bus_dir=bus_dir)
+
+    recovered = db.recover_orphaned_tasks(bus_dir=bus_dir)
+    assert len(recovered) == 1
+
+    # Unconfirmed session_id was wiped on crash recovery
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "crash_recovery"
+    assert row["session_id"] is None
+
+    with pytest.raises(ValueError, match="Unknown or unbound"):
+        db.validate_session_binding(sid, "codex", str(proj), policy_domain="restricted", bus_dir=bus_dir)
+
+    # Even if a legacy DB already has a crash_recovery row with session_id populated, backfill MUST still refuse it!
+    legacy_sid = str(uuid.uuid4())
+    with sqlite3.connect(str(db.get_db_path(bus_dir))) as conn:
+        conn.execute(
+            """
+            INSERT INTO tasks (
+                id, runner, cwd, project_root, prompt, mode, session_id,
+                effective_write_policy, status, failure_class, log_path,
+                created_at, started_at, updated_at, finished_at
+            ) VALUES (
+                'task_1700000000_00000401', 'codex', ?, ?, 'x', 'workspace', ?,
+                'workspace', 'failed', 'crash_recovery', 'x.log',
+                '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00',
+                '2026-01-01T00:00:02+00:00', '2026-01-01T00:00:02+00:00'
+            );
+            """,
+            (str(proj), str(proj), legacy_sid),
+        )
+        conn.commit()
+    with pytest.raises(ValueError, match="Unknown or unbound"):
+        db.validate_session_binding(legacy_sid, "codex", str(proj), policy_domain="restricted", bus_dir=bus_dir)
+
+
+def test_r4_p1_2_oversized_truncated_jsonl_event_fails_protocol_and_blocks_retry() -> None:
+    """R4 P1-2: A >max_bytes JSONL event truncated by _iter_bounded_lines_bytes MUST trigger PROTOCOL_ERROR."""
+    sid = str(uuid.uuid4())
+    huge_event = json.dumps({"type": "item.completed", "item": "A" * 4096}) + "\n"
+    raw_stream = (
+        json.dumps({"type": "thread.started", "thread_id": sid}).encode("utf-8")
+        + b"\n"
+        + json.dumps({"type": "turn.started"}).encode("utf-8")
+        + b"\n"
+        + huge_event.encode("utf-8")
+        + json.dumps({"type": "turn.completed"}).encode("utf-8")
+        + b"\n"
+    )
+    runner = CodexRunner(codex_bin="/usr/bin/true")
+    parser = runner.create_stream_parser()
+    for line in worker._iter_bounded_lines_bytes(io.BytesIO(raw_stream), max_bytes=1024):
+        parser.feed_line(line, stream="stdout")
+    parsed = parser.finalize(exit_code=0, aux_files={})
+    assert parsed.protocol_valid is False
+    assert parsed.terminal_state == "failed"
+    assert parsed.error_code == "protocol_error"
+    cls = runner.classify_failure(exit_code=0, parsed=parsed, stderr_tail="")
+    assert cls.failure_class == "protocol_error"
+    assert cls.retryable_startup is False
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS pathconf case-sensitivity failure test")
+def test_r4_p1_3_pathconf_failure_or_exception_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R4 P1-3: pathconf returning -1 or raising MUST fail-closed instead of silently folding to lowercase."""
+    root = config.canonicalize_path(tmp_path)
+    proj = root / "ProjCS"
+    proj.mkdir()
+
+    class _FakeLibcNeg:
+        def pathconf(self, _path: bytes, _name: int) -> int:
+            return -1
+
+    monkeypatch.setattr(config, "_get_darwin_libc", lambda: _FakeLibcNeg())
+    assert config.detect_path_case_sensitivity(proj) is None
+    with pytest.raises(RuntimeError, match="case sensitivity"):
+        config.path_comparison_key(proj)
+
+    class _FakeLibcBoom:
+        def pathconf(self, _path: bytes, _name: int) -> int:
+            raise OSError("pathconf failed")
+
+    monkeypatch.setattr(config, "_get_darwin_libc", lambda: _FakeLibcBoom())
+    assert config.detect_path_case_sensitivity(proj) is None
+    with pytest.raises(RuntimeError, match="case sensitivity"):
+        config.paths_overlap(proj, root / "other_proj")
