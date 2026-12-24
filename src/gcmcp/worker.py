@@ -425,23 +425,40 @@ def _collect_git_diff_stat(
     return text if len(text) <= MAX_GIT_DIFF_CHARS else text[: MAX_GIT_DIFF_CHARS - 20].rstrip() + "\n...[truncated]"
 
 
-def _iter_bounded_lines_bytes(pipe: IO[bytes], max_bytes: int = MAX_STREAM_LINE_BYTES) -> Iterator[str]:
-    """Yield newline-delimited UTF-8 lines capped strictly at `max_bytes` raw bytes without EOF boundary false positives."""
+def _iter_bounded_lines_bytes_flagged(pipe: IO[bytes], max_bytes: int = MAX_STREAM_LINE_BYTES) -> Iterator[tuple[str, bool]]:
+    """Yield `(line, truncated_json_like)` capped strictly at `max_bytes` raw bytes without EOF boundary false positives."""
     while True:
         raw = pipe.readline(max_bytes + 1)
         if not raw:
             break
         if len(raw) <= max_bytes:
-            yield raw.decode("utf-8", errors="replace")
+            yield raw.decode("utf-8", errors="replace"), False
             continue
+        stripped = raw.lstrip()
+        first_non_ws: int | None = stripped[0] if stripped else None
         prefix = raw[:4096].decode("utf-8", errors="replace")
         truncated = prefix + "...[line truncated: exceeded stream line limit]...\n"
         if not raw.endswith(b"\n"):
             while True:
                 discard = pipe.readline(65536)
-                if not discard or discard.endswith(b"\n"):
+                if not discard:
                     break
-        yield truncated
+                if first_non_ws is None:
+                    d_stripped = discard.lstrip()
+                    if d_stripped:
+                        first_non_ws = d_stripped[0]
+                if discard.endswith(b"\n"):
+                    break
+        yield truncated, (first_non_ws == ord("{"))
+
+
+def _iter_bounded_lines_bytes(pipe: IO[bytes], max_bytes: int = MAX_STREAM_LINE_BYTES) -> Iterator[str]:
+    """Yield newline-delimited UTF-8 lines capped strictly at `max_bytes` raw bytes without EOF boundary false positives."""
+    for line, _was_truncated in _iter_bounded_lines_bytes_flagged(pipe, max_bytes=max_bytes):
+        yield line
+
+
+_DEFAULT_ITER_BOUNDED_LINES_BYTES = _iter_bounded_lines_bytes
 
 
 def _iter_bounded_lines(pipe: IO[str], max_chars: int = MAX_STREAM_LINE_CHARS) -> Iterator[str]:
@@ -942,9 +959,18 @@ class GCmcpWorker:
                     if pipe is None:
                         return
                     try:
-                        for line in _iter_bounded_lines_bytes(pipe):
+                        # Preserve compatibility when tests monkeypatch `_iter_bounded_lines_bytes` directly.
+                        if _iter_bounded_lines_bytes is _DEFAULT_ITER_BOUNDED_LINES_BYTES:
+                            line_iter: Iterator[tuple[str, bool]] = _iter_bounded_lines_bytes_flagged(pipe)
+                        else:
+                            line_iter = ((ln, False) for ln in _iter_bounded_lines_bytes(pipe))
+                        for line, was_truncated in line_iter:
                             try:
                                 with ctx.parser_lock:
+                                    if was_truncated:
+                                        on_trunc = getattr(ctx.parser, "on_line_truncated", None)
+                                        if callable(on_trunc):
+                                            on_trunc(stream=stream_name)
                                     upd = ctx.parser.feed_line(line, stream=stream_name)  # type: ignore[arg-type]
                             except Exception as exc:
                                 logger.debug("Stream parser error on %s (%s): %s", task.task_id, stream_name, exc)
@@ -1164,12 +1190,18 @@ class GCmcpWorker:
                         parsed=parsed,
                         stderr_tail=stderr_tail_text,
                     )
+                    attempt_session_mismatch = bool(
+                        task.session_id
+                        and parsed.session_id is not None
+                        and parsed.session_id != task.session_id
+                    )
                     if (
                         not cancelled
                         and not timed_out
                         and not idle_timed_out
                         and not root_idle_timed_out
                         and not io_incomplete
+                        and not attempt_session_mismatch
                         and classification.retryable_startup
                         and not parsed.side_effects_started
                         and attempt + 1 < max_attempts

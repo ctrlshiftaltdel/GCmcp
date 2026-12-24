@@ -76,9 +76,10 @@ def default_codex_source_dir() -> Path:
     return Path.home() / ".codex"
 
 
-def _parse_bounded_token_int(value: Any) -> int | None:
-    if value is None:
+def _parse_bounded_token_int(raw_usage: dict[str, Any], key: str) -> int | None:
+    if key not in raw_usage:
         return 0
+    value = raw_usage[key]
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     if value < 0 or value > MAX_REASONABLE_TOKEN_COUNT:
@@ -224,6 +225,10 @@ class CodexStreamParser:
         if not self._protocol_error_reason:
             self._protocol_error_reason = reason
 
+    def on_line_truncated(self, *, stream: Literal["stdout", "stderr"]) -> None:
+        if stream == "stdout":
+            self._fail_protocol("Stdout line exceeded stream line limit and was truncated")
+
     def feed_line(self, line: str, *, stream: Literal["stdout", "stderr"]) -> StreamUpdate:
         if stream == "stderr":
             self._stderr_len = _append_bounded(self._stderr_lines, self._stderr_len, line)
@@ -356,9 +361,9 @@ class CodexStreamParser:
                         live_activity="protocol_error",
                         is_progress=True,
                     )
-                inp = _parse_bounded_token_int(raw_usage.get("input_tokens"))
-                out = _parse_bounded_token_int(raw_usage.get("output_tokens"))
-                cached = _parse_bounded_token_int(raw_usage.get("cached_input_tokens"))
+                inp = _parse_bounded_token_int(raw_usage, "input_tokens")
+                out = _parse_bounded_token_int(raw_usage, "output_tokens")
+                cached = _parse_bounded_token_int(raw_usage, "cached_input_tokens")
                 if inp is None or out is None or cached is None or (inp + out) > MAX_REASONABLE_TOKEN_COUNT:
                     self._usage = None
                     self._fail_protocol("Invalid or out-of-range token usage values in turn.completed")

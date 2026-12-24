@@ -1837,3 +1837,153 @@ sys.exit(1)
     assert w._probe_wakeup.is_set() is False
 
 
+def test_r12_p2_1_session_mismatch_blocks_startup_retry(tmp_path: Path) -> None:
+    """R12 P2-1: Resumed session emitting mismatched thread_id + transient error MUST NOT retry."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    sid_a = str(uuid.uuid4())
+    sid_b = str(uuid.uuid4())
+    db.register_session_binding(sid_a, "codex", db.resolve_project_root(proj), policy_domain="host", bus_dir=bus_dir)
+    count_file = root / "r12_p2_1_count.txt"
+
+    fake_codex = _make_script(
+        root / "fake_codex_mismatch_retry.py",
+        f"""
+import json, sys
+from pathlib import Path
+_ = sys.stdin.read()
+cf = Path({str(count_file)!r})
+n = len(cf.read_text()) if cf.exists() else 0
+cf.write_text("x" * (n + 1))
+if n == 0:
+    print(json.dumps({{"type": "thread.started", "thread_id": {sid_b!r}}}), flush=True)
+    print(json.dumps({{"type": "turn.failed", "error": {{"message": "connection refused"}}}}), flush=True)
+    sys.exit(124)
+print(json.dumps({{"type": "thread.started", "thread_id": {sid_a!r}}}), flush=True)
+print(json.dumps({{"type": "turn.started"}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+sys.exit(0)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=2,
+        startup_retry_delay=0.01,
+    )
+    t, _ = db.enqueue_task(
+        runner="codex",
+        prompt="continue",
+        cwd=str(proj),
+        mode="full",
+        write_policy="host",
+        session_id=sid_a,
+        bus_dir=bus_dir,
+    )
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "protocol_error"
+    assert count_file.read_text(encoding="utf-8") == "x"
+
+
+def test_r12_p2_2_explicit_null_token_usage_fails_protocol() -> None:
+    """R12 P2-2: Explicit null in turn.completed usage MUST fail protocol_error (while omitted key defaults to 0)."""
+    sid = str(uuid.uuid4())
+
+    p_null = CodexStreamParser()
+    p_null.feed_line(json.dumps({"type": "thread.started", "thread_id": sid}) + "\n", stream="stdout")
+    p_null.feed_line(json.dumps({"type": "turn.started"}) + "\n", stream="stdout")
+    p_null.feed_line(
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": None, "output_tokens": 3}}) + "\n",
+        stream="stdout",
+    )
+    res_null = p_null.finalize(exit_code=0, aux_files={})
+    assert res_null.protocol_valid is False
+    assert res_null.error_code == "protocol_error"
+    assert res_null.token_usage is None
+
+    # Missing optional key (cached_input_tokens omitted) still succeeds cleanly.
+    p_ok = CodexStreamParser()
+    p_ok.feed_line(json.dumps({"type": "thread.started", "thread_id": sid}) + "\n", stream="stdout")
+    p_ok.feed_line(json.dumps({"type": "turn.started"}) + "\n", stream="stdout")
+    p_ok.feed_line(
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 2, "output_tokens": 3}}) + "\n",
+        stream="stdout",
+    )
+    res_ok = p_ok.finalize(exit_code=0, aux_files={})
+    assert res_ok.protocol_valid is True
+    assert res_ok.token_usage == {"input_tokens": 2, "output_tokens": 3, "cache_read_tokens": 0, "total_tokens": 5}
+
+
+def test_r12_p2_3_oversized_leading_spaces_jsonl_line_fails_protocol_in_worker(tmp_path: Path) -> None:
+    """R12 P2-3: >2 MiB stdout line with >=4096 leading spaces MUST still fail protocol via out-of-band truncation flag."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    sid = str(uuid.uuid4())
+    fake_codex = _make_script(
+        root / "fake_codex_padded_oversized.py",
+        f"""
+import json, sys
+_ = sys.stdin.read()
+sys.stdout.write(json.dumps({{"type": "thread.started", "thread_id": {sid!r}}}) + "\\n")
+sys.stdout.write(json.dumps({{"type": "turn.started"}}) + "\\n")
+sys.stdout.write((" " * 5000) + '{{"type":"turn.failed","error":{{"message":"' + ("E" * (2 * 1024 * 1024 + 100)) + '"}}}}\\n')
+sys.stdout.write(json.dumps({{"type": "turn.completed"}}) + "\\n")
+sys.stdout.flush()
+sys.exit(0)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=0,
+    )
+    t, _ = db.enqueue_task(runner="codex", prompt="padded", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "protocol_error"
+
+
+
