@@ -428,3 +428,308 @@ def test_r2_p2_3_exact_max_bytes_eof_line_without_newline_is_not_truncated() -> 
     assert len(lines2) == 2
     assert "line truncated" in lines2[0]
     assert lines2[1] == "next\n"
+
+
+def test_r3_p0_1_case_sensitive_volume_does_not_collide_and_unicode_eszett_distinct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 P0-1: On a case-sensitive volume, Foo vs foo MUST stay distinct; Straße vs Strasse MUST NOT collide."""
+    root = config.canonicalize_path(tmp_path)
+    p_upper = root / "ProjA"
+    p_lower = root / "proja"
+
+    # Simulate a case-sensitive volume: keys, overlap, and Codex bucket paths MUST remain distinct!
+    monkeypatch.setattr(config, "is_path_case_sensitive", lambda _p: True)
+    assert config.path_comparison_key(p_upper) != config.path_comparison_key(p_lower)
+    assert config.paths_overlap(p_upper, p_lower) is False
+
+    bus_dir = root / "bus"
+    codex_src = root / "dot_codex"
+    codex_home_root = root / "codex_home_buckets"
+    for d in (bus_dir, codex_src, codex_home_root):
+        d.mkdir(parents=True, exist_ok=True)
+    runner = CodexRunner(
+        codex_bin="/usr/bin/true",
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    pol_upper = ResolvedExecutionPolicy(
+        mode="read_only",
+        approval_mode="default",
+        effective_write_policy="readonly",
+        cwd=p_upper,
+        project_root=p_upper,
+        mutex_exempt=True,
+    )
+    pol_lower = ResolvedExecutionPolicy(
+        mode="read_only",
+        approval_mode="default",
+        effective_write_policy="readonly",
+        cwd=p_lower,
+        project_root=p_lower,
+        mutex_exempt=True,
+    )
+    assert runner._compute_bucket_path(pol_upper) != runner._compute_bucket_path(pol_lower)
+
+    # Even on a case-insensitive volume, simple lower() must NOT conflate Straße with Strasse.
+    monkeypatch.setattr(config, "is_path_case_sensitive", lambda _p: False)
+    assert config.path_comparison_key(root / "Straße") != config.path_comparison_key(root / "Strasse")
+
+
+def test_r3_p1_1_fsm_rejects_malformed_item_events_in_init_and_turn_started() -> None:
+    """R3 P1-1: Missing or non-dict `item` in item.started MUST fail protocol validation in INIT and TURN_STARTED."""
+    sid = str(uuid.uuid4())
+
+    # 1. Missing `item` in INIT followed by valid events -> protocol_valid=False
+    p1 = CodexStreamParser()
+    for ev in (
+        {"type": "item.started"},
+        {"type": "thread.started", "thread_id": sid},
+        {"type": "turn.started"},
+        {"type": "turn.completed"},
+    ):
+        p1.feed_line(json.dumps(ev) + "\n", stream="stdout")
+    r1 = p1.finalize(exit_code=0, aux_files={})
+    assert r1.protocol_valid is False
+    assert r1.terminal_state == "failed"
+    assert r1.error_code == "protocol_error"
+
+    # 2. Non-dict `item` during TURN_STARTED -> protocol_valid=False
+    p2 = CodexStreamParser()
+    for ev in (
+        {"type": "thread.started", "thread_id": sid},
+        {"type": "turn.started"},
+        {"type": "item.updated", "item": "not-a-dict"},
+        {"type": "turn.completed"},
+    ):
+        p2.feed_line(json.dumps(ev) + "\n", stream="stdout")
+    r2 = p2.finalize(exit_code=0, aux_files={})
+    assert r2.protocol_valid is False
+    assert r2.terminal_state == "failed"
+
+
+def test_r3_p1_2_concurrent_resume_does_not_backfill_running_task_binding(tmp_path: Path) -> None:
+    """R3 P1-2: Running task's mid-stream session_id MUST NOT be backfilled into session_bindings by concurrent resume."""
+    bus_dir = tmp_path / "bus"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    db.init_db(bus_dir)
+
+    sid = str(uuid.uuid4())
+    t, _ = db.enqueue_task(runner="codex", prompt="first", cwd=str(proj), mode="workspace", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    db.set_task_runtime_meta(
+        t["id"],
+        effective_write_policy="workspace",
+        session_id=sid,
+        bus_dir=bus_dir,
+    )
+
+    # Concurrent resume while task is still running MUST fail and MUST NOT backfill session_bindings!
+    with pytest.raises(ValueError, match="Unknown or unbound"):
+        db.validate_session_binding(sid, "codex", str(proj), policy_domain="restricted", bus_dir=bus_dir)
+
+    # After original task fails with protocol_error and clears session_id, session_bindings stays empty.
+    db.complete_task(
+        task_id=t["id"],
+        status="failed",
+        exit_code=0,
+        summary="proto err",
+        session_id=None,
+        clear_session_id=True,
+        failure_class="protocol_error",
+        bus_dir=bus_dir,
+    )
+    with sqlite3.connect(str(db.get_db_path(bus_dir))) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM session_bindings WHERE session_id = ?;", (sid,)).fetchone()[0]
+    assert count == 0
+
+
+def test_r3_p1_4_migration_rejects_mismatched_runner_or_project_root_history(tmp_path: Path) -> None:
+    """R3 P1-4: Phase 1 migration marks policy_domain='unknown' if historical tasks disagree on runner or project_root."""
+    bus_dir = tmp_path / "legacy_bus_r3"
+    bus_dir.mkdir()
+    proj_a = str(tmp_path / "proj_a")
+    proj_b = str(tmp_path / "proj_b")
+    db_file = db.get_db_path(bus_dir)
+
+    sid_runner_mismatch = str(uuid.uuid4())
+    sid_proj_mismatch = str(uuid.uuid4())
+    sid_clean = str(uuid.uuid4())
+
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        f"""
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            runner TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            project_root TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'workspace',
+            approval_mode TEXT NOT NULL DEFAULT 'default',
+            model TEXT,
+            effort TEXT,
+            group_id TEXT,
+            parent_task_id TEXT,
+            session_id TEXT,
+            client_request_id TEXT,
+            read_only INTEGER NOT NULL DEFAULT 0,
+            read_only_downgraded INTEGER NOT NULL DEFAULT 0,
+            read_only_reason TEXT,
+            write_policy TEXT NOT NULL DEFAULT '',
+            effective_write_policy TEXT,
+            timeout_seconds INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending',
+            cancel_requested INTEGER NOT NULL DEFAULT 0,
+            worker_pid INTEGER,
+            child_pgid INTEGER,
+            exit_code INTEGER,
+            failure_class TEXT,
+            live_activity TEXT,
+            summary TEXT,
+            git_diff_stat TEXT,
+            token_usage_json TEXT,
+            denied_actions_json TEXT,
+            log_path TEXT,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT
+        );
+        CREATE TABLE session_bindings (
+            session_id TEXT PRIMARY KEY,
+            runner TEXT NOT NULL,
+            project_root TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO tasks (id, runner, prompt, cwd, project_root, mode, write_policy, session_id, effective_write_policy, status, created_at, started_at)
+        VALUES
+            ('task_1700000000_00000301', 'agy', 'a', '{proj_a}', '{proj_a}', 'workspace', '', '{sid_runner_mismatch}', 'workspace', 'done', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00'),
+            ('task_1700000000_00000302', 'codex', 'b', '{proj_a}', '{proj_a}', 'workspace', '', '{sid_runner_mismatch}', 'workspace', 'done', '2026-01-01T00:00:02+00:00', '2026-01-01T00:00:03+00:00'),
+            ('task_1700000000_00000303', 'agy', 'c', '{proj_a}', '{proj_a}', 'workspace', '', '{sid_proj_mismatch}', 'workspace', 'done', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00'),
+            ('task_1700000000_00000304', 'agy', 'd', '{proj_b}', '{proj_b}', 'workspace', '', '{sid_proj_mismatch}', 'workspace', 'done', '2026-01-01T00:00:02+00:00', '2026-01-01T00:00:03+00:00'),
+            ('task_1700000000_00000305', 'agy', 'e', '{proj_a}', '{proj_a}', 'workspace', '', '{sid_clean}', 'workspace', 'done', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00');
+        INSERT INTO session_bindings (session_id, runner, project_root, created_at)
+        VALUES
+            ('{sid_runner_mismatch}', 'agy', '{proj_a}', '2026-01-01T00:00:00+00:00'),
+            ('{sid_proj_mismatch}', 'agy', '{proj_a}', '2026-01-01T00:00:00+00:00'),
+            ('{sid_clean}', 'agy', '{proj_a}', '2026-01-01T00:00:00+00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db.init_db(bus_dir)
+    for bad_sid in (sid_runner_mismatch, sid_proj_mismatch):
+        with pytest.raises(ValueError, match="unknown/ambiguous policy_domain"):
+            db.validate_session_binding(bad_sid, "agy", proj_a, policy_domain="restricted", bus_dir=bus_dir)
+    # Clean consistent history migrates to 'restricted' and succeeds.
+    db.validate_session_binding(sid_clean, "agy", proj_a, policy_domain="restricted", bus_dir=bus_dir)
+
+
+def test_r3_p1_5_parser_exception_sets_io_error_and_blocks_retry(tmp_path: Path) -> None:
+    """R3 P1-5: Exception inside StreamEventParser.feed_line MUST record ctx.io_error -> io_error, no retry."""
+    proj, bus_dir, _, _ = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    attempts_file = root / "parser_exc_attempts.txt"
+    fake_bin = _make_script(
+        root / "fake_parser_exc.py",
+        f"""
+with open({str(attempts_file)!r}, "a") as f:
+    f.write("1\\n")
+print("trigger line", flush=True)
+""",
+    )
+
+    class _BoomParser(ShellStreamParser):
+        def feed_line(self, line: str, *, stream: str):  # type: ignore[override]
+            raise RuntimeError("boom in parser")
+
+    class _BoomParserRunner:
+        name = "boom_parser"
+        pool_type: PoolType = "agent"
+
+        def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
+            return None
+
+        def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
+            return RunnerCapabilities(name=self.name, available=True)
+
+        def sandbox_write_spec(self, env: dict[str, str], policy: ResolvedExecutionPolicy) -> SandboxWriteSpec:
+            return SandboxWriteSpec()
+
+        def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path) -> BuiltCommand:
+            return BuiltCommand(argv=[str(fake_bin)])
+
+        def create_stream_parser(self) -> _BoomParser:
+            return _BoomParser()
+
+        def classify_failure(self, *, exit_code: int | None, parsed: ParsedRunResult, stderr_tail: str) -> FailureClassification:
+            return FailureClassification(failure_class="startup_error", retryable_startup=True)
+
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), _BoomParserRunner()]),
+        startup_retry_max=2,
+        startup_retry_delay=0.01,
+    )
+    t, _ = db.enqueue_task(runner="boom_parser", prompt="go", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["boom_parser"], bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "io_error"
+    assert "boom in parser" in (row["summary"] or "")
+    assert len(attempts_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_r3_p2_4_feed_stdin_partial_write_and_zero_byte_write() -> None:
+    """R3 P2-4: _feed_stdin_all loops across partial writes cleanly and records io_error on 0-byte write."""
+
+    class _PartialPipe:
+        def __init__(self, chunk: int) -> None:
+            self.chunk = chunk
+            self.buf = bytearray()
+            self.flushed = False
+            self.closed = False
+
+        def write(self, data: memoryview) -> int:
+            if self.chunk == 0:
+                return 0
+            n = min(len(data), self.chunk)
+            self.buf.extend(data[:n])
+            return n
+
+        def flush(self) -> None:
+            self.flushed = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    ctx_ok = worker._AttemptContext(parser=ShellStreamParser())
+    p_partial = _PartialPipe(chunk=3)
+    worker._feed_stdin_all(p_partial, b"hello world!", ctx_ok)  # type: ignore[arg-type]
+    assert bytes(p_partial.buf) == b"hello world!"
+    assert p_partial.flushed is True and p_partial.closed is True
+    assert ctx_ok.io_error is None
+
+    ctx_zero = worker._AttemptContext(parser=ShellStreamParser())
+    p_zero = _PartialPipe(chunk=0)
+    worker._feed_stdin_all(p_zero, b"hello", ctx_zero)  # type: ignore[arg-type]
+    assert p_zero.closed is True
+    assert ctx_zero.io_error is not None and "0 bytes" in ctx_zero.io_error

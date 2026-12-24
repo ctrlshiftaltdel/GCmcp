@@ -476,6 +476,31 @@ class _AttemptContext:
     io_error: str | None = None
 
 
+def _feed_stdin_all(pipe: IO[bytes] | None, payload: bytes, ctx: _AttemptContext) -> None:
+    """Write all bytes to child stdin handling partial writes, zero-byte writes, and I/O errors."""
+    if pipe is None:
+        return
+    try:
+        view = memoryview(payload)
+        total = 0
+        while total < len(payload):
+            written = pipe.write(view[total:])
+            if written is None or written <= 0:
+                with ctx.state_lock:
+                    ctx.io_error = ctx.io_error or "stdin short write (0 bytes)"
+                break
+            total += written
+        pipe.flush()
+    except (BrokenPipeError, OSError) as exc:
+        with ctx.state_lock:
+            ctx.io_error = ctx.io_error or f"stdin write error: {exc}"
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
 def send_notification(title: str, message: str) -> None:
     if sys.platform != "darwin":
         return
@@ -902,28 +927,7 @@ class GCmcpWorker:
                 clear_session_id = False
                 proc_rc: int | None = None
 
-                def _feed_stdin(pipe: IO[bytes] | None, payload: bytes, ctx: _AttemptContext) -> None:
-                    if pipe is None:
-                        return
-                    try:
-                        view = memoryview(payload)
-                        total = 0
-                        while total < len(payload):
-                            written = pipe.write(view[total:])
-                            if written is None or written <= 0:
-                                with ctx.state_lock:
-                                    ctx.io_error = ctx.io_error or "stdin short write (0 bytes)"
-                                break
-                            total += written
-                        pipe.flush()
-                    except (BrokenPipeError, OSError) as exc:
-                        with ctx.state_lock:
-                            ctx.io_error = ctx.io_error or f"stdin write error: {exc}"
-                    finally:
-                        try:
-                            pipe.close()
-                        except OSError:
-                            pass
+                _feed_stdin = _feed_stdin_all
 
                 def _pump(pipe: IO[bytes] | None, stream_name: str, ctx: _AttemptContext) -> None:
                     if pipe is None:
@@ -938,6 +942,7 @@ class GCmcpWorker:
                                 _append_log(f"[stderr] {line}" if stream_name == "stderr" else line)
                                 with ctx.state_lock:
                                     ctx.last_out_mono = time.monotonic()
+                                    ctx.io_error = ctx.io_error or f"{stream_name} parser error: {exc}"
                                 continue
 
                             now_p = time.monotonic()
@@ -1498,11 +1503,11 @@ class GCmcpWorker:
             # Stage 4: Stop maintenance threads and close watcher FDs strictly after thread join.
             self._probe_wakeup.set()
             if hb_thread is not None:
-                hb_thread.join(timeout=0.5)
+                hb_thread.join(timeout=0.2)
             if probe_thread is not None:
                 # probe_thread is daemon=True and checks self._shutdown before writing caps/pruning;
                 # keep join brief so idle SIGTERM isn't stalled by an in-flight CLI capability probe.
-                probe_thread.join(timeout=0.2)
+                probe_thread.join(timeout=0.05)
             logger.info("GCmcp Worker stopped cleanly.")
         finally:
             self._watcher = None

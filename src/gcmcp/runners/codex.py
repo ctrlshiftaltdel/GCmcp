@@ -277,15 +277,16 @@ class CodexStreamParser:
             return StreamUpdate(log_text=f"[protocol_error] {self._protocol_error_reason}\n", is_progress=True)
 
         if ev_type in ("item.started", "item.updated", "item.completed"):
-            item = obj.get("item")
-            if not isinstance(item, dict):
-                return StreamUpdate(log_text="", is_progress=True)
-            itype = str(item.get("type") or "")
-            if itype in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
-                self._side_effects_started = True
             if self._state != "TURN_STARTED":
                 self._fail_protocol(f"Illegal {ev_type} in state {self._state}")
                 return StreamUpdate(log_text=f"[protocol_error] {self._protocol_error_reason}\n", is_progress=True)
+            item = obj.get("item")
+            if not isinstance(item, dict):
+                self._fail_protocol(f"Malformed {ev_type}: missing or non-dict item")
+                return StreamUpdate(log_text=f"[protocol_error] {self._protocol_error_reason}\n", is_progress=True)
+            itype = str(item.get("type") or "")
+            if itype in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
+                self._side_effects_started = True
             phase = ev_type.split(".", 1)[1]
             activity = _extract_item_activity(item, phase)
 

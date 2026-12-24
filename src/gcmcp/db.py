@@ -201,20 +201,34 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
                 conn.execute(
                     "ALTER TABLE session_bindings ADD COLUMN policy_domain TEXT NOT NULL DEFAULT 'unknown';"
                 )
-                existing_sids = [
-                    str(r["session_id"])
-                    for r in conn.execute("SELECT session_id FROM session_bindings;").fetchall()
-                ]
-                for sid in existing_sids:
+                existing_bindings = conn.execute(
+                    "SELECT session_id, runner, project_root FROM session_bindings;"
+                ).fetchall()
+                for b in existing_bindings:
+                    sid = str(b["session_id"])
+                    b_runner = str(b["runner"])
+                    b_proj_key = config.path_comparison_key(str(b["project_root"]))
                     task_rows = conn.execute(
-                        "SELECT effective_write_policy FROM tasks WHERE session_id = ? AND started_at IS NOT NULL;",
+                        """
+                        SELECT runner, project_root, effective_write_policy
+                        FROM tasks
+                        WHERE session_id = ?
+                          AND started_at IS NOT NULL
+                          AND status IN ('done', 'failed', 'cancelled');
+                        """,
                         (sid,),
                     ).fetchall()
                     if not task_rows:
                         inferred = "unknown"
                     else:
                         domains: set[str] = set()
+                        consistent = True
                         for tr in task_rows:
+                            tr_runner = str(tr["runner"])
+                            tr_proj_key = config.path_comparison_key(str(tr["project_root"]))
+                            if tr_runner != b_runner or tr_proj_key != b_proj_key:
+                                consistent = False
+                                break
                             eff = (tr["effective_write_policy"] or "").strip().lower()
                             if eff == "host":
                                 domains.add("host")
@@ -222,7 +236,11 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
                                 domains.add("restricted")
                             else:
                                 domains.add("unknown")
-                        inferred = next(iter(domains)) if (len(domains) == 1 and "unknown" not in domains) else "unknown"
+                        inferred = (
+                            next(iter(domains))
+                            if (consistent and len(domains) == 1 and "unknown" not in domains)
+                            else "unknown"
+                        )
                     conn.execute(
                         "UPDATE session_bindings SET policy_domain = ? WHERE session_id = ?;",
                         (inferred, sid),
@@ -360,9 +378,17 @@ def _validate_session_binding_conn(
     ).fetchone()
 
     if binding is None:
-        # Backward check for pre-existing started tasks rows only if ALL rows agree unambiguously.
+        # Backward check for pre-existing terminal tasks rows only if ALL rows agree unambiguously.
+        # Never backfill from running/pending or protocol_error tasks.
         task_rows = conn.execute(
-            "SELECT runner, project_root, effective_write_policy FROM tasks WHERE session_id = ? AND started_at IS NOT NULL;",
+            """
+            SELECT runner, project_root, effective_write_policy
+            FROM tasks
+            WHERE session_id = ?
+              AND started_at IS NOT NULL
+              AND status IN ('done', 'failed', 'cancelled')
+              AND COALESCE(failure_class, '') != 'protocol_error';
+            """,
             (session_id,),
         ).fetchall()
         if task_rows:

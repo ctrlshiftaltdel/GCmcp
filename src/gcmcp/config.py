@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 DEFAULT_BUS_DIR = Path.home() / ".gcmcp"
 PLIST_LABEL = "com.local.gcmcp.worker"
@@ -119,6 +120,41 @@ def is_network_filesystem(path: str | Path) -> tuple[bool, str | None]:
 
 
 _DARWIN_F_GETPATH = 50
+_DARWIN_PC_CASE_SENSITIVE = 11
+_DARWIN_LIBC: Any = None
+
+
+def _get_darwin_libc() -> Any:
+    global _DARWIN_LIBC
+    if _DARWIN_LIBC is None:
+        import ctypes
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.pathconf.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        libc.pathconf.restype = ctypes.c_long
+        _DARWIN_LIBC = libc
+    return _DARWIN_LIBC
+
+
+def is_path_case_sensitive(path: str | Path) -> bool:
+    """Detect whether the volume containing `path` is case-sensitive (volume-aware on macOS)."""
+    if sys.platform == "win32":
+        return False
+    if sys.platform != "darwin":
+        return True
+    cur = Path(os.path.realpath(os.path.expanduser(str(path))))
+    while not cur.exists() and cur.parent != cur:
+        cur = cur.parent
+    try:
+        libc = _get_darwin_libc()
+        val = int(libc.pathconf(os.fsencode(str(cur)), _DARWIN_PC_CASE_SENSITIVE))
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+    except Exception:
+        pass
+    return False
 
 
 def canonicalize_path(path: str | Path) -> Path:
@@ -155,15 +191,16 @@ def canonicalize_path(path: str | Path) -> Path:
 
 
 def path_comparison_key(path: str | Path) -> str:
-    """Canonical path string normalized for case-insensitive filesystems (macOS/Windows)."""
-    canon = str(canonicalize_path(path))
-    if sys.platform in ("darwin", "win32"):
-        return canon.casefold()
+    """Canonical path string normalized strictly according to the target volume's case sensitivity."""
+    canon_path = canonicalize_path(path)
+    canon = str(canon_path)
+    if not is_path_case_sensitive(canon_path):
+        return canon.lower()
     return canon
 
 
 def paths_overlap(a: str | Path, b: str | Path) -> bool:
-    """Fail-closed overlap check (equal or ancestor/descendant), resilient to macOS case aliases."""
+    """Fail-closed overlap check (equal or ancestor/descendant), resilient to volume case sensitivity."""
     ca = canonicalize_path(a)
     cb = canonicalize_path(b)
     if ca.exists() and cb.exists():
