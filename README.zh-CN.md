@@ -19,3 +19,23 @@ uv sync
 ```
 
 详细架构与分期实施计划见 [ARCHITECTURE.zh-CN.md](docs/ARCHITECTURE.zh-CN.md)、[PHASE1-PLAN.zh-CN.md](docs/PHASE1-PLAN.zh-CN.md) 与 [PHASE2-PLAN.zh-CN.md](docs/PHASE2-PLAN.zh-CN.md)。
+
+## 已知限制与排错
+
+### macOS 沙盒与 SSH `ControlMaster` 冲突
+
+在 `workspace` / `readonly` 写入隔离下，macOS Seatbelt 默认 `(deny file-write*)`，仅放行目标项目目录、最小状态目录与单任务 `$TMPDIR`，**不会放宽** `~/.ssh/`（含私钥与配置）或共享 `/tmp/` 的写入与 Unix socket 绑定权限。
+
+如果宿主机 `~/.ssh/config` 为目标主机（或 `github.com`）开启了 `ControlMaster auto` 且 `ControlPath` 位于 `~/.ssh/` 或 `/tmp/`，通过 `run_host_command` 或受沙盒约束的 Runner 执行 `ssh` / `git`（SSH 协议）会失败（exit 255）：
+
+```text
+unix_listener: cannot bind to path ~/.ssh/cm-user@host:22.xxxx: Operation not permitted
+```
+
+（OpenSSH 的 `ControlPath` 不展开 `$TMPDIR`，且 `ControlPersist` 派生的常驻 mux 进程与单任务隔离生命周期冲突。）
+
+**推荐做法**：
+- 在 `~/.ssh/config` 中对 Agent 常用 Host 关闭 `ControlMaster`；
+- 或在命令中显式禁用复用：`ssh -o ControlMaster=no ...`；
+- 执行 `git` over SSH 时设置：`GIT_SSH_COMMAND="ssh -o ControlMaster=no" git fetch`。
+

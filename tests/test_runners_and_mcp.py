@@ -140,6 +140,46 @@ def test_shell_readonly_allowlist_and_p0_1_bypasses(tmp_path: Path) -> None:
     assert built_rw.argv[1:3] == ["-lc", "echo hi"]
 
 
+def test_shell_stream_parser_ssh_controlmaster_hint() -> None:
+    runner = ShellRunner()
+
+    # Non-zero exit with OpenSSH ControlMaster unix_listener bind failure -> appends hint within 4000 chars.
+    p1 = runner.create_stream_parser()
+    p1.feed_line("x" * 5000 + "\n", stream="stderr")
+    p1.feed_line(
+        "unix_listener: cannot bind to path /Users/me/.ssh/cm-git@github.com:22.abc: Operation not permitted\n",
+        stream="stderr",
+    )
+    res1 = p1.finalize(exit_code=255, aux_files={}, prefer_error=True)
+    assert "[hint]" in res1.summary
+    assert "ControlMaster=no" in res1.summary
+    assert "GIT_SSH_COMMAND" in res1.summary
+    assert len(res1.summary) <= 4000
+
+    # Exit 0 or stdout-only mention must NOT trigger the hint.
+    p2 = runner.create_stream_parser()
+    p2.feed_line(
+        "unix_listener: cannot bind to path /tmp/ssh-cm-123: Operation not permitted\n",
+        stream="stderr",
+    )
+    res2 = p2.finalize(exit_code=0, aux_files={}, prefer_error=False)
+    assert "[hint]" not in res2.summary
+
+    p3 = runner.create_stream_parser()
+    p3.feed_line(
+        "unix_listener: cannot bind to path /tmp/ssh-cm-123: Operation not permitted\n",
+        stream="stdout",
+    )
+    res3 = p3.finalize(exit_code=255, aux_files={}, prefer_error=True)
+    assert "[hint]" not in res3.summary
+
+    # Unrelated failure must NOT trigger the hint.
+    p4 = runner.create_stream_parser()
+    p4.feed_line("fatal: repository not found\n", stream="stderr")
+    res4 = p4.finalize(exit_code=128, aux_files={}, prefer_error=True)
+    assert "[hint]" not in res4.summary
+
+
 def test_agy_runner_command_contract_no_nested_sandbox_and_stream_parser(tmp_path: Path) -> None:
     proj = tmp_path / "proj"
     proj.mkdir()
