@@ -31,6 +31,10 @@ PRUNE_DELETE_BATCH_SIZE = 500
 class SessionBindingConflictError(ValueError):
     """Raised when a session_id conflicts with an existing permanent (runner, project_root, policy_domain) binding."""
 
+
+class SessionBindingVerificationError(RuntimeError):
+    """Raised when a session binding cannot be safely verified or normalized (e.g. path probe failure)."""
+
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_BUS_DIRS: set[str] = set()
 
@@ -312,8 +316,13 @@ def _record_session_binding_conn(
 ) -> None:
     if not session_id:
         return
-    canonical_root = str(config.canonicalize_path(project_root))
-    canonical_key = config.path_comparison_key(canonical_root)
+    try:
+        canonical_root = str(config.canonicalize_path(project_root))
+        canonical_key = config.path_comparison_key(canonical_root)
+    except (RuntimeError, OSError) as exc:
+        raise SessionBindingVerificationError(
+            f"Unable to verify project_root for session {session_id!r}: {exc}"
+        ) from exc
     clean_domain = "host" if policy_domain == "host" else "restricted"
     existing = conn.execute(
         "SELECT runner, project_root, policy_domain FROM session_bindings WHERE session_id = ? LIMIT 1;",
@@ -321,8 +330,13 @@ def _record_session_binding_conn(
     ).fetchone()
     if existing is not None:
         prev_runner = str(existing["runner"])
-        prev_root = str(config.canonicalize_path(str(existing["project_root"])))
-        prev_key = config.path_comparison_key(prev_root)
+        try:
+            prev_root = str(config.canonicalize_path(str(existing["project_root"])))
+            prev_key = config.path_comparison_key(prev_root)
+        except (RuntimeError, OSError) as exc:
+            raise SessionBindingVerificationError(
+                f"Unable to verify existing binding project_root for session {session_id!r}: {exc}"
+            ) from exc
         prev_domain = str(existing["policy_domain"] or "unknown")
         if prev_runner != runner or prev_key != canonical_key or prev_domain != clean_domain:
             raise SessionBindingConflictError(

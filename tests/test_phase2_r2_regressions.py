@@ -971,10 +971,11 @@ def test_r6_p1_1_resumed_session_path_probe_failure_commits_failed_cleanly(
     """R6 P1-1: Resumed session whose path case-sensitivity probe fails after claim MUST commit failed without wedging."""
     proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
     root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
     db.init_db(bus_dir)
 
     sid = str(uuid.uuid4())
-    db.register_session_binding(sid, "codex", str(proj), policy_domain="host", bus_dir=bus_dir)
+    db.register_session_binding(sid, "codex", db.resolve_project_root(proj), policy_domain="host", bus_dir=bus_dir)
     t, _ = db.enqueue_task(
         runner="codex",
         prompt="resume me",
@@ -1069,5 +1070,182 @@ def test_r6_p1_2_real_threadpool_start_failure_never_executes_aborted_task(
 
     # The aborted t1 work item MUST NOT have invoked execute_task!
     assert t1["id"] not in executed_ids
+
+
+def test_r7_p1_1_consecutive_dispatch_in_same_poll_never_executes_aborted_first_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R7 P1-1: Two tasks in ONE _poll_and_dispatch() call where task A fails Thread.start() MUST NOT execute A when B runs."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    proj, bus_dir, _, _ = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    proj_b = root / "proj_beta"
+    proj_b.mkdir(parents=True, exist_ok=True)
+    db.init_db(bus_dir)
+
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir, max_shell_workers=4),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner()]),
+    )
+
+    executed_ids: list[str] = []
+    monkeypatch.setattr(w, "execute_task", lambda r: executed_ids.append(str(r["id"])))
+
+    t_a, _ = db.enqueue_task(runner="shell", prompt="echo A", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    t_b, _ = db.enqueue_task(runner="shell", prompt="echo B", cwd=str(proj_b), mode="full", write_policy="host", bus_dir=bus_dir)
+
+    real_start = threading.Thread.start
+    fail_once = {"armed": True}
+
+    def _flaky_start(self_t: threading.Thread) -> None:
+        if fail_once["armed"]:
+            fail_once["armed"] = False
+            raise RuntimeError("can't start new thread for A")
+        real_start(self_t)
+
+    monkeypatch.setattr(threading.Thread, "start", _flaky_start)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        dispatched = w._poll_and_dispatch(executor)
+        assert dispatched == 1
+
+    row_a = db.get_task(t_a["id"], bus_dir=bus_dir)
+    assert row_a is not None and row_a["status"] == "failed"
+    assert t_a["id"] not in executed_ids
+    assert t_b["id"] in executed_ids
+
+
+def test_r7_p1_2_new_session_path_probe_failure_during_terminal_commit_falls_back_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R7 P1-2: Persistent path probe failure when recording a NEW session binding falls back to failed cleanly without wedging running."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    new_sid = str(uuid.uuid4())
+    t, _ = db.enqueue_task(runner="codex", prompt="new session", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+
+    codex_runner = CodexRunner(
+        codex_bin="/usr/bin/true",
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+    )
+
+    monkeypatch.setattr(config, "detect_path_case_sensitivity", lambda _p: None)
+    committed = w._commit_terminal_with_retry(
+        {
+            "task_id": t["id"],
+            "status": "done",
+            "exit_code": 0,
+            "summary": "ok",
+            "session_id": new_sid,
+            "clear_session_id": False,
+            "record_session_binding": True,
+            "failure_class": "ok",
+            "effective_write_policy": "host",
+            "policy_domain": "host",
+        }
+    )
+    assert committed is True
+    assert w._terminal_retry_queue == []
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "runtime_error"
+    assert row["session_id"] is None
+    with sqlite3.connect(str(db.get_db_path(bus_dir))) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM session_bindings WHERE session_id = ?;", (new_sid,)).fetchone()[0]
+    assert count == 0
+
+
+def test_r7_p1_3_io_thread_start_failure_terminates_and_reaps_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R7 P1-3: If I/O pump Thread.start() raises after Popen(), the spawned child process group MUST be terminated and reaped."""
+    import threading
+
+    proj, bus_dir, _, _ = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    db.init_db(bus_dir)
+
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner()]),
+    )
+
+    t, _ = db.enqueue_task(runner="shell", prompt="sleep 30", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["shell"], bus_dir=bus_dir)
+    assert claimed is not None
+
+    spawned: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def _tracking_popen(*args, **kwargs):
+        p = real_popen(*args, **kwargs)
+        spawned.append(p)
+        return p
+
+    real_start = threading.Thread.start
+    call_count = {"n": 0}
+
+    def _fail_second_thread(self_t: threading.Thread) -> None:
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise RuntimeError("can't start stderr pump thread")
+        real_start(self_t)
+
+    monkeypatch.setattr(subprocess, "Popen", _tracking_popen)
+    monkeypatch.setattr(threading.Thread, "start", _fail_second_thread)
+
+    w.execute_task(claimed)
+
+    assert len(spawned) == 1
+    proc = spawned[0]
+    try:
+        assert proc.poll() is not None, "Child process survived I/O thread start failure!"
+        assert worker._pgid_is_alive(proc.pid) is False
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "runtime_error"
+    assert w._active_procs == {}
 
 

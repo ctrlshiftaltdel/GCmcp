@@ -661,16 +661,19 @@ class GCmcpWorker:
                     break
                 self._probe_wakeup.wait(timeout=min(1.0, rem))
 
-    def _build_session_conflict_fallback_payload(
-        self, payload: dict[str, Any], exc: db.SessionBindingConflictError
+    def _build_session_binding_fallback_payload(
+        self, payload: dict[str, Any], exc: Exception
     ) -> dict[str, Any]:
         fallback = dict(payload)
         fallback["status"] = "failed"
-        fallback["exit_code"] = -4
-        fallback["failure_class"] = "protocol_error"
+        is_conflict = isinstance(exc, db.SessionBindingConflictError)
+        fallback["exit_code"] = -4 if is_conflict else -1
+        fallback["failure_class"] = "protocol_error" if is_conflict else "runtime_error"
         fallback["session_id"] = None
         fallback["clear_session_id"] = True
-        fallback["summary"] = f"Session binding conflict: {exc}"[:4000]
+        fallback["record_session_binding"] = False
+        prefix = "Session binding conflict" if is_conflict else "Session binding verification failed"
+        fallback["summary"] = f"{prefix}: {exc}"[:4000]
         return fallback
 
     def _commit_terminal_with_retry(self, payload: dict[str, Any]) -> bool:
@@ -679,13 +682,13 @@ class GCmcpWorker:
         for attempt in range(len(delays) + 1):
             try:
                 return db.complete_task(bus_dir=self.config.bus_dir, **active_payload)
-            except db.SessionBindingConflictError as exc:
+            except (db.SessionBindingConflictError, db.SessionBindingVerificationError) as exc:
                 logger.error(
-                    "Session binding conflict committing terminal state for %s; recording failed terminal state without session_id: %s",
+                    "Session binding error committing terminal state for %s; recording failed terminal state without session_id: %s",
                     active_payload["task_id"],
                     exc,
                 )
-                active_payload = self._build_session_conflict_fallback_payload(active_payload, exc)
+                active_payload = self._build_session_binding_fallback_payload(active_payload, exc)
                 try:
                     return db.complete_task(bus_dir=self.config.bus_dir, **active_payload)
                 except Exception as fb_exc:
@@ -727,8 +730,8 @@ class GCmcpWorker:
         for item in pending:
             try:
                 db.complete_task(bus_dir=self.config.bus_dir, **item)
-            except db.SessionBindingConflictError as exc:
-                fallback = self._build_session_conflict_fallback_payload(item, exc)
+            except (db.SessionBindingConflictError, db.SessionBindingVerificationError) as exc:
+                fallback = self._build_session_binding_fallback_payload(item, exc)
                 try:
                     db.complete_task(bus_dir=self.config.bus_dir, **fallback)
                 except Exception:
@@ -1027,69 +1030,100 @@ class GCmcpWorker:
                         )
                         self._active_procs[task.task_id] = proc
 
-                    try:
-                        db.set_task_runtime_meta(
-                            task.task_id,
-                            child_pgid=proc.pid,
-                            effective_write_policy=effective_wp,
-                            policy_domain=policy_domain,
-                            bus_dir=self.config.bus_dir,
-                        )
-                    except Exception:
-                        pass
-
                     t_in: threading.Thread | None = None
-                    if use_stdin and built.stdin_data is not None:
-                        t_in = threading.Thread(
-                            target=_feed_stdin,
-                            args=(proc.stdin, built.stdin_data.encode("utf-8"), ctx),
-                            daemon=True,
-                        )
-                        t_in.start()
-                    t_out = threading.Thread(target=_pump, args=(proc.stdout, "stdout", ctx), daemon=True)
-                    t_err = threading.Thread(target=_pump, args=(proc.stderr, "stderr", ctx), daemon=True)
-                    t_out.start()
-                    t_err.start()
-
-                    start_mono = time.monotonic()
-                    while proc.poll() is None:
-                        if cancel_evt.is_set() or self._shutdown.is_set():
-                            cancelled = True
-                            _terminate_process_group(proc, grace_seconds=self.shutdown_grace_seconds)
-                            break
-                        now_m = time.monotonic()
-                        with ctx.state_lock:
-                            cur_last = ctx.last_out_mono
-                            cur_root_idle = ctx.root_idle_since
-                        if now_m - start_mono >= task.timeout_seconds:
-                            timed_out = True
-                            _terminate_process_group(proc, grace_seconds=self.shutdown_grace_seconds)
-                            break
-                        if (
-                            runner.pool_type == "agent"
-                            and self.root_idle_timeout > 0
-                            and cur_root_idle is not None
-                            and (now_m - cur_root_idle) >= self.root_idle_timeout
-                        ):
-                            root_idle_timed_out = True
-                            _terminate_process_group(proc, grace_seconds=self.shutdown_grace_seconds)
-                            break
-                        if self.idle_timeout > 0 and (now_m - cur_last) >= self.idle_timeout:
-                            idle_timed_out = True
-                            _terminate_process_group(proc, grace_seconds=self.shutdown_grace_seconds)
-                            break
-                        cancel_evt.wait(timeout=0.1)
-
+                    t_out: threading.Thread | None = None
+                    t_err: threading.Thread | None = None
+                    t_in_started = False
+                    t_out_started = False
+                    t_err_started = False
+                    normal_exit = False
                     try:
-                        proc.wait(timeout=max(0.5, self.shutdown_grace_seconds))
-                    except subprocess.TimeoutExpired:
-                        _terminate_process_group(proc, grace_seconds=0.3)
                         try:
-                            proc.wait(timeout=0.5)
-                        except subprocess.TimeoutExpired:
+                            db.set_task_runtime_meta(
+                                task.task_id,
+                                child_pgid=proc.pid,
+                                effective_write_policy=effective_wp,
+                                policy_domain=policy_domain,
+                                bus_dir=self.config.bus_dir,
+                            )
+                        except Exception:
                             pass
+
+                        if use_stdin and built.stdin_data is not None:
+                            t_in = threading.Thread(
+                                target=_feed_stdin,
+                                args=(proc.stdin, built.stdin_data.encode("utf-8"), ctx),
+                                daemon=True,
+                            )
+                            t_in.start()
+                            t_in_started = True
+                        t_out = threading.Thread(target=_pump, args=(proc.stdout, "stdout", ctx), daemon=True)
+                        t_err = threading.Thread(target=_pump, args=(proc.stderr, "stderr", ctx), daemon=True)
+                        t_out.start()
+                        t_out_started = True
+                        t_err.start()
+                        t_err_started = True
+
+                        start_mono = time.monotonic()
+                        while proc.poll() is None:
+                            if cancel_evt.is_set() or self._shutdown.is_set():
+                                cancelled = True
+                                _terminate_process_group(proc, grace_seconds=self.shutdown_grace_seconds)
+                                break
+                            now_m = time.monotonic()
+                            with ctx.state_lock:
+                                cur_last = ctx.last_out_mono
+                                cur_root_idle = ctx.root_idle_since
+                            if now_m - start_mono >= task.timeout_seconds:
+                                timed_out = True
+                                _terminate_process_group(proc, grace_seconds=self.shutdown_grace_seconds)
+                                break
+                            if (
+                                runner.pool_type == "agent"
+                                and self.root_idle_timeout > 0
+                                and cur_root_idle is not None
+                                and (now_m - cur_root_idle) >= self.root_idle_timeout
+                            ):
+                                root_idle_timed_out = True
+                                _terminate_process_group(proc, grace_seconds=self.shutdown_grace_seconds)
+                                break
+                            if self.idle_timeout > 0 and (now_m - cur_last) >= self.idle_timeout:
+                                idle_timed_out = True
+                                _terminate_process_group(proc, grace_seconds=self.shutdown_grace_seconds)
+                                break
+                            cancel_evt.wait(timeout=0.1)
+
+                        try:
+                            proc.wait(timeout=max(0.5, self.shutdown_grace_seconds))
+                        except subprocess.TimeoutExpired:
+                            _terminate_process_group(proc, grace_seconds=0.3)
+                            try:
+                                proc.wait(timeout=0.5)
+                            except subprocess.TimeoutExpired:
+                                pass
+                        normal_exit = True
                     finally:
+                        if proc.poll() is None:
+                            _terminate_process_group(proc, grace_seconds=min(0.5, self.shutdown_grace_seconds))
+                            try:
+                                proc.wait(timeout=0.5)
+                            except subprocess.TimeoutExpired:
+                                pass
                         _cleanup_process_group(proc.pid, grace_seconds=0.25)
+                        for started, pipe in (
+                            (t_in_started, proc.stdin),
+                            (t_out_started, proc.stdout),
+                            (t_err_started, proc.stderr),
+                        ):
+                            if not started and pipe is not None:
+                                try:
+                                    pipe.close()
+                                except OSError:
+                                    pass
+                        if not normal_exit:
+                            for started, th in ((t_in_started, t_in), (t_out_started, t_out), (t_err_started, t_err)):
+                                if started and th is not None:
+                                    th.join(timeout=0.5)
                         with self._lock:
                             self._active_procs.pop(task.task_id, None)
 
@@ -1365,7 +1399,7 @@ class GCmcpWorker:
             row_sid = row.get("session_id")
             session_key = (str(row["runner"]), str(row_sid)) if row_sid else None
             dispatch_ready = threading.Event()
-            dispatch_aborted = False
+            dispatch_aborted = threading.Event()
             try:
                 runner_obj = self.registry.get(str(row["runner"]))
                 is_shell_pool = runner_obj is not None and runner_obj.pool_type == "shell"
@@ -1385,9 +1419,10 @@ class GCmcpWorker:
                 def _run_if_dispatched(
                     task_row: dict[str, Any] = row,
                     ready_evt: threading.Event = dispatch_ready,
+                    aborted_evt: threading.Event = dispatch_aborted,
                 ) -> None:
                     ready_evt.wait()
-                    if dispatch_aborted:
+                    if aborted_evt.is_set():
                         return
                     self.execute_task(task_row)
 
@@ -1397,7 +1432,7 @@ class GCmcpWorker:
                     target_pool.add(fut)
                 dispatch_ready.set()
             except Exception as exc:
-                dispatch_aborted = True
+                dispatch_aborted.set()
                 dispatch_ready.set()
                 logger.error("Failed dispatching claimed task %s: %s", row.get("id"), exc)
                 self._commit_terminal_with_retry(
