@@ -684,7 +684,29 @@ def claim_next_task(
             chosen_proj_key: str | None = None
             writer_waiting_projects: set[str] = set()
             for cand in pending_rows:
-                proj_key = config.path_comparison_key(cand["project_root"])
+                try:
+                    proj_key = config.path_comparison_key(cand["project_root"])
+                except (RuntimeError, OSError) as exc:
+                    fail_now = utc_now_iso()
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status = 'failed',
+                            exit_code = -1,
+                            failure_class = 'runtime_error',
+                            summary = ?,
+                            updated_at = ?,
+                            finished_at = ?
+                        WHERE id = ? AND status = 'pending';
+                        """,
+                        (
+                            _sanitize_utf8_text(f"Project path verification failed during dispatch: {exc}")[:4000],
+                            fail_now,
+                            fail_now,
+                            cand["id"],
+                        ),
+                    )
+                    continue
                 cand_runner = str(cand["runner"])
                 runner_allowed = allowed_set is None or cand_runner in allowed_set
                 cand_sid = cand["session_id"]

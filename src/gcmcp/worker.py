@@ -474,6 +474,7 @@ class _AttemptContext:
     last_activity_write_mono: float = 0.0
     root_idle_since: float | None = None
     io_error: str | None = None
+    stdin_error: str | None = None
 
 
 def _feed_stdin_all(pipe: IO[bytes] | None, payload: bytes, ctx: _AttemptContext) -> None:
@@ -487,13 +488,13 @@ def _feed_stdin_all(pipe: IO[bytes] | None, payload: bytes, ctx: _AttemptContext
             written = pipe.write(view[total:])
             if written is None or written <= 0:
                 with ctx.state_lock:
-                    ctx.io_error = ctx.io_error or "stdin short write (0 bytes)"
+                    ctx.stdin_error = ctx.stdin_error or "stdin short write (0 bytes)"
                 break
             total += written
         pipe.flush()
     except (BrokenPipeError, OSError) as exc:
         with ctx.state_lock:
-            ctx.io_error = ctx.io_error or f"stdin write error: {exc}"
+            ctx.stdin_error = ctx.stdin_error or f"stdin write error: {exc}"
     finally:
         try:
             pipe.close()
@@ -929,7 +930,9 @@ class GCmcpWorker:
                 idle_timed_out = False
                 root_idle_timed_out = False
                 io_incomplete = False
+                stream_io_incomplete = False
                 io_error_detail: str | None = None
+                stdin_error_detail: str | None = None
                 clear_session_id = False
                 proc_rc: int | None = None
 
@@ -1010,7 +1013,9 @@ class GCmcpWorker:
                     idle_timed_out = False
                     root_idle_timed_out = False
                     io_incomplete = False
+                    stream_io_incomplete = False
                     io_error_detail = None
+                    stdin_error_detail = None
                     use_stdin = built.stdin_data is not None
 
                     # Atomic pre-launch shutdown/cancel check + active proc registration (P0-7).
@@ -1135,13 +1140,18 @@ class GCmcpWorker:
                     t_err.join(timeout=join_timeout)
                     with ctx.state_lock:
                         io_error_detail = ctx.io_error
+                        stdin_error_detail = ctx.stdin_error
                         stderr_tail_text = "".join(ctx.stderr_tail_chunks)
-                    io_incomplete = (
+                    stream_io_incomplete = (
                         t_out.is_alive()
                         or t_err.is_alive()
-                        or (t_in is not None and t_in.is_alive())
                         or (io_error_detail is not None)
                     )
+                    stdin_io_incomplete = (
+                        (t_in is not None and t_in.is_alive())
+                        or (stdin_error_detail is not None)
+                    )
+                    io_incomplete = stream_io_incomplete or stdin_io_incomplete
                     proc_rc = proc.returncode
                     with ctx.parser_lock:
                         parsed = ctx.parser.finalize(
@@ -1218,13 +1228,26 @@ class GCmcpWorker:
                 elif io_incomplete:
                     status = "failed"
                     exit_code = proc_rc if proc_rc not in (None, 0) else -6
-                    failure_class = "io_error"
-                    note = (
-                        f"Subprocess I/O stream error ({io_error_detail})."
-                        if io_error_detail
-                        else "Subprocess stream pump did not drain before timeout."
-                    )
-                    summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
+                    if (
+                        not stream_io_incomplete
+                        and proc_rc not in (None, 0)
+                        and parsed.protocol_valid
+                        and parsed.terminal_state == "failed"
+                        and classification.failure_class in ("quota_exhausted", "rate_limited", "auth_error")
+                    ):
+                        failure_class = classification.failure_class
+                        summary = f"{task.runner} exited with code {exit_code}.\n{parsed.summary}"
+                        if classification.invalidate_capabilities:
+                            self.invalidate_capabilities()
+                    else:
+                        failure_class = "io_error"
+                        err_detail = io_error_detail or stdin_error_detail
+                        note = (
+                            f"Subprocess I/O stream error ({err_detail})."
+                            if err_detail
+                            else "Subprocess stream pump did not drain before timeout."
+                        )
+                        summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
                 elif resume_session_mismatch:
                     status = "failed"
                     exit_code = proc_rc if proc_rc not in (None, 0) else -4

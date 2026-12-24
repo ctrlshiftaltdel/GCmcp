@@ -726,13 +726,13 @@ def test_r3_p2_4_feed_stdin_partial_write_and_zero_byte_write() -> None:
     worker._feed_stdin_all(p_partial, b"hello world!", ctx_ok)  # type: ignore[arg-type]
     assert bytes(p_partial.buf) == b"hello world!"
     assert p_partial.flushed is True and p_partial.closed is True
-    assert ctx_ok.io_error is None
+    assert ctx_ok.stdin_error is None
 
     ctx_zero = worker._AttemptContext(parser=ShellStreamParser())
     p_zero = _PartialPipe(chunk=0)
     worker._feed_stdin_all(p_zero, b"hello", ctx_zero)  # type: ignore[arg-type]
     assert p_zero.closed is True
-    assert ctx_zero.io_error is not None and "0 bytes" in ctx_zero.io_error
+    assert ctx_zero.stdin_error is not None and "0 bytes" in ctx_zero.stdin_error
 
 
 def test_r4_p1_1_crash_recovery_clears_unconfirmed_session_and_blocks_backfill(tmp_path: Path) -> None:
@@ -1418,6 +1418,143 @@ sys.exit(1)
     t, _ = db.enqueue_task(
         runner="codex",
         prompt="continue",
+        cwd=str(proj),
+        mode="full",
+        write_policy="host",
+        session_id=sid,
+        bus_dir=bus_dir,
+    )
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+
+    assert w._probe_wakeup.is_set() is False
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "quota_exhausted"
+    assert w._probe_wakeup.is_set() is True
+
+
+def test_r9_p1_1_single_bad_project_path_probe_does_not_block_other_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9 P1-1: Path case-sensitivity failure on one pending project MUST fail that task and still claim other healthy projects."""
+    root = config.canonicalize_path(tmp_path)
+    proj_bad = root / "proj_bad"
+    proj_good = root / "proj_good"
+    bus_dir = root / "bus"
+    for d in (proj_bad, proj_good, bus_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj_bad), check=True)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj_good), check=True)
+    db.init_db(bus_dir)
+
+    t_bad, _ = db.enqueue_task(runner="shell", prompt="echo bad", cwd=str(proj_bad), mode="workspace", bus_dir=bus_dir)
+    t_good, _ = db.enqueue_task(runner="shell", prompt="echo good", cwd=str(proj_good), mode="workspace", bus_dir=bus_dir)
+
+    real_detect = config.detect_path_case_sensitivity
+    bad_str = str(proj_bad)
+
+    def _flaky_detect(p: str | Path) -> bool | None:
+        if bad_str in str(p):
+            return None
+        return real_detect(p)
+
+    monkeypatch.setattr(config, "detect_path_case_sensitivity", _flaky_detect)
+
+    claimed = db.claim_next_task(allowed_runners=["shell"], bus_dir=bus_dir)
+    assert claimed is not None
+    assert claimed["id"] == t_good["id"]
+
+    row_bad = db.get_task(t_bad["id"], bus_dir=bus_dir)
+    assert row_bad is not None
+    assert row_bad["status"] == "failed"
+    assert row_bad["failure_class"] == "runtime_error"
+
+
+def test_r9_p1_2_corrupted_jsonl_events_trigger_non_retryable_protocol_error() -> None:
+    """R9 P1-2: Malformed/truncated JSONL on stdout MUST fail protocol validation and block retry even with transient stderr."""
+    sid = str(uuid.uuid4())
+    runner = CodexRunner(codex_bin="/usr/bin/true")
+
+    # Case 1: Truncated turn.failed after turn.completed -> protocol_valid=False, failure_class=protocol_error
+    p1 = runner.create_stream_parser()
+    for line in (
+        json.dumps({"type": "thread.started", "thread_id": sid}) + "\n",
+        json.dumps({"type": "turn.started"}) + "\n",
+        json.dumps({"type": "turn.completed"}) + "\n",
+        '{"type":"turn.failed","error":{"message":"trunc\n',
+    ):
+        p1.feed_line(line, stream="stdout")
+    r1 = p1.finalize(exit_code=0, aux_files={})
+    assert r1.protocol_valid is False
+    assert r1.error_code == "protocol_error"
+    assert r1.session_id is None
+    cls1 = runner.classify_failure(exit_code=0, parsed=r1, stderr_tail="")
+    assert cls1.failure_class == "protocol_error"
+    assert cls1.retryable_startup is False
+
+    # Case 2: Truncated turn.started + transient network error on stderr -> non-retryable protocol_error
+    p2 = runner.create_stream_parser()
+    for line in (
+        json.dumps({"type": "thread.started", "thread_id": sid}) + "\n",
+        '{"type":"turn.star\n',
+    ):
+        p2.feed_line(line, stream="stdout")
+    r2 = p2.finalize(exit_code=1, aux_files={}, prefer_error=True)
+    assert r2.protocol_valid is False
+    assert r2.error_code == "protocol_error"
+    cls2 = runner.classify_failure(exit_code=1, parsed=r2, stderr_tail="connection reset by peer")
+    assert cls2.failure_class == "protocol_error"
+    assert cls2.retryable_startup is False
+
+
+def test_r9_p2_1_large_prompt_broken_pipe_preserves_structured_quota_error_and_invalidates_caps(
+    tmp_path: Path,
+) -> None:
+    """R9 P2-1: Large 256 KiB prompt hitting BrokenPipeError when Codex exits early with usage limit preserves quota_exhausted."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    sid = str(uuid.uuid4())
+    db.register_session_binding(sid, "codex", db.resolve_project_root(proj), policy_domain="host", bus_dir=bus_dir)
+
+    # Exit immediately without reading stdin -> triggers BrokenPipeError on 256 KiB prompt
+    fake_codex = _make_script(
+        root / "fake_codex_early_quota.py",
+        """
+import json, sys
+print(json.dumps({"type": "error", "message": "You have hit your usage limit for today"}), flush=True)
+sys.exit(1)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=0,
+    )
+
+    large_prompt = "P" * (256 * 1024)
+    t, _ = db.enqueue_task(
+        runner="codex",
+        prompt=large_prompt,
         cwd=str(proj),
         mode="full",
         write_policy="host",
