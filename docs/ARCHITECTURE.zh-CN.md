@@ -89,7 +89,7 @@
   - 放行精确文件（`literal`）：`~/.gemini/antigravity-cli/conversation_summaries.db` 及其 SQLite 伴生文件（`-wal` / `-shm` / `-journal`）；
   - 日志重定向：通过 `agy --log-file <task_tmp>/agy.log` 重定向至任务私有临时目录，无需放行 `~/.gemini/antigravity-cli/log/`；
   - **明确禁写**：`~/.gemini/antigravity-cli/settings.json`、`bin/`、`builtin/`、`plugin_cli_shims/`、`daemon/`、`updater/`、`history.jsonl`、`installation_id`、`jetski_state.pbtxt`。
-- **Phase 2 `codex-cli 0.180.0` 分桶隔离（已实现）**：通过 `CODEX_HOME` 指向按 `(policy_domain, project_root_hash)` 分桶的独立状态目录（默认 `~/.cache/gcmcp/codex-home/<policy_domain>/<project_hash>`，其中 `project_hash` 为规范化项目路径比较键的 SHA-256 前 16 位十六进制字符），**绝不放行整个 `~/.codex/`**；在受限策略（`readonly` / `workspace`）下以 SBPL `deny_literals` 锁定桶内及源目录的 `auth.json` 与 `config.toml` 只读（`host` 策略仍使用独立分桶，但不启用外层 SBPL）。
+- **Phase 2 `codex-cli 0.180.0` 分桶隔离（已实现）**：通过 `CODEX_HOME` 指向按 `(policy_domain, project_root_hash)` 分桶的独立状态目录（默认 `~/.cache/gcmcp/codex-home/<policy_domain>/<project_hash>`，其中 `project_hash` 为规范化项目路径比较键的 SHA-256 前 16 位十六进制字符），**绝不放行整个 `~/.codex/`**；在受限策略（`readonly` / `workspace`）下以 SBPL `deny_literals` 始终锁定桶内 `auth.json` 与 `config.toml` 只读（且当源目录 `~/.codex` 存在且非符号链接时同步锁定源目录对应文件；`host` 策略仍使用独立分桶，但不启用外层 SBPL）。
 - **跨项目 / 跨权限域续聊防护**：`session_bindings` 以 `session_id` 为主键，强绑定 `(runner, project_root, policy_domain)`（`readonly` / `workspace` 共享 `restricted` 域，`host` 为独立 `host` 域）；允许对无歧义历史任务记录回填绑定，未知或冲突绑定默认拒绝续聊（fail-closed）。
 - **SBPL 安全校验**：`SandboxWriteSpec` 仅由 Worker 本地注册的 `RunnerAdapter` 提供（绝不接受 MCP 传参），生成 SBPL 前逐级校验无符号链接、非过宽根目录、不在 `<bus_dir>` 内。
 

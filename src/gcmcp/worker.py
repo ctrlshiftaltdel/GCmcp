@@ -1295,13 +1295,13 @@ class GCmcpWorker:
                     exit_code = proc_rc if proc_rc is not None else -15
                     failure_class = "cancelled"
                     note = "Task cancelled while running."
-                    summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
+                    summary = _format_bounded_summary(f"{note}\n", parsed.summary) if parsed.summary != "(no output)" else note
                 elif timed_out or idle_timed_out or root_idle_timed_out:
                     status = "failed"
                     exit_code = 124
                     failure_class = "timeout"
                     note = "Task timed out or stalled."
-                    summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
+                    summary = _format_bounded_summary(f"{note}\n", parsed.summary) if parsed.summary != "(no output)" else note
                 elif resume_session_mismatch:
                     status = "failed"
                     exit_code = proc_rc if proc_rc not in (None, 0) else -4
@@ -1310,7 +1310,7 @@ class GCmcpWorker:
                         f"Resume session_id mismatch: requested {task.session_id!r}, "
                         f"runner emitted {parsed.session_id!r}."
                     )
-                    summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
+                    summary = _format_bounded_summary(f"{note}\n", parsed.summary) if parsed.summary != "(no output)" else note
                 elif io_incomplete:
                     status = "failed"
                     exit_code = proc_rc if proc_rc not in (None, 0) else -6
@@ -1322,7 +1322,10 @@ class GCmcpWorker:
                         and classification.failure_class in ("quota_exhausted", "rate_limited", "auth_error")
                     ):
                         failure_class = classification.failure_class
-                        summary = f"{task.runner} exited with code {exit_code}.\n{parsed.summary}"
+                        summary = _format_bounded_summary(
+                            f"{task.runner} exited with code {exit_code}.\n",
+                            parsed.summary,
+                        )
                         if classification.invalidate_capabilities:
                             self.invalidate_capabilities()
                     else:
@@ -1333,7 +1336,7 @@ class GCmcpWorker:
                             if err_detail
                             else "Subprocess stream pump did not drain before timeout."
                         )
-                        summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
+                        summary = _format_bounded_summary(f"{note}\n", parsed.summary) if parsed.summary != "(no output)" else note
                 elif proc_rc == 0 and not protocol_failed:
                     status = "done"
                     exit_code = 0
@@ -1341,7 +1344,7 @@ class GCmcpWorker:
                     summary = parsed.summary
                     if denied_actions:
                         note = f"Auto-denied actions: {', '.join(sorted(set(denied_actions)))}"
-                        summary = f"WARNING: {note}\n{summary}"
+                        summary = _format_bounded_summary(f"WARNING: {note}\n", summary)
                 else:
                     status = "failed"
                     exit_code = proc_rc
@@ -1352,7 +1355,7 @@ class GCmcpWorker:
                             else "protocol_error"
                         )
                         note = f"Runner exited 0 but stream protocol reported terminal_state={parsed.terminal_state!r}, protocol_valid={parsed.protocol_valid}."
-                        summary = f"{note}\n{parsed.summary}"
+                        summary = _format_bounded_summary(f"{note}\n", parsed.summary)
                     else:
                         failure_class = classification.failure_class
                         summary = _format_bounded_summary(

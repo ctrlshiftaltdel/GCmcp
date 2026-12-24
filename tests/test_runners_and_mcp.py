@@ -237,12 +237,14 @@ def test_shell_stream_parser_ssh_controlmaster_hint(tmp_path: Path, monkeypatch)
     monkeypatch.setenv("GCMCP_BUS_DIR", str(bus))
     db.init_db(bus)
     import os
+    import shlex
     import sys
 
+    py_quoted = shlex.quote(sys.executable)
     task_row, _ = db.enqueue_task(
         runner="shell",
         prompt=(
-            f"{sys.executable} -c 'import sys; "
+            f"{py_quoted} -c 'import sys; "
             "sys.stderr.write(\"x\"*5000 + \"\\n\"); "
             "sys.stderr.write(\"unix_listener: cannot bind to path /tmp/cm: Operation not permitted\\n\"); "
             "sys.exit(255)'"
@@ -281,6 +283,39 @@ def test_shell_stream_parser_ssh_controlmaster_hint(tmp_path: Path, monkeypatch)
     assert done["summary"].startswith("shell exited with code 255.\n")
     assert done["summary"].endswith(expected_suffix)
     assert len(done["summary"]) <= 4000
+
+    # Timeout branch (exit 124) also preserves full hint within 4000 chars (P2-1).
+    timeout_row, _ = db.enqueue_task(
+        runner="shell",
+        prompt=(
+            f"{py_quoted} -c 'import sys, time; "
+            "sys.stderr.write(\"y\"*5000 + \"\\n\"); "
+            "sys.stderr.write(\"unix_listener: cannot bind to path /tmp/cm: Operation not permitted\\n\"); "
+            "sys.stderr.flush(); time.sleep(10)'"
+        ),
+        cwd=str(proj),
+        mode="full",
+        write_policy="host",
+        timeout_seconds=1,
+        bus_dir=bus,
+    )
+    claimed_to = db.claim_next_task(
+        busy_read_cwds=set(),
+        busy_write_cwds=set(),
+        busy_sessions=set(),
+        allowed_runners=["shell"],
+        worker_pid=os.getpid(),
+        bus_dir=bus,
+    )
+    assert claimed_to is not None and claimed_to["id"] == timeout_row["id"]
+    w.execute_task(claimed_to)
+    done_to = db.get_task(timeout_row["id"], bus_dir=bus)
+    assert done_to is not None
+    assert done_to["status"] == "failed"
+    assert done_to["exit_code"] == 124
+    assert done_to["summary"].startswith("Task timed out or stalled.\n")
+    assert done_to["summary"].endswith(expected_suffix)
+    assert len(done_to["summary"]) <= 4000
 
 
 def test_agy_runner_command_contract_no_nested_sandbox_and_stream_parser(tmp_path: Path) -> None:
