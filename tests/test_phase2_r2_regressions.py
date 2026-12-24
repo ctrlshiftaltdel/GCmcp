@@ -1986,4 +1986,133 @@ sys.exit(0)
     assert row["failure_class"] == "protocol_error"
 
 
+def test_r13_p2_1_incomplete_stream_session_mismatch_blocks_retry(tmp_path: Path) -> None:
+    """R13 P2-1: Resumed session emitting mismatched thread_id + incomplete stream + transient stderr MUST NOT retry."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    sid_a = str(uuid.uuid4())
+    sid_b = str(uuid.uuid4())
+    db.register_session_binding(sid_a, "codex", db.resolve_project_root(proj), policy_domain="host", bus_dir=bus_dir)
+    count_file = root / "r13_p2_1_count.txt"
+
+    fake_codex = _make_script(
+        root / "fake_codex_incomplete_mismatch.py",
+        f"""
+import json, sys
+from pathlib import Path
+_ = sys.stdin.read()
+cf = Path({str(count_file)!r})
+n = len(cf.read_text()) if cf.exists() else 0
+cf.write_text("x" * (n + 1))
+if n == 0:
+    print(json.dumps({{"type": "thread.started", "thread_id": {sid_b!r}}}), flush=True)
+    print("connection refused", file=sys.stderr, flush=True)
+    sys.exit(1)
+print(json.dumps({{"type": "thread.started", "thread_id": {sid_a!r}}}), flush=True)
+print(json.dumps({{"type": "turn.started"}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+sys.exit(0)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=2,
+        startup_retry_delay=0.01,
+    )
+    t, _ = db.enqueue_task(
+        runner="codex",
+        prompt="continue",
+        cwd=str(proj),
+        mode="full",
+        write_policy="host",
+        session_id=sid_a,
+        bus_dir=bus_dir,
+    )
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "protocol_error"
+    assert count_file.read_text(encoding="utf-8") == "x"
+
+
+def test_r13_p2_2_buffered_pipe_throughput_handles_8mb_fast(tmp_path: Path) -> None:
+    """R13 P2-2: Buffered stdout pipe drains 8 MiB of normal output well within a 2s task timeout."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    sid = str(uuid.uuid4())
+    fake_codex = _make_script(
+        root / "fake_codex_8mb_stream.py",
+        f"""
+import json, sys
+_ = sys.stdin.read()
+sys.stdout.write(("x" * 1023 + "\\n") * 8192)
+sys.stdout.write(json.dumps({{"type": "thread.started", "thread_id": {sid!r}}}) + "\\n")
+sys.stdout.write(json.dumps({{"type": "turn.started"}}) + "\\n")
+sys.stdout.write(json.dumps({{"type": "turn.completed"}}) + "\\n")
+sys.stdout.flush()
+sys.exit(0)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=0,
+    )
+    t, _ = db.enqueue_task(
+        runner="codex",
+        prompt="throughput",
+        cwd=str(proj),
+        mode="full",
+        write_policy="host",
+        timeout_seconds=2,
+        bus_dir=bus_dir,
+    )
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "done"
+    assert row["failure_class"] == "ok"
+
+
+
 

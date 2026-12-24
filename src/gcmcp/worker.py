@@ -492,6 +492,7 @@ class _AttemptContext:
     root_idle_since: float | None = None
     io_error: str | None = None
     stdin_error: str | None = None
+    observed_session_mismatch: bool = False
 
 
 def _feed_stdin_all(pipe: IO[bytes] | None, payload: bytes, ctx: _AttemptContext) -> None:
@@ -950,6 +951,7 @@ class GCmcpWorker:
                 stream_io_incomplete = False
                 io_error_detail: str | None = None
                 stdin_error_detail: str | None = None
+                observed_session_mismatch = False
                 clear_session_id = False
                 proc_rc: int | None = None
 
@@ -982,10 +984,16 @@ class GCmcpWorker:
 
                             now_p = time.monotonic()
                             safe_sid: str | None = None
-                            if upd.session_id and (task.session_id is None or upd.session_id == task.session_id):
-                                safe_sid = upd.session_id
+                            sid_mismatch = False
+                            if upd.session_id:
+                                if task.session_id is None or upd.session_id == task.session_id:
+                                    safe_sid = upd.session_id
+                                else:
+                                    sid_mismatch = True
                             should_write_meta = False
                             with ctx.state_lock:
+                                if sid_mismatch:
+                                    ctx.observed_session_mismatch = True
                                 ctx.last_out_mono = now_p
                                 if upd.root_idle_detected:
                                     if ctx.root_idle_since is None:
@@ -1057,7 +1065,7 @@ class GCmcpWorker:
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             text=False,
-                            bufsize=0,
+                            bufsize=-1,
                             start_new_session=True,
                         )
                         self._active_procs[task.task_id] = proc
@@ -1168,6 +1176,7 @@ class GCmcpWorker:
                         io_error_detail = ctx.io_error
                         stdin_error_detail = ctx.stdin_error
                         stderr_tail_text = "".join(ctx.stderr_tail_chunks)
+                        observed_session_mismatch = ctx.observed_session_mismatch
                     stream_io_incomplete = (
                         t_out.is_alive()
                         or t_err.is_alive()
@@ -1192,8 +1201,10 @@ class GCmcpWorker:
                     )
                     attempt_session_mismatch = bool(
                         task.session_id
-                        and parsed.session_id is not None
-                        and parsed.session_id != task.session_id
+                        and (
+                            observed_session_mismatch
+                            or (parsed.session_id is not None and parsed.session_id != task.session_id)
+                        )
                     )
                     if (
                         not cancelled
@@ -1226,7 +1237,8 @@ class GCmcpWorker:
                 resume_session_mismatch = bool(
                     task.session_id
                     and (
-                        (parsed.session_id is not None and parsed.session_id != task.session_id)
+                        observed_session_mismatch
+                        or (parsed.session_id is not None and parsed.session_id != task.session_id)
                         or (
                             proc_rc == 0
                             and parsed.terminal_state == "completed"
