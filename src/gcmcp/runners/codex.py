@@ -1,0 +1,759 @@
+"""OpenAI Codex CLI (`codex`) Runner plugin with bucketed CODEX_HOME isolation and pure JSONL parser."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+import time
+from typing import Any, Literal
+
+from gcmcp import config as cfg_mod, isolation
+from gcmcp.runners.base import (
+    BuiltCommand,
+    FailureClassification,
+    ParsedRunResult,
+    PoolType,
+    ResolvedExecutionPolicy,
+    RunnerCapabilities,
+    SandboxWriteSpec,
+    StreamUpdate,
+    TaskSpec,
+    TerminalState,
+)
+
+USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "total_tokens")
+VALID_CODEX_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"})
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+MAX_SUMMARY_CHARS = 4000
+MAX_STREAM_BUFFER_CHARS = 32768
+MAX_MODELS_CACHE_BYTES = 2 * 1024 * 1024
+
+_BUCKET_LOCKS_GUARD = threading.Lock()
+_BUCKET_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_bucket_lock(bucket_key: str) -> threading.Lock:
+    with _BUCKET_LOCKS_GUARD:
+        lock = _BUCKET_LOCKS.get(bucket_key)
+        if lock is None:
+            lock = threading.Lock()
+            _BUCKET_LOCKS[bucket_key] = lock
+        return lock
+
+
+def default_codex_bin() -> str:
+    env_bin = os.environ.get("GCMCP_CODEX_BIN") or os.environ.get("CODEX_BIN")
+    if env_bin and env_bin.strip():
+        return env_bin.strip()
+    found = shutil.which("codex")
+    if found:
+        return found
+    for candidate in (
+        Path.home() / ".local" / "bin" / "codex",
+        Path("/opt/homebrew/bin/codex"),
+        Path("/usr/local/bin/codex"),
+    ):
+        if candidate.exists():
+            return str(candidate)
+    return "codex"
+
+
+def default_codex_home_root() -> Path:
+    env_root = os.environ.get("GCMCP_CODEX_HOME")
+    if env_root and env_root.strip():
+        return Path(os.path.expanduser(env_root.strip()))
+    return Path.home() / ".cache" / "gcmcp" / "codex-home"
+
+
+def default_codex_source_dir() -> Path:
+    return Path.home() / ".codex"
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return default
+
+
+def _append_bounded(buf: list[str], current_len: int, text: str, max_chars: int = MAX_STREAM_BUFFER_CHARS) -> int:
+    if not text:
+        return current_len
+    buf.append(text)
+    current_len += len(text)
+    if current_len > max_chars * 2:
+        joined = "".join(buf)
+        trimmed = joined[-max_chars:]
+        buf.clear()
+        buf.append(trimmed)
+        return len(trimmed)
+    return current_len
+
+
+def _truncate_tail(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    prefix = "...[truncated; showing tail; see log_path for full output]\n"
+    return prefix + cleaned[-(max_chars - len(prefix)) :].lstrip()
+
+
+def _truncate_head(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    suffix = "\n...[truncated; see log_path for full output]"
+    return cleaned[: max_chars - len(suffix)].rstrip() + suffix
+
+
+def _validate_cli_token(name: str, value: str) -> None:
+    if value.startswith("-"):
+        raise ValueError(f"Invalid {name}={value!r}: must not start with '-'")
+    if any(ch in value for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"Invalid {name}: contains control characters")
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ra = Path(os.path.realpath(str(a)))
+    rb = Path(os.path.realpath(str(b)))
+    return ra == rb or ra in rb.parents or rb in ra.parents
+
+
+def _validate_codex_home_root(
+    codex_home_root: Path,
+    *,
+    project_root: Path,
+    bus_dir: Path,
+    codex_source_dir: Path,
+) -> Path:
+    """Fail-closed validation of `GCMCP_CODEX_HOME` root before bucket creation."""
+    isolation.assert_no_symlink_components(codex_home_root)
+    resolved = Path(os.path.realpath(str(codex_home_root)))
+    home_real = Path(os.path.realpath(str(Path.home())))
+    broad_forbidden = {
+        Path("/"),
+        home_real,
+        home_real / ".cache",
+        Path(os.path.realpath("/tmp")),
+        Path(os.path.realpath("/var")),
+        Path(os.path.realpath("/Users")) if Path("/Users").exists() else Path("/"),
+    }
+    if resolved in broad_forbidden:
+        raise isolation.IsolationError(
+            f"Refusing overly broad GCMCP_CODEX_HOME root: {resolved}"
+        )
+    for label, forbidden in (
+        ("bus_dir", bus_dir),
+        ("project_root", project_root),
+        ("codex_source_dir (~/.codex)", codex_source_dir),
+    ):
+        if _paths_overlap(resolved, forbidden):
+            raise isolation.IsolationError(
+                f"Refusing GCMCP_CODEX_HOME ({resolved}) overlapping {label} ({forbidden})"
+            )
+    return resolved
+
+
+def _extract_item_activity(item: dict[str, Any], phase: str) -> str | None:
+    itype = str(item.get("type") or "").strip()
+    if itype == "command_execution":
+        cmd = str(item.get("command") or "").strip()
+        short = " ".join(cmd.split())[:80]
+        return f"cmd({phase}): {short}" if short else f"cmd({phase})"
+    if itype == "file_change":
+        changes = item.get("changes")
+        if isinstance(changes, list) and changes:
+            first = changes[0]
+            if isinstance(first, dict) and first.get("path"):
+                return f"file_change({phase}): {Path(str(first['path'])).name}"
+        return f"file_change({phase})"
+    if itype == "mcp_tool_call":
+        tool = str(item.get("tool") or item.get("name") or "mcp").strip()
+        return f"mcp({phase}): {tool}"
+    if itype == "web_search":
+        return f"web_search({phase})"
+    if itype == "reasoning":
+        return "reasoning"
+    if itype == "agent_message":
+        msg_phase = str(item.get("phase") or "").strip()
+        return f"agent_message:{msg_phase}" if msg_phase else "agent_message"
+    return None
+
+
+class CodexStreamParser:
+    """Pure JSONL event stream state machine for `codex exec --json` (no `-o` temp file)."""
+
+    def __init__(self) -> None:
+        self._stdout_lines: list[str] = []
+        self._stderr_lines: list[str] = []
+        self._stdout_len = 0
+        self._stderr_len = 0
+        self._session_id: str | None = None
+        self._side_effects_started = False
+        self._terminal_state: TerminalState = None
+        self._terminal_error: str | None = None
+        self._last_error_event: str | None = None
+        self._final_answer_texts: list[str] = []
+        self._agent_message_texts: list[str] = []
+        self._usage: dict[str, int] | None = None
+        self._valid_json_events = 0
+
+    def feed_line(self, line: str, *, stream: Literal["stdout", "stderr"]) -> StreamUpdate:
+        if stream == "stderr":
+            self._stderr_len = _append_bounded(self._stderr_lines, self._stderr_len, line)
+            return StreamUpdate(log_text=f"[stderr] {line}", is_progress=bool(line.strip()))
+
+        self._stdout_len = _append_bounded(self._stdout_lines, self._stdout_len, line)
+        line_s = line.strip()
+        if not line_s.startswith("{"):
+            return StreamUpdate(log_text=line, is_progress=bool(line_s))
+
+        try:
+            obj = json.loads(line_s)
+        except json.JSONDecodeError:
+            return StreamUpdate(log_text=line, is_progress=True)
+        if not isinstance(obj, dict):
+            return StreamUpdate(log_text=line, is_progress=True)
+
+        ev_type = obj.get("type")
+        if not isinstance(ev_type, str):
+            return StreamUpdate(log_text=line, is_progress=True)
+        self._valid_json_events += 1
+
+        if ev_type == "thread.started":
+            tid = obj.get("thread_id")
+            if isinstance(tid, str) and tid.strip():
+                self._session_id = tid.strip()
+            return StreamUpdate(
+                log_text=f"[thread.started] thread_id={self._session_id}\n",
+                session_id=self._session_id,
+                live_activity="thread_started",
+                is_progress=True,
+            )
+
+        if ev_type == "turn.started":
+            self._side_effects_started = True
+            return StreamUpdate(
+                log_text="[turn.started]\n",
+                live_activity="thinking",
+                is_progress=True,
+            )
+
+        if ev_type in ("item.started", "item.updated", "item.completed"):
+            item = obj.get("item")
+            if not isinstance(item, dict):
+                return StreamUpdate(log_text="", is_progress=True)
+            itype = str(item.get("type") or "")
+            if itype in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
+                self._side_effects_started = True
+            phase = ev_type.split(".", 1)[1]
+            activity = _extract_item_activity(item, phase)
+
+            if ev_type == "item.completed" and itype == "agent_message":
+                text = str(item.get("text") or "").strip()
+                if text:
+                    self._agent_message_texts.append(text)
+                    if item.get("phase") == "final_answer":
+                        self._final_answer_texts.append(text)
+                    return StreamUpdate(
+                        log_text=f"[agent_message] {text}\n",
+                        live_activity=activity,
+                        is_progress=True,
+                    )
+                return StreamUpdate(log_text="", live_activity=activity, is_progress=True)
+
+            if ev_type == "item.completed" and itype == "command_execution":
+                cmd = str(item.get("command") or "").strip()
+                rc = item.get("exit_code")
+                return StreamUpdate(
+                    log_text=f"→ cmd(rc={rc}): {' '.join(cmd.split())[:160]}\n",
+                    live_activity=activity,
+                    is_progress=True,
+                )
+
+            if ev_type == "item.completed" and itype == "file_change":
+                return StreamUpdate(
+                    log_text=f"→ {activity}\n",
+                    live_activity=activity,
+                    is_progress=True,
+                )
+
+            return StreamUpdate(log_text="", live_activity=activity, is_progress=True)
+
+        if ev_type == "turn.completed":
+            self._terminal_state = "completed"
+            self._last_error_event = None
+            raw_usage = obj.get("usage")
+            if isinstance(raw_usage, dict):
+                inp = _safe_int(raw_usage.get("input_tokens"), 0)
+                out = _safe_int(raw_usage.get("output_tokens"), 0)
+                cached = _safe_int(raw_usage.get("cached_input_tokens"), 0)
+                self._usage = {
+                    "input_tokens": inp,
+                    "output_tokens": out,
+                    "cache_read_tokens": cached,
+                    "total_tokens": inp + out,
+                }
+            usage_str = f" tokens={self._usage['total_tokens']}" if self._usage else ""
+            return StreamUpdate(
+                log_text=f"[turn.completed]{usage_str}\n",
+                live_activity="turn_completed",
+                session_id=self._session_id,
+                is_progress=True,
+            )
+
+        if ev_type == "turn.failed":
+            self._terminal_state = "failed"
+            err = obj.get("error")
+            msg = ""
+            if isinstance(err, dict):
+                msg = str(err.get("message") or err.get("error") or "").strip()
+            elif isinstance(err, str):
+                msg = err.strip()
+            if msg:
+                self._terminal_error = msg
+            return StreamUpdate(
+                log_text=f"[turn.failed] {msg}\n",
+                live_activity="turn_failed",
+                is_progress=True,
+            )
+
+        if ev_type == "error":
+            msg = str(obj.get("message") or obj.get("error") or "").strip()
+            if msg:
+                self._last_error_event = msg
+            return StreamUpdate(
+                log_text=f"[error] {msg}\n",
+                live_activity="error",
+                is_progress=True,
+            )
+
+        return StreamUpdate(log_text="", is_progress=True)
+
+    def finalize(
+        self,
+        *,
+        exit_code: int | None,
+        aux_files: dict[str, Path],
+        prefer_error: bool = False,
+    ) -> ParsedRunResult:
+        del aux_files  # Pure JSONL state machine: never reads task-writable aux files.
+        raw_stdout = "".join(self._stdout_lines).strip()
+        raw_stderr = "".join(self._stderr_lines).strip()
+
+        terminal_state: TerminalState
+        protocol_valid: bool
+        if self._terminal_state == "completed":
+            terminal_state = "completed"
+            protocol_valid = True
+        elif self._terminal_state == "failed":
+            terminal_state = "failed"
+            protocol_valid = True
+        elif self._last_error_event:
+            terminal_state = "failed"
+            protocol_valid = True
+        else:
+            terminal_state = "incomplete"
+            protocol_valid = False
+
+        answer_parts = self._final_answer_texts or self._agent_message_texts
+        answer_text = "\n\n".join(answer_parts).strip()
+
+        if prefer_error or terminal_state in ("failed", "incomplete"):
+            err = (
+                self._terminal_error
+                or self._last_error_event
+                or raw_stderr
+                or answer_text
+                or raw_stdout
+                or "(no output)"
+            )
+            summary = _truncate_head(err, MAX_SUMMARY_CHARS)
+        else:
+            body = answer_text or raw_stdout or raw_stderr or "(no output)"
+            summary = _truncate_tail(body, MAX_SUMMARY_CHARS)
+
+        error_code: str | None = None
+        if terminal_state == "failed":
+            error_code = "turn_failed"
+        elif terminal_state == "incomplete":
+            error_code = "incomplete_stream"
+
+        return ParsedRunResult(
+            summary=summary,
+            session_id=self._session_id,
+            token_usage=self._usage,
+            denied_actions=[],
+            terminal_state=terminal_state,
+            protocol_valid=protocol_valid,
+            side_effects_started=self._side_effects_started,
+            error_code=error_code,
+        )
+
+
+def _probe_codex_version(codex_bin: str, timeout: float = 5.0) -> str | None:
+    try:
+        proc = subprocess.run(
+            [codex_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        out = (proc.stdout or proc.stderr or "").strip()
+        return out if proc.returncode == 0 and out else None
+    except Exception:
+        return None
+
+
+def _read_models_cache(codex_source_dir: Path) -> list[dict[str, Any]]:
+    """Bounded read-only parse of `~/.codex/models_cache.json`; degrades cleanly to [] on any error."""
+    cache_path = codex_source_dir / "models_cache.json"
+    try:
+        if cache_path.is_symlink() or not cache_path.is_file():
+            return []
+        if cache_path.stat().st_size > MAX_MODELS_CACHE_BYTES:
+            return []
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw_models = data.get("models")
+    if not isinstance(raw_models, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        if item.get("visibility") != "list":
+            continue
+        slug = item.get("slug")
+        if not isinstance(slug, str) or not slug.strip():
+            continue
+        entry: dict[str, Any] = {
+            "id": slug.strip(),
+            "label": str(item.get("display_name") or slug).strip(),
+        }
+        levels = item.get("supported_reasoning_levels")
+        if isinstance(levels, list):
+            efforts = [
+                str(lvl["effort"]).strip()
+                for lvl in levels
+                if isinstance(lvl, dict) and isinstance(lvl.get("effort"), str) and lvl["effort"].strip()
+            ]
+            if efforts:
+                entry["efforts"] = efforts
+        out.append(entry)
+    return out
+
+
+class CodexRunner:
+    """Runner plugin for OpenAI Codex CLI (`codex-cli 0.180.0+`)."""
+
+    name: str = "codex"
+    pool_type: PoolType = "agent"
+
+    def __init__(
+        self,
+        codex_bin: str | None = None,
+        *,
+        codex_home_root: Path | None = None,
+        codex_source_dir: Path | None = None,
+        bus_dir: Path | None = None,
+    ) -> None:
+        self.codex_bin = codex_bin or default_codex_bin()
+        self._explicit_home_root = codex_home_root
+        self.codex_source_dir = codex_source_dir or default_codex_source_dir()
+        self._explicit_bus_dir = bus_dir
+
+    def _home_root(self) -> Path:
+        return self._explicit_home_root or default_codex_home_root()
+
+    def _bus_dir(self) -> Path:
+        return self._explicit_bus_dir or cfg_mod.get_bus_dir()
+
+    def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
+        del policy
+        if not task.prompt.strip():
+            raise ValueError("Task prompt cannot be empty")
+        if task.effort and task.effort.strip().lower() not in VALID_CODEX_EFFORTS:
+            raise ValueError(
+                f"Invalid codex effort {task.effort!r}; must be one of {sorted(VALID_CODEX_EFFORTS)}"
+            )
+        if task.model:
+            _validate_cli_token("model", str(task.model).strip())
+        if task.session_id:
+            sid = str(task.session_id).strip()
+            if not UUID_RE.match(sid):
+                raise ValueError(
+                    f"Invalid codex session_id={sid!r}; must be a canonical UUID (thread names are not permitted)"
+                )
+
+    def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
+        ver = _probe_codex_version(self.codex_bin, timeout=min(5.0, max(1.0, float(timeout))))
+        if not ver:
+            return RunnerCapabilities(
+                name=self.name,
+                available=False,
+                binary=self.codex_bin,
+                error="codex_not_found_or_probe_failed",
+            )
+        models = _read_models_cache(self.codex_source_dir)
+        return RunnerCapabilities(
+            name=self.name,
+            available=True,
+            binary=self.codex_bin,
+            version=ver,
+            models=models,
+        )
+
+    def _compute_bucket_path(self, policy: ResolvedExecutionPolicy) -> Path:
+        root = _validate_codex_home_root(
+            self._home_root(),
+            project_root=policy.project_root,
+            bus_dir=self._bus_dir(),
+            codex_source_dir=self.codex_source_dir,
+        )
+        proj_hash = hashlib.sha256(str(policy.project_root).encode("utf-8")).hexdigest()[:16]
+        return root / policy.policy_domain / proj_hash
+
+    def _prepare_codex_bucket(self, policy: ResolvedExecutionPolicy) -> Path:
+        """Create/validate isolated `(policy_domain, project_root_hash)` CODEX_HOME bucket with locked bindings."""
+        bucket = self._compute_bucket_path(policy)
+        lock = _get_bucket_lock(str(bucket))
+        with lock:
+            isolation.ensure_safe_runner_state_dir(bucket)
+            try:
+                os.chmod(bucket, 0o700)
+            except OSError:
+                pass
+            for entry_name in ("auth.json", "config.toml"):
+                src = self.codex_source_dir / entry_name
+                dst = bucket / entry_name
+                if src.exists() or src.is_symlink():
+                    if src.is_symlink() or not src.is_file():
+                        raise isolation.IsolationError(
+                            f"Refusing non-regular or symlink Codex source file: {src}"
+                        )
+                    src_real = Path(os.path.realpath(str(src)))
+                    if dst.is_dir() and not dst.is_symlink():
+                        raise isolation.IsolationError(
+                            f"Refusing unexpected directory at Codex bucket entry: {dst}"
+                        )
+                    if dst.is_symlink():
+                        if os.readlink(dst) != str(src_real):
+                            dst.unlink()
+                            dst.symlink_to(src_real)
+                    elif dst.exists():
+                        dst.unlink()
+                        dst.symlink_to(src_real)
+                    else:
+                        dst.symlink_to(src_real)
+        return bucket
+
+    def sandbox_write_spec(
+        self,
+        env: dict[str, str],
+        policy: ResolvedExecutionPolicy,
+    ) -> SandboxWriteSpec:
+        """Allow writes ONLY to this project+domain's CODEX_HOME bucket; deny auth.json & config.toml."""
+        bucket_str = env.get("CODEX_HOME")
+        if bucket_str:
+            bucket = Path(bucket_str)
+            expected = self._compute_bucket_path(policy)
+            if os.path.realpath(str(bucket)) != os.path.realpath(str(expected)):
+                raise isolation.IsolationError(
+                    f"CODEX_HOME mismatch: got {bucket}, expected bucket {expected}"
+                )
+        else:
+            bucket = self._prepare_codex_bucket(policy)
+
+        isolation.ensure_safe_runner_state_dir(bucket)
+        deny_literals = (
+            bucket / "auth.json",
+            bucket / "config.toml",
+        )
+        return SandboxWriteSpec(
+            subpaths=(bucket,),
+            deny_literals=deny_literals,
+        )
+
+    def build_command(
+        self,
+        task: TaskSpec,
+        policy: ResolvedExecutionPolicy,
+        task_tmp_dir: Path,
+    ) -> BuiltCommand:
+        del task_tmp_dir  # Pure JSONL stream; no `-o` output file in task_tmp_dir.
+        bucket = self._prepare_codex_bucket(policy)
+
+        # Converged policy mapping (P0-3): only explicit legal combinations are accepted.
+        bypass_sandbox = False
+        if policy.effective_write_policy in ("readonly", "workspace"):
+            if policy.mode not in ("read_only", "workspace"):
+                raise isolation.IsolationError(
+                    f"Illegal restricted Codex policy combination: mode={policy.mode!r}, "
+                    f"effective_write_policy={policy.effective_write_policy!r}"
+                )
+            # Outer macOS Seatbelt enforces readonly/workspace; disable nested Codex Seatbelt to avoid EPERM.
+            global_flags = ["-a", "never", "-s", "danger-full-access", "-C", str(policy.cwd)]
+        elif policy.mode == "full" and policy.effective_write_policy == "host":
+            if policy.approval_mode == "auto":
+                global_flags = ["-C", str(policy.cwd)]
+                bypass_sandbox = True
+            elif policy.approval_mode == "default":
+                global_flags = ["-s", "workspace-write", "-C", str(policy.cwd)]
+            else:
+                raise isolation.IsolationError(
+                    f"Unsupported approval_mode={policy.approval_mode!r} for Codex host execution"
+                )
+        else:
+            raise isolation.IsolationError(
+                f"Illegal Codex policy combination: mode={policy.mode!r}, "
+                f"effective_write_policy={policy.effective_write_policy!r}"
+            )
+
+        sub_flags = ["--json", "--skip-git-repo-check"]
+        if bypass_sandbox:
+            sub_flags.append("--dangerously-bypass-approvals-and-sandbox")
+        if task.model:
+            sub_flags.extend(["-m", str(task.model).strip()])
+        if task.effort:
+            sub_flags.extend(["--effort", task.effort.strip().lower()])
+
+        if task.session_id:
+            argv = [
+                self.codex_bin,
+                *global_flags,
+                "exec",
+                "resume",
+                *sub_flags,
+                str(task.session_id).strip(),
+                "-",
+            ]
+        else:
+            argv = [
+                self.codex_bin,
+                *global_flags,
+                "exec",
+                *sub_flags,
+                "-",
+            ]
+
+        return BuiltCommand(
+            argv=argv,
+            env_overrides={"CODEX_HOME": str(bucket)},
+            aux_files={},
+            text_stream=True,
+            stdin_data=task.prompt,
+            redacted_argv=list(argv),
+        )
+
+    def create_stream_parser(self) -> CodexStreamParser:
+        return CodexStreamParser()
+
+    def classify_failure(
+        self,
+        *,
+        exit_code: int | None,
+        parsed: ParsedRunResult,
+        stderr_tail: str,
+    ) -> FailureClassification:
+        if exit_code == 124:
+            return FailureClassification(failure_class="timeout")
+        if exit_code == 0 and parsed.protocol_valid and parsed.terminal_state == "completed":
+            return FailureClassification(failure_class="ok")
+
+        # Structured stream error takes precedence over stderr noise.
+        primary = (parsed.summary or "").lower()
+        fallback = (stderr_tail or "").lower()
+        combined = f"{primary}\n{fallback}"
+
+        if any(
+            tok in combined
+            for tok in (
+                "hit your usage limit",
+                "usage limit",
+                "quota exceeded",
+                "insufficient_quota",
+                "billing hard limit",
+                "credit balance",
+            )
+        ):
+            return FailureClassification(
+                failure_class="quota_exhausted",
+                retryable_startup=False,
+                invalidate_capabilities=True,
+                reason="quota_exhausted",
+            )
+
+        if any(
+            tok in combined
+            for tok in (
+                "rate limit",
+                "rate_limit",
+                "too many requests",
+                "http 429",
+                "status 429",
+                "429 too many",
+            )
+        ):
+            return FailureClassification(
+                failure_class="rate_limited",
+                retryable_startup=False,
+                invalidate_capabilities=True,
+                reason="rate_limited",
+            )
+
+        if any(
+            tok in combined
+            for tok in (
+                "unauthorized",
+                "unauthenticated",
+                "invalid_api_key",
+                "invalid api key",
+                "401 unauthorized",
+                "login required",
+                "authentication failed",
+                "not logged in",
+            )
+        ):
+            return FailureClassification(failure_class="auth_error", reason="auth_error")
+
+        zero_tokens = parsed.token_usage is None or parsed.token_usage.get("total_tokens", 0) == 0
+        if (
+            not parsed.side_effects_started
+            and zero_tokens
+            and any(
+                tok in combined
+                for tok in (
+                    "connection reset by peer",
+                    "tls handshake timeout",
+                    "temporary failure in name resolution",
+                    "dns error",
+                    "unexpected eof",
+                    "connection refused",
+                    "i/o timeout",
+                    "network is unreachable",
+                )
+            )
+        ):
+            return FailureClassification(
+                failure_class="startup_error",
+                retryable_startup=True,
+                reason="transient_startup_error",
+            )
+
+        if exit_code == 0 and (not parsed.protocol_valid or parsed.terminal_state == "incomplete"):
+            return FailureClassification(failure_class="protocol_error", reason="incomplete_stream")
+
+        return FailureClassification(failure_class="runtime_error")

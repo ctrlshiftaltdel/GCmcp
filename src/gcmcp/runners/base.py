@@ -10,6 +10,8 @@ PoolType = Literal["shell", "agent"]
 ExecutionMode = Literal["read_only", "workspace", "full"]
 ApprovalMode = Literal["default", "auto"]
 WritePolicy = Literal["readonly", "workspace", "host"]
+PolicyDomain = Literal["restricted", "host"]
+TerminalState = Literal["completed", "failed", "incomplete"]
 
 
 @dataclass(frozen=True)
@@ -17,10 +19,13 @@ class SandboxWriteSpec:
     """Minimal declarative writable paths required by a Runner's own runtime state.
 
     NEVER includes global config files (e.g. settings.json, config.toml) or auth credentials.
+    `deny_literals` are emitted AFTER `subpaths` in SBPL to explicitly lock specific files
+    (e.g. bucketed auth.json / config.toml) inside an otherwise writable runner state directory.
     """
 
     subpaths: tuple[Path, ...] = ()
     literals: tuple[Path, ...] = ()
+    deny_literals: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -33,6 +38,10 @@ class ResolvedExecutionPolicy:
     mutex_exempt: bool
     project_root: Path
     cwd: Path
+
+    @property
+    def policy_domain(self) -> PolicyDomain:
+        return "host" if self.effective_write_policy == "host" else "restricted"
 
 
 @dataclass(frozen=True)
@@ -86,6 +95,8 @@ class BuiltCommand:
     env_overrides: dict[str, str] = field(default_factory=dict)
     aux_files: dict[str, Path] = field(default_factory=dict)
     text_stream: bool = True
+    stdin_data: str | None = None
+    redacted_argv: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +114,10 @@ class ParsedRunResult:
     session_id: str | None = None
     token_usage: dict[str, int] | None = None
     denied_actions: list[str] = field(default_factory=list)
+    terminal_state: TerminalState | None = None
+    protocol_valid: bool = True
+    side_effects_started: bool = False
+    error_code: str | None = None
 
 
 @dataclass(frozen=True)

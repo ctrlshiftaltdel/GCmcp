@@ -241,7 +241,7 @@ def test_policy_conflict_and_p0_2_hardening(tmp_path: Path) -> None:
     with pytest.raises(isolation.IsolationError, match="mode='full' requires"):
         isolation.resolve_execution_policy(t_full_ws, iso_cfg)
 
-    # 4. host policy with empty host_allowed_roots -> rejected fail-closed!
+    # 4a. P0-3 convergence: mode="workspace" + write_policy="host" -> Policy conflict!
     iso_host_empty = isolation.IsolationConfig(
         default_policy="host",
         max_policy="host",
@@ -249,7 +249,7 @@ def test_policy_conflict_and_p0_2_hardening(tmp_path: Path) -> None:
         allowed_project_roots=(str(tmp_path),),
         host_allowed_roots=(),
     )
-    t_host = TaskSpec(
+    t_ws_host = TaskSpec(
         task_id="task_1700000000_11111114",
         runner="shell",
         prompt="echo hi",
@@ -258,8 +258,35 @@ def test_policy_conflict_and_p0_2_hardening(tmp_path: Path) -> None:
         mode="workspace",
         write_policy="host",
     )
+    with pytest.raises(isolation.IsolationError, match="Policy conflict"):
+        isolation.resolve_execution_policy(t_ws_host, iso_host_empty)
+
+    # 4b. mode="full" + write_policy="host" with empty host_allowed_roots -> rejected fail-closed!
+    t_host = TaskSpec(
+        task_id="task_1700000000_11111115",
+        runner="shell",
+        prompt="echo hi",
+        cwd=str(proj),
+        project_root=str(proj),
+        mode="full",
+        write_policy="host",
+    )
     with pytest.raises(isolation.IsolationError, match="GCMCP_HOST_ALLOWED_ROOTS"):
         isolation.resolve_execution_policy(t_host, iso_host_empty)
+
+    # 4c. P0-3 convergence: mode="workspace" + write_policy="readonly" + approval_mode="auto" -> Policy conflict!
+    t_ws_ro_auto = TaskSpec(
+        task_id="task_1700000000_11111116",
+        runner="codex",
+        prompt="review",
+        cwd=str(proj),
+        project_root=str(proj),
+        mode="workspace",
+        write_policy="readonly",
+        approval_mode="auto",
+    )
+    with pytest.raises(isolation.IsolationError, match="Policy conflict"):
+        isolation.resolve_execution_policy(t_ws_ro_auto, iso_auto)
 
     # 5. Valid read_only mode resolves to OS readonly.
     t_ro = TaskSpec(
@@ -273,6 +300,7 @@ def test_policy_conflict_and_p0_2_hardening(tmp_path: Path) -> None:
     )
     resolved = isolation.resolve_execution_policy(t_ro, iso_cfg)
     assert resolved.effective_write_policy == "readonly"
+    assert resolved.policy_domain == "restricted"
 
     # 6. Verified mutex-exempt shell task MUST enforce OS readonly and reject workspace conflict.
     t_shell_conflict = TaskSpec(
@@ -299,7 +327,7 @@ def test_policy_conflict_and_p0_2_hardening(tmp_path: Path) -> None:
     with pytest.raises(isolation.IsolationError, match="max_policy='host' with allow_host_policy=False"):
         isolation.validate_config(bad_cfg)
 
-    # 8. P1-R2-1: mode='full' + write_policy='workspace' on a project OUTSIDE host_allowed_roots MUST fail closed!
+    # 8a. P0-3 convergence: mode='full' + write_policy='workspace' -> Policy conflict!
     host_only = tmp_path / "host_only"
     host_only.mkdir()
     iso_host_scoped = isolation.IsolationConfig(
@@ -320,8 +348,22 @@ def test_policy_conflict_and_p0_2_hardening(tmp_path: Path) -> None:
         approval_mode="auto",
         write_policy="workspace",
     )
-    with pytest.raises(isolation.IsolationError, match="GCMCP_HOST_ALLOWED_ROOTS"):
+    with pytest.raises(isolation.IsolationError, match="Policy conflict"):
         isolation.resolve_execution_policy(t_full_bypass, iso_host_scoped)
+
+    # 8b. mode='full' + write_policy='host' on a project OUTSIDE host_allowed_roots MUST fail closed!
+    t_full_outside = TaskSpec(
+        task_id="task_1700000000_33333335",
+        runner="agy",
+        prompt="edit",
+        cwd=str(proj),
+        project_root=str(proj),
+        mode="full",
+        approval_mode="auto",
+        write_policy="host",
+    )
+    with pytest.raises(isolation.IsolationError, match="GCMCP_HOST_ALLOWED_ROOTS"):
+        isolation.resolve_execution_policy(t_full_outside, iso_host_scoped)
 
 
 def test_p1_5_symlink_ancestor_rejected_for_runner_state_dir(tmp_path: Path) -> None:

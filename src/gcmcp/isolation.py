@@ -322,12 +322,23 @@ def resolve_execution_policy(
             raise IsolationError(
                 "mode='full' requires explicit host authorization (GCMCP_ALLOW_HOST_POLICY=1)"
             )
-        effective_wp = (requested_wp or "host")  # type: ignore[assignment]
-        if effective_wp == "readonly":
-            raise IsolationError("Policy conflict: mode='full' cannot be combined with write_policy='readonly'")
+        if requested_wp in ("readonly", "workspace"):
+            raise IsolationError(
+                f"Policy conflict: mode='full' requires write_policy='host' (or default), got {requested_wp!r}"
+            )
+        effective_wp = "host"
     else:
         # mode == "workspace"
+        if requested_wp == "host":
+            raise IsolationError("Policy conflict: write_policy='host' requires mode='full'")
+        if not requested_wp and config.default_policy == "host":
+            raise IsolationError("Policy conflict: default_policy='host' requires mode='full'")
         effective_wp = (requested_wp or config.default_policy)  # type: ignore[assignment]
+
+    if effective_wp == "host" and mode != "full":
+        raise IsolationError("Policy conflict: effective_write_policy='host' requires mode='full'")
+    if effective_wp == "readonly" and approval_mode == "auto":
+        raise IsolationError("Policy conflict: approval_mode='auto' is not allowed with effective_write_policy='readonly'")
 
     max_pol = config.effective_max_policy()
     if POLICY_RANK[effective_wp] > POLICY_RANK[max_pol]:
@@ -619,6 +630,13 @@ def build_sbpl_profile(
         for lit in runner_write_spec.literals:
             safe_lit = _validate_runner_state_path(lit, real_bus_path, is_literal=True)
             lines.append(f'(allow file-write* (literal "{_sbpl_escape(safe_lit)}"))')
+        for dlit in runner_write_spec.deny_literals:
+            raw_dlit = Path(os.path.expanduser(str(dlit)))
+            if not raw_dlit.is_absolute() or ".." in raw_dlit.parts or not raw_dlit.name:
+                raise IsolationError(f"Invalid runner deny_literal path: {dlit}")
+            safe_parent = _validate_runner_state_path(raw_dlit.parent, real_bus_path, is_literal=False)
+            deny_entry = os.path.join(safe_parent, raw_dlit.name)
+            lines.append(f'(deny file-write* (literal "{_sbpl_escape(deny_entry)}"))')
 
     # Protect Worker control plane unconditionally.
     lines.append(f'(deny file-write* (subpath "{_sbpl_escape(real_bus)}"))')

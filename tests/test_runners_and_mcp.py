@@ -269,13 +269,29 @@ def test_mcp_tools_v1_async_contract_and_validation(tmp_path: Path, monkeypatch)
     monkeypatch.setenv("GCMCP_BUS_DIR", str(bus))
 
     async def _run() -> None:
-        # Unknown runner rejected cleanly.
-        with pytest.raises(ValueError, match="Unknown runner"):
+        # Unknown runner and non-agent runner ('shell') rejected cleanly in enqueue_task.
+        with pytest.raises(ValueError, match="Invalid agent runner"):
             await mcp_server.enqueue_task(prompt="hi", cwd=str(proj), runner="nonexistent")
+        with pytest.raises(ValueError, match="Invalid agent runner"):
+            await mcp_server.enqueue_task(prompt="echo hi", cwd=str(proj), runner="shell")
 
         # Invalid status in list_tasks rejected cleanly.
         with pytest.raises(ValueError, match="Invalid status"):
             await mcp_server.list_tasks(status="bogus")
+
+        # Codex runner is registered and accepted by enqueue_task.
+        res_codex = await mcp_server.enqueue_task(
+            prompt="audit diff",
+            cwd=str(proj),
+            runner="codex",
+            mode="read_only",
+            model="gpt-6.3-astra",
+            effort="medium",
+            group_id="grp-codex",
+        )
+        assert res_codex["found"] is True
+        assert res_codex["runner"] == "codex"
+        await mcp_server.cancel_task(res_codex["task_id"])
 
         res1 = await mcp_server.enqueue_task(
             prompt="review plan",

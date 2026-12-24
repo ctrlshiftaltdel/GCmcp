@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 from datetime import datetime
@@ -18,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, IO
+from typing import Any, IO, Iterator
 
 from gcmcp import config as cfg_mod, db, isolation, wake
 from gcmcp.runners import RunnerRegistry, build_default_registry
@@ -37,6 +38,8 @@ DEFAULT_ROOT_IDLE_TIMEOUT = 75
 DEFAULT_STARTUP_RETRY_MAX = 2
 DEFAULT_STARTUP_RETRY_DELAY = 3.0
 DEFAULT_TASK_LOG_MAX_BYTES = 2 * 1024 * 1024
+MAX_STREAM_LINE_CHARS = 2 * 1024 * 1024
+MAX_STDERR_TAIL_BYTES = 64 * 1024
 MAX_GIT_DIFF_CHARS = 600
 LIVE_ACTIVITY_THROTTLE_SECONDS = 0.4
 
@@ -419,6 +422,23 @@ def _collect_git_diff_stat(
     return text if len(text) <= MAX_GIT_DIFF_CHARS else text[: MAX_GIT_DIFF_CHARS - 20].rstrip() + "\n...[truncated]"
 
 
+def _iter_bounded_lines(pipe: IO[str], max_chars: int = MAX_STREAM_LINE_CHARS) -> Iterator[str]:
+    """Yield newline-delimited lines capped at `max_chars`; drain oversized lines without buffering OOM."""
+    while True:
+        chunk = pipe.readline(max_chars)
+        if not chunk:
+            break
+        if len(chunk) < max_chars or chunk.endswith("\n"):
+            yield chunk
+            continue
+        truncated = chunk[:4096] + "...[line truncated: exceeded stream line limit]...\n"
+        while True:
+            discard = pipe.readline(65536)
+            if not discard or discard.endswith("\n"):
+                break
+        yield truncated
+
+
 def send_notification(title: str, message: str) -> None:
     if sys.platform != "darwin":
         return
@@ -462,7 +482,9 @@ class GCmcpWorker:
         self.shutdown_grace_seconds = shutdown_grace_seconds
 
         self._lock = threading.Lock()
-        self._busy_cwds: set[str] = set()
+        self._busy_read_counts: dict[str, int] = {}
+        self._busy_write_cwds: set[str] = set()
+        self._busy_sessions: set[tuple[str, str]] = set()
         self._active_agent_futures: set[Future[None]] = set()
         self._active_shell_futures: set[Future[None]] = set()
         self._active_cancel_events: dict[str, threading.Event] = {}
@@ -674,7 +696,8 @@ class GCmcpWorker:
     def execute_task(self, row: dict[str, Any]) -> None:
         task = TaskSpec.from_row(row, default_timeout=self.task_timeout)
         mutex_key = db.resolve_mutex_key(task.cwd, task.project_root)
-        mutex_exempt = task.runner == "shell" and task.read_only and not task.read_only_downgraded
+        is_read_only = db.is_read_only_task(row)
+        locked_session_key = (task.runner, task.session_id) if task.session_id else None
 
         cancel_evt = threading.Event()
         with self._lock:
@@ -689,6 +712,7 @@ class GCmcpWorker:
         denied_actions: list[str] = []
         failure_class: str | None = None
         effective_wp: str | None = None
+        policy_domain: str | None = None
         note: str | None = None
         task_tmp_dir: Path | None = None
         task_tmp_identity: tuple[int, int] | None = None
@@ -726,16 +750,17 @@ class GCmcpWorker:
             if runner is None:
                 raise ValueError(f"Unknown runner: {task.runner!r}")
 
+            policy = isolation.resolve_execution_policy(task, self.iso_config)
+            effective_wp = policy.effective_write_policy
+            policy_domain = policy.policy_domain
             if task.session_id:
                 db.validate_session_binding(
                     task.session_id,
                     task.runner,
                     task.project_root,
+                    policy_domain=policy.policy_domain,
                     bus_dir=self.config.bus_dir,
                 )
-
-            policy = isolation.resolve_execution_policy(task, self.iso_config)
-            effective_wp = policy.effective_write_policy
             runner.validate_task(task, policy)
 
             if self._shutdown.is_set() or cancel_evt.is_set() or db.is_cancel_requested(task.task_id, bus_dir=self.config.bus_dir):
@@ -770,7 +795,7 @@ class GCmcpWorker:
                         extra_deny_dirs=(Path(__file__).resolve().parents[2],),
                     )
 
-                log_fh = self._open_log(task, built.argv)
+                log_fh = self._open_log(task, built.redacted_argv or built.argv)
                 _append_log(
                     f"[isolation] policy={policy.effective_write_policy} project_root={policy.project_root}\n",
                     force=True,
@@ -801,7 +826,8 @@ class GCmcpWorker:
                 for attempt in range(max_attempts):
                     parser = runner.create_stream_parser()
                     parser_lock = threading.Lock()
-                    stderr_tail_lines: list[str] = []
+                    stderr_tail_chunks: deque[str] = deque()
+                    stderr_tail_bytes = 0
                     state_lock = threading.Lock()
                     last_out_mono = time.monotonic()
                     last_activity_write_mono = 0.0
@@ -810,6 +836,7 @@ class GCmcpWorker:
                     timed_out = False
                     idle_timed_out = False
                     root_idle_timed_out = False
+                    use_stdin = built.stdin_data is not None
 
                     # Atomic pre-launch shutdown/cancel check + active proc registration (P0-7).
                     with self._lock:
@@ -820,7 +847,7 @@ class GCmcpWorker:
                             launch_argv,
                             cwd=str(policy.cwd),
                             env=task_env,
-                            stdin=subprocess.DEVNULL,
+                            stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             text=True,
@@ -836,17 +863,32 @@ class GCmcpWorker:
                             task.task_id,
                             child_pgid=proc.pid,
                             effective_write_policy=effective_wp,
+                            policy_domain=policy_domain,
                             bus_dir=self.config.bus_dir,
                         )
                     except Exception:
                         pass
 
-                    def _pump(pipe: IO[str] | None, stream_name: str) -> None:
-                        nonlocal last_out_mono, last_activity_write_mono, root_idle_since
+                    def _feed_stdin(pipe: IO[str] | None, payload: str) -> None:
                         if pipe is None:
                             return
                         try:
-                            for line in pipe:
+                            pipe.write(payload)
+                            pipe.flush()
+                        except (BrokenPipeError, OSError):
+                            pass
+                        finally:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+
+                    def _pump(pipe: IO[str] | None, stream_name: str) -> None:
+                        nonlocal last_out_mono, last_activity_write_mono, root_idle_since, stderr_tail_bytes
+                        if pipe is None:
+                            return
+                        try:
+                            for line in _iter_bounded_lines(pipe):
                                 try:
                                     with parser_lock:
                                         upd = parser.feed_line(line, stream=stream_name)  # type: ignore[arg-type]
@@ -858,6 +900,9 @@ class GCmcpWorker:
                                     continue
 
                                 now_p = time.monotonic()
+                                safe_sid: str | None = None
+                                if upd.session_id and (task.session_id is None or upd.session_id == task.session_id):
+                                    safe_sid = upd.session_id
                                 should_write_meta = False
                                 with state_lock:
                                     last_out_mono = now_p
@@ -866,7 +911,7 @@ class GCmcpWorker:
                                             root_idle_since = now_p
                                     elif upd.is_progress:
                                         root_idle_since = None
-                                    if upd.session_id:
+                                    if safe_sid:
                                         should_write_meta = True
                                         last_activity_write_mono = now_p
                                     elif upd.live_activity and (now_p - last_activity_write_mono >= LIVE_ACTIVITY_THROTTLE_SECONDS):
@@ -874,10 +919,14 @@ class GCmcpWorker:
                                         last_activity_write_mono = now_p
 
                                 if stream_name == "stderr":
+                                    clipped = line if len(line) <= 4096 else line[:4096] + "...[stderr line clipped]\n"
+                                    clipped_b = len(clipped.encode("utf-8", errors="replace"))
                                     with state_lock:
-                                        stderr_tail_lines.append(line)
-                                        if len(stderr_tail_lines) > 40:
-                                            del stderr_tail_lines[:-40]
+                                        stderr_tail_chunks.append(clipped)
+                                        stderr_tail_bytes += clipped_b
+                                        while len(stderr_tail_chunks) > 40 or stderr_tail_bytes > MAX_STDERR_TAIL_BYTES:
+                                            old = stderr_tail_chunks.popleft()
+                                            stderr_tail_bytes -= len(old.encode("utf-8", errors="replace"))
                                 if upd.log_text:
                                     _append_log(upd.log_text)
                                 if should_write_meta:
@@ -885,9 +934,10 @@ class GCmcpWorker:
                                         db.set_task_runtime_meta(
                                             task.task_id,
                                             live_activity=upd.live_activity,
-                                            session_id=upd.session_id,
+                                            session_id=safe_sid,
                                             runner=task.runner,
                                             project_root=str(policy.project_root),
+                                            policy_domain=policy_domain,
                                             bus_dir=self.config.bus_dir,
                                         )
                                     except Exception:
@@ -898,6 +948,10 @@ class GCmcpWorker:
                             except OSError:
                                 pass
 
+                    t_in: threading.Thread | None = None
+                    if use_stdin and built.stdin_data is not None:
+                        t_in = threading.Thread(target=_feed_stdin, args=(proc.stdin, built.stdin_data), daemon=True)
+                        t_in.start()
                     t_out = threading.Thread(target=_pump, args=(proc.stdout, "stdout"), daemon=True)
                     t_err = threading.Thread(target=_pump, args=(proc.stderr, "stderr"), daemon=True)
                     t_out.start()
@@ -946,6 +1000,8 @@ class GCmcpWorker:
                             self._active_procs.pop(task.task_id, None)
 
                     join_timeout = 0.5 if (cancelled or self._shutdown.is_set()) else 2.0
+                    if t_in is not None:
+                        t_in.join(timeout=join_timeout)
                     t_out.join(timeout=join_timeout)
                     t_err.join(timeout=join_timeout)
                     proc_rc = proc.returncode
@@ -958,7 +1014,7 @@ class GCmcpWorker:
                     classification = runner.classify_failure(
                         exit_code=proc_rc,
                         parsed=parsed,
-                        stderr_tail="".join(stderr_tail_lines),
+                        stderr_tail="".join(stderr_tail_chunks),
                     )
                     if (
                         not cancelled
@@ -966,6 +1022,7 @@ class GCmcpWorker:
                         and not idle_timed_out
                         and not root_idle_timed_out
                         and classification.retryable_startup
+                        and not parsed.side_effects_started
                         and attempt + 1 < max_attempts
                     ):
                         _append_log(f"\n[retry] transient startup error; retrying attempt {attempt + 2}/{max_attempts}...\n", force=True)
@@ -985,9 +1042,14 @@ class GCmcpWorker:
                 ):
                     cancelled = True
 
-                session_id = parsed.session_id or session_id
+                resume_session_mismatch = bool(
+                    task.session_id and parsed.session_id and parsed.session_id != task.session_id
+                )
+                if not resume_session_mismatch:
+                    session_id = parsed.session_id or session_id
                 token_usage = parsed.token_usage
                 denied_actions = parsed.denied_actions
+                protocol_failed = (not parsed.protocol_valid) or (parsed.terminal_state in ("failed", "incomplete"))
                 if cancelled:
                     status = "cancelled"
                     exit_code = proc_rc if proc_rc is not None else -15
@@ -1000,7 +1062,16 @@ class GCmcpWorker:
                     failure_class = "timeout"
                     note = "Task timed out or stalled."
                     summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
-                elif proc_rc == 0:
+                elif resume_session_mismatch:
+                    status = "failed"
+                    exit_code = proc_rc if proc_rc not in (None, 0) else -4
+                    failure_class = "protocol_error"
+                    note = (
+                        f"Resume session_id mismatch: requested {task.session_id!r}, "
+                        f"runner emitted {parsed.session_id!r}."
+                    )
+                    summary = f"{note}\n{parsed.summary}" if parsed.summary != "(no output)" else note
+                elif proc_rc == 0 and not protocol_failed:
                     status = "done"
                     exit_code = 0
                     failure_class = "ok"
@@ -1011,8 +1082,17 @@ class GCmcpWorker:
                 else:
                     status = "failed"
                     exit_code = proc_rc
-                    failure_class = classification.failure_class
-                    summary = f"{task.runner} exited with code {exit_code}.\n{parsed.summary}"
+                    if proc_rc == 0 and protocol_failed:
+                        failure_class = (
+                            classification.failure_class
+                            if classification.failure_class not in ("ok", "runtime_error")
+                            else "protocol_error"
+                        )
+                        note = f"Runner exited 0 but stream protocol reported terminal_state={parsed.terminal_state!r}, protocol_valid={parsed.protocol_valid}."
+                        summary = f"{note}\n{parsed.summary}"
+                    else:
+                        failure_class = classification.failure_class
+                        summary = f"{task.runner} exited with code {exit_code}.\n{parsed.summary}"
                     if classification.invalidate_capabilities:
                         self.invalidate_capabilities()
 
@@ -1070,13 +1150,22 @@ class GCmcpWorker:
                     "denied_actions": denied_actions or None,
                     "failure_class": failure_class,
                     "effective_write_policy": effective_wp,
+                    "policy_domain": policy_domain,
                 }
             )
 
-            # 3. Release in-memory project mutex & active tracking inside innermost guard.
+            # 3. Release in-memory project RW lock, session lock & active tracking inside innermost guard.
             with self._lock:
-                if not mutex_exempt:
-                    self._busy_cwds.discard(mutex_key)
+                if is_read_only:
+                    remaining = self._busy_read_counts.get(mutex_key, 0) - 1
+                    if remaining <= 0:
+                        self._busy_read_counts.pop(mutex_key, None)
+                    else:
+                        self._busy_read_counts[mutex_key] = remaining
+                else:
+                    self._busy_write_cwds.discard(mutex_key)
+                if locked_session_key is not None:
+                    self._busy_sessions.discard(locked_session_key)
                 self._active_cancel_events.pop(task.task_id, None)
                 self._active_procs.pop(task.task_id, None)
 
@@ -1123,10 +1212,14 @@ class GCmcpWorker:
                     allowed_runners.extend(self.registry.names(pool_type="shell"))
                 if not allowed_runners:
                     break
-                busy_snapshot = set(self._busy_cwds)
+                read_snapshot = set(self._busy_read_counts.keys())
+                write_snapshot = set(self._busy_write_cwds)
+                session_snapshot = set(self._busy_sessions)
 
             row = db.claim_next_task(
-                busy_cwds=busy_snapshot,
+                busy_read_cwds=read_snapshot,
+                busy_write_cwds=write_snapshot,
+                busy_sessions=session_snapshot,
                 allowed_runners=allowed_runners,
                 worker_pid=os.getpid(),
                 bus_dir=self.config.bus_dir,
@@ -1136,11 +1229,16 @@ class GCmcpWorker:
 
             runner_obj = self.registry.get(str(row["runner"]))
             is_shell_pool = runner_obj is not None and runner_obj.pool_type == "shell"
-            mutex_exempt = row["runner"] == "shell" and bool(row["read_only"]) and not bool(row["read_only_downgraded"])
+            is_ro = db.is_read_only_task(row)
             mutex_key = db.resolve_mutex_key(row["cwd"], row["project_root"])
-            if not mutex_exempt:
-                with self._lock:
-                    self._busy_cwds.add(mutex_key)
+            row_sid = row.get("session_id")
+            with self._lock:
+                if is_ro:
+                    self._busy_read_counts[mutex_key] = self._busy_read_counts.get(mutex_key, 0) + 1
+                else:
+                    self._busy_write_cwds.add(mutex_key)
+                if row_sid:
+                    self._busy_sessions.add((str(row["runner"]), str(row_sid)))
 
             fut = executor.submit(self.execute_task, row)
             target_pool = self._active_shell_futures if is_shell_pool else self._active_agent_futures

@@ -128,8 +128,8 @@ def test_double_point_wakeup_with_slow_notification_does_not_stall_same_project(
         enable_notifications=True,
     )
     try:
-        t1, _ = db.enqueue_task(runner="mock_agent", prompt="sleep 0.1 && echo first", cwd=str(proj), bus_dir=bus)
-        t2, _ = db.enqueue_task(runner="mock_agent", prompt="echo second", cwd=str(proj), bus_dir=bus)
+        t1, _ = db.enqueue_task(runner="mock_agent", prompt="sleep 0.1 && echo first", cwd=str(proj), mode="full", bus_dir=bus)
+        t2, _ = db.enqueue_task(runner="mock_agent", prompt="echo second", cwd=str(proj), mode="full", bus_dir=bus)
 
         t0 = time.monotonic()
         deadline = t0 + 3.0
@@ -174,8 +174,8 @@ def test_double_point_wakeup_with_slow_notification_does_not_stall_same_project(
         enable_notifications=True,
     )
     try:
-        ta, _ = db.enqueue_task(runner="mock_agent", prompt="echo a", cwd=str(proj_a), bus_dir=bus2)
-        tb, _ = db.enqueue_task(runner="mock_agent", prompt="echo b", cwd=str(proj_b), bus_dir=bus2)
+        ta, _ = db.enqueue_task(runner="mock_agent", prompt="echo a", cwd=str(proj_a), mode="full", bus_dir=bus2)
+        tb, _ = db.enqueue_task(runner="mock_agent", prompt="echo b", cwd=str(proj_b), mode="full", bus_dir=bus2)
         t0 = time.monotonic()
         deadline = t0 + 4.0
         while time.monotonic() < deadline:
@@ -202,7 +202,7 @@ def test_running_task_fast_cancel_via_wake(tmp_path: Path) -> None:
 
     w, t = _make_worker_in_thread(bus, tmp_path, fallback=10.0)
     try:
-        t1, _ = db.enqueue_task(runner="shell", prompt="sleep 30", cwd=str(proj), bus_dir=bus)
+        t1, _ = db.enqueue_task(runner="shell", prompt="sleep 30", cwd=str(proj), mode="full", bus_dir=bus)
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             r = db.get_task(t1["id"], bus_dir=bus)
@@ -280,7 +280,7 @@ def test_sigterm_ignoring_grandchild_killed_cleanly_on_cancel(tmp_path: Path) ->
     try:
         # Trap SIGTERM so only SIGKILL can terminate the process group.
         cmd = "trap '' TERM; sleep 60 & wait"
-        t1, _ = db.enqueue_task(runner="shell", prompt=cmd, cwd=str(proj), bus_dir=bus)
+        t1, _ = db.enqueue_task(runner="shell", prompt=cmd, cwd=str(proj), mode="full", bus_dir=bus)
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             r = db.get_task(t1["id"], bus_dir=bus)
@@ -372,8 +372,8 @@ def test_db_terminal_commit_failure_recovers_without_permanent_mutex_deadlock(
     monkeypatch.setattr(db, "complete_task", _flaky_complete)
     w, t = _make_worker_in_thread(bus, tmp_path, fallback=5.0)
     try:
-        t1, _ = db.enqueue_task(runner="shell", prompt="echo ok1", cwd=str(proj), bus_dir=bus)
-        t2, _ = db.enqueue_task(runner="shell", prompt="echo ok2", cwd=str(proj), bus_dir=bus)
+        t1, _ = db.enqueue_task(runner="shell", prompt="echo ok1", cwd=str(proj), mode="full", bus_dir=bus)
+        t2, _ = db.enqueue_task(runner="shell", prompt="echo ok2", cwd=str(proj), mode="full", bus_dir=bus)
 
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
@@ -425,7 +425,7 @@ def test_worker_sigterm_4_stage_shutdown_with_long_running_task(tmp_path: Path) 
             time.sleep(0.05)
         assert db.read_capabilities(bus_dir=bus) is not None
 
-        t1, _ = db.enqueue_task(runner="shell", prompt="sleep 60", cwd=str(proj), bus_dir=bus)
+        t1, _ = db.enqueue_task(runner="shell", prompt="sleep 60", cwd=str(proj), mode="full", bus_dir=bus)
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             r = db.get_task(t1["id"], bus_dir=bus)

@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS session_bindings (
     session_id TEXT PRIMARY KEY,
     runner TEXT NOT NULL,
     project_root TEXT NOT NULL,
+    policy_domain TEXT NOT NULL DEFAULT 'restricted',
     created_at TEXT NOT NULL
 );
 """
@@ -182,6 +183,11 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
     with _db_conn(resolved_bus) as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.executescript(SCHEMA_SQL)
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(session_bindings);").fetchall()}
+        if "policy_domain" not in cols:
+            conn.execute(
+                "ALTER TABLE session_bindings ADD COLUMN policy_domain TEXT NOT NULL DEFAULT 'restricted';"
+            )
     with _INIT_LOCK:
         _INITIALIZED_BUS_DIRS.add(str(resolved_bus))
     return resolved_bus / "bus.db"
@@ -218,20 +224,54 @@ def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return d
 
 
+def derive_policy_domain(
+    mode: str | None = None,
+    write_policy: str | None = None,
+    effective_write_policy: str | None = None,
+) -> str:
+    """Map task mode / write policy to its session isolation domain ('restricted' | 'host')."""
+    eff = (effective_write_policy or "").strip().lower()
+    if eff == "host":
+        return "host"
+    if eff in ("readonly", "workspace"):
+        return "restricted"
+    wp = (write_policy or "").strip().lower()
+    if wp == "host" or (mode or "").strip().lower() == "full":
+        return "host"
+    return "restricted"
+
+
 def _record_session_binding_conn(
     conn: sqlite3.Connection,
     session_id: str | None,
     runner: str,
     project_root: str,
+    policy_domain: str = "restricted",
 ) -> None:
     if not session_id:
         return
+    canonical_root = os.path.realpath(project_root)
+    clean_domain = "host" if policy_domain == "host" else "restricted"
+    existing = conn.execute(
+        "SELECT runner, project_root, policy_domain FROM session_bindings WHERE session_id = ? LIMIT 1;",
+        (session_id,),
+    ).fetchone()
+    if existing is not None:
+        prev_runner = str(existing["runner"])
+        prev_root = os.path.realpath(str(existing["project_root"]))
+        prev_domain = str(existing["policy_domain"] or "restricted")
+        if prev_runner != runner or prev_root != canonical_root or prev_domain != clean_domain:
+            raise ValueError(
+                f"Session binding conflict for {session_id!r}: existing=({prev_runner}, {prev_root}, {prev_domain}), "
+                f"attempted=({runner}, {canonical_root}, {clean_domain})"
+            )
+        return
     conn.execute(
         """
-        INSERT OR IGNORE INTO session_bindings (session_id, runner, project_root, created_at)
-        VALUES (?, ?, ?, ?);
+        INSERT INTO session_bindings (session_id, runner, project_root, policy_domain, created_at)
+        VALUES (?, ?, ?, ?, ?);
         """,
-        (session_id, runner, os.path.realpath(project_root), utc_now_iso()),
+        (session_id, runner, canonical_root, clean_domain, utc_now_iso()),
     )
 
 
@@ -240,15 +280,16 @@ def register_session_binding(
     runner: str,
     project_root: str,
     *,
+    policy_domain: str = "restricted",
     bus_dir: str | Path | None = None,
 ) -> None:
-    """Explicitly register a session_id -> (runner, project_root) binding in permanent storage."""
+    """Explicitly register a session_id -> (runner, project_root, policy_domain) binding in permanent storage."""
     resolved_bus = get_bus_dir(bus_dir)
     _ensure_db_initialized(resolved_bus)
     with _db_conn(resolved_bus) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            _record_session_binding_conn(conn, session_id, runner, project_root)
+            _record_session_binding_conn(conn, session_id, runner, project_root, policy_domain=policy_domain)
             conn.execute("COMMIT;")
         except Exception:
             conn.execute("ROLLBACK;")
@@ -260,6 +301,7 @@ def _validate_session_binding_conn(
     session_id: str,
     runner: str,
     project_root: str,
+    policy_domain: str | None = None,
 ) -> None:
     """Fail-closed session binding check inside an active SQLite connection/transaction (P1-4)."""
     if not session_id:
@@ -267,19 +309,33 @@ def _validate_session_binding_conn(
     canonical_root = os.path.realpath(project_root)
 
     binding = conn.execute(
-        "SELECT runner, project_root FROM session_bindings WHERE session_id = ? LIMIT 1;",
+        "SELECT runner, project_root, policy_domain FROM session_bindings WHERE session_id = ? LIMIT 1;",
         (session_id,),
     ).fetchone()
 
     if binding is None:
         # Backward check for any pre-existing tasks row before migration.
         task_row = conn.execute(
-            "SELECT runner, project_root FROM tasks WHERE session_id = ? LIMIT 1;",
+            "SELECT runner, project_root, mode, write_policy, effective_write_policy FROM tasks WHERE session_id = ? LIMIT 1;",
             (session_id,),
         ).fetchone()
         if task_row is not None:
-            binding = task_row
-            _record_session_binding_conn(conn, session_id, str(task_row["runner"]), str(task_row["project_root"]))
+            prev_domain = derive_policy_domain(
+                mode=task_row["mode"],
+                write_policy=task_row["write_policy"],
+                effective_write_policy=task_row["effective_write_policy"],
+            )
+            _record_session_binding_conn(
+                conn,
+                session_id,
+                str(task_row["runner"]),
+                str(task_row["project_root"]),
+                policy_domain=prev_domain,
+            )
+            binding = conn.execute(
+                "SELECT runner, project_root, policy_domain FROM session_bindings WHERE session_id = ? LIMIT 1;",
+                (session_id,),
+            ).fetchone()
 
     if binding is None:
         raise ValueError(
@@ -288,6 +344,7 @@ def _validate_session_binding_conn(
 
     prev_runner = str(binding["runner"])
     prev_root = os.path.realpath(str(binding["project_root"]))
+    prev_domain = str(binding["policy_domain"] or "restricted")
     if prev_runner != runner:
         raise ValueError(
             f"Session {session_id!r} belongs to runner={prev_runner!r}, cannot resume with runner={runner!r}"
@@ -297,6 +354,11 @@ def _validate_session_binding_conn(
             f"Cross-project session resume refused: session {session_id!r} is bound to "
             f"{prev_root}, not {canonical_root}"
         )
+    if policy_domain is not None and prev_domain != policy_domain:
+        raise ValueError(
+            f"Cross-policy-domain session resume refused: session {session_id!r} is bound to "
+            f"policy_domain={prev_domain!r}, cannot resume under {policy_domain!r}"
+        )
 
 
 def validate_session_binding(
@@ -304,15 +366,16 @@ def validate_session_binding(
     runner: str,
     project_root: str,
     *,
+    policy_domain: str | None = None,
     bus_dir: str | Path | None = None,
 ) -> None:
-    """Enforce that session_id is permanently bound to (runner, project_root) — fail-closed."""
+    """Enforce that session_id is permanently bound to (runner, project_root, policy_domain) — fail-closed."""
     if not session_id:
         return
     resolved_bus = get_bus_dir(bus_dir)
     _ensure_db_initialized(resolved_bus)
     with _db_conn(resolved_bus) as conn:
-        _validate_session_binding_conn(conn, session_id, runner, project_root)
+        _validate_session_binding_conn(conn, session_id, runner, project_root, policy_domain=policy_domain)
 
 
 def enqueue_task(
@@ -370,7 +433,14 @@ def enqueue_task(
                     return created_row, True
 
             if clean_sid is not None:
-                _validate_session_binding_conn(conn, clean_sid, runner, project_root)
+                req_domain = derive_policy_domain(mode=mode, write_policy=write_policy)
+                _validate_session_binding_conn(
+                    conn,
+                    clean_sid,
+                    runner,
+                    project_root,
+                    policy_domain=req_domain,
+                )
 
             conn.execute(
                 """
@@ -432,23 +502,25 @@ def enqueue_task(
     return created_row, deduplicated
 
 
-def _is_mutex_exempt(task: dict[str, Any] | sqlite3.Row) -> bool:
-    """Only verified read-only shell tasks (not downgraded) bypass per-project mutex."""
-    return (
-        task["runner"] == "shell"
-        and bool(task["read_only"])
-        and not bool(task["read_only_downgraded"])
-    )
+def is_read_only_task(task: dict[str, Any] | sqlite3.Row) -> bool:
+    """Return True iff the task qualifies for shared read-lock execution on its project."""
+    if task["runner"] == "shell":
+        return bool(task["read_only"]) and not bool(task["read_only_downgraded"])
+    wp = (task["write_policy"] or "").strip().lower()
+    return task["mode"] == "read_only" and wp in ("", "readonly")
 
 
 def claim_next_task(
     *,
     busy_cwds: set[str] | None = None,
+    busy_read_cwds: set[str] | None = None,
+    busy_write_cwds: set[str] | None = None,
+    busy_sessions: set[tuple[str, str]] | None = None,
     allowed_runners: list[str] | None = None,
     worker_pid: int | None = None,
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any] | None:
-    """Lock-free SELECT EXISTS pre-check followed by BEGIN IMMEDIATE atomic claim."""
+    """Lock-free SELECT EXISTS pre-check followed by BEGIN IMMEDIATE atomic claim with project RW + session locks."""
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
         return None
@@ -475,13 +547,21 @@ def claim_next_task(
         # 2. Acquire write lock only when pending work actually exists.
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            busy = set(busy_cwds or ())
+            read_busy: set[str] = set(busy_read_cwds or ())
+            write_busy: set[str] = set(busy_write_cwds or ()) | set(busy_cwds or ())
+            active_sessions: set[tuple[str, str]] = set(busy_sessions or ())
             running_rows = conn.execute(
-                "SELECT runner, project_root, read_only, read_only_downgraded FROM tasks WHERE status = 'running';"
+                "SELECT runner, project_root, mode, write_policy, read_only, read_only_downgraded, session_id FROM tasks WHERE status = 'running';"
             ).fetchall()
             for r in running_rows:
-                if not _is_mutex_exempt(r):
-                    busy.add(os.path.realpath(r["project_root"]))
+                pkey = os.path.realpath(r["project_root"])
+                if is_read_only_task(r):
+                    read_busy.add(pkey)
+                else:
+                    write_busy.add(pkey)
+                sid = r["session_id"]
+                if sid:
+                    active_sessions.add((str(r["runner"]), str(sid)))
 
             if runners:
                 placeholders = ",".join("?" for _ in runners)
@@ -495,14 +575,24 @@ def claim_next_task(
                 ).fetchall()
 
             chosen: sqlite3.Row | None = None
+            writer_waiting_projects: set[str] = set()
             for cand in pending_rows:
-                if _is_mutex_exempt(cand):
-                    chosen = cand
-                    break
                 proj_key = os.path.realpath(cand["project_root"])
-                if proj_key not in busy:
-                    chosen = cand
-                    break
+                cand_sid = cand["session_id"]
+                sess_key = (str(cand["runner"]), str(cand_sid)) if cand_sid else None
+                sess_blocked = sess_key is not None and sess_key in active_sessions
+
+                if is_read_only_task(cand):
+                    if sess_blocked:
+                        continue
+                    if proj_key not in write_busy and proj_key not in writer_waiting_projects:
+                        chosen = cand
+                        break
+                else:
+                    if not sess_blocked and proj_key not in write_busy and proj_key not in read_busy:
+                        chosen = cand
+                        break
+                    writer_waiting_projects.add(proj_key)
 
             if chosen is None:
                 conn.execute("COMMIT;")
@@ -534,6 +624,7 @@ def set_task_runtime_meta(
     session_id: str | None = None,
     runner: str | None = None,
     project_root: str | None = None,
+    policy_domain: str | None = None,
     bus_dir: str | Path | None = None,
 ) -> None:
     sets: list[str] = ["updated_at = ?"]
@@ -557,14 +648,26 @@ def set_task_runtime_meta(
             conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?;", params)
             if session_id is not None:
                 if runner and project_root:
-                    _record_session_binding_conn(conn, session_id, runner, project_root)
+                    dom = policy_domain or derive_policy_domain(effective_write_policy=effective_write_policy)
+                    _record_session_binding_conn(conn, session_id, runner, project_root, policy_domain=dom)
                 else:
                     row = conn.execute(
-                        "SELECT runner, project_root FROM tasks WHERE id = ? LIMIT 1;",
+                        "SELECT runner, project_root, mode, write_policy, effective_write_policy FROM tasks WHERE id = ? LIMIT 1;",
                         (task_id,),
                     ).fetchone()
                     if row is not None:
-                        _record_session_binding_conn(conn, session_id, str(row["runner"]), str(row["project_root"]))
+                        dom = policy_domain or derive_policy_domain(
+                            mode=row["mode"],
+                            write_policy=row["write_policy"],
+                            effective_write_policy=effective_write_policy or row["effective_write_policy"],
+                        )
+                        _record_session_binding_conn(
+                            conn,
+                            session_id,
+                            str(row["runner"]),
+                            str(row["project_root"]),
+                            policy_domain=dom,
+                        )
             conn.execute("COMMIT;")
         except Exception:
             conn.execute("ROLLBACK;")
@@ -583,6 +686,7 @@ def complete_task(
     denied_actions: list[str] | None = None,
     failure_class: str | None = None,
     effective_write_policy: str | None = None,
+    policy_domain: str | None = None,
     bus_dir: str | Path | None = None,
 ) -> bool:
     """Conditionally transition a running task to its terminal state and persist session binding."""
@@ -624,11 +728,22 @@ def complete_task(
             updated = cur.rowcount > 0
             if updated and session_id:
                 row = conn.execute(
-                    "SELECT runner, project_root FROM tasks WHERE id = ? LIMIT 1;",
+                    "SELECT runner, project_root, mode, write_policy, effective_write_policy FROM tasks WHERE id = ? LIMIT 1;",
                     (task_id,),
                 ).fetchone()
                 if row is not None:
-                    _record_session_binding_conn(conn, session_id, str(row["runner"]), str(row["project_root"]))
+                    dom = policy_domain or derive_policy_domain(
+                        mode=row["mode"],
+                        write_policy=row["write_policy"],
+                        effective_write_policy=effective_write_policy or row["effective_write_policy"],
+                    )
+                    _record_session_binding_conn(
+                        conn,
+                        session_id,
+                        str(row["runner"]),
+                        str(row["project_root"]),
+                        policy_domain=dom,
+                    )
             conn.execute("COMMIT;")
             return updated
         except Exception:
