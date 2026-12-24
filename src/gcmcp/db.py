@@ -834,7 +834,12 @@ def complete_task(
     clean_diff = _sanitize_utf8_text(git_diff_stat)
     clean_fc = _sanitize_utf8_text(failure_class)
     clean_sid = None if clear_session_id else _sanitize_utf8_text(session_id)
-    clean_usage = _sanitize_utf8_text(json.dumps(token_usage, ensure_ascii=False)) if token_usage else None
+    clean_usage: str | None = None
+    if token_usage:
+        try:
+            clean_usage = _sanitize_utf8_text(json.dumps(token_usage, ensure_ascii=False))
+        except (TypeError, ValueError):
+            clean_usage = None
     clean_denied = _sanitize_utf8_text(json.dumps(denied_actions, ensure_ascii=False)) if denied_actions else None
     session_sql = "session_id = NULL" if clear_session_id else "session_id = COALESCE(?, session_id)"
     with _db_conn(bus_dir) as conn:

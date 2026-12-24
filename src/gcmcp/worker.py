@@ -1232,6 +1232,7 @@ class GCmcpWorker:
                         not stream_io_incomplete
                         and parsed.protocol_valid
                         and parsed.terminal_state == "failed"
+                        and classification.from_structured_error
                         and classification.failure_class in ("quota_exhausted", "rate_limited", "auth_error")
                     ):
                         failure_class = classification.failure_class

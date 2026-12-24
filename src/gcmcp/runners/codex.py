@@ -33,6 +33,7 @@ UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 MAX_SUMMARY_CHARS = 4000
 MAX_STREAM_BUFFER_CHARS = 32768
 MAX_MODELS_CACHE_BYTES = 2 * 1024 * 1024
+MAX_REASONABLE_TOKEN_COUNT = 10**12
 
 _BUCKET_LOCKS_GUARD = threading.Lock()
 _BUCKET_LOCKS: dict[str, threading.Lock] = {}
@@ -75,13 +76,14 @@ def default_codex_source_dir() -> Path:
     return Path.home() / ".codex"
 
 
-def _safe_int(value: Any, default: int = 0) -> int:
-    if value is None or isinstance(value, bool):
-        return default
-    try:
-        return int(value)
-    except (ValueError, TypeError):
-        return default
+def _parse_bounded_token_int(value: Any) -> int | None:
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0 or value > MAX_REASONABLE_TOKEN_COUNT:
+        return None
+    return value
 
 
 def _append_bounded(buf: list[str], current_len: int, text: str, max_chars: int = MAX_STREAM_BUFFER_CHARS) -> int:
@@ -343,19 +345,37 @@ class CodexStreamParser:
             if self._state != "TURN_STARTED":
                 self._fail_protocol(f"Illegal turn.completed in state {self._state}")
                 return StreamUpdate(log_text=f"[protocol_error] {self._protocol_error_reason}\n", is_progress=True)
-            self._state = "COMPLETED"
-            self._last_error_event = None
             raw_usage = obj.get("usage")
-            if isinstance(raw_usage, dict):
-                inp = _safe_int(raw_usage.get("input_tokens"), 0)
-                out = _safe_int(raw_usage.get("output_tokens"), 0)
-                cached = _safe_int(raw_usage.get("cached_input_tokens"), 0)
-                self._usage = {
+            parsed_usage: dict[str, int] | None = None
+            if raw_usage is not None:
+                if not isinstance(raw_usage, dict):
+                    self._usage = None
+                    self._fail_protocol("Malformed non-dict usage in turn.completed")
+                    return StreamUpdate(
+                        log_text=f"[protocol_error] {self._protocol_error_reason}\n",
+                        live_activity="protocol_error",
+                        is_progress=True,
+                    )
+                inp = _parse_bounded_token_int(raw_usage.get("input_tokens"))
+                out = _parse_bounded_token_int(raw_usage.get("output_tokens"))
+                cached = _parse_bounded_token_int(raw_usage.get("cached_input_tokens"))
+                if inp is None or out is None or cached is None or (inp + out) > MAX_REASONABLE_TOKEN_COUNT:
+                    self._usage = None
+                    self._fail_protocol("Invalid or out-of-range token usage values in turn.completed")
+                    return StreamUpdate(
+                        log_text=f"[protocol_error] {self._protocol_error_reason}\n",
+                        live_activity="protocol_error",
+                        is_progress=True,
+                    )
+                parsed_usage = {
                     "input_tokens": inp,
                     "output_tokens": out,
                     "cache_read_tokens": cached,
                     "total_tokens": inp + out,
                 }
+            self._state = "COMPLETED"
+            self._last_error_event = None
+            self._usage = parsed_usage
             usage_str = f" tokens={self._usage['total_tokens']}" if self._usage else ""
             return StreamUpdate(
                 log_text=f"[turn.completed]{usage_str}\n",
@@ -535,7 +555,7 @@ def _read_models_cache(codex_source_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
-def _classify_error_text(text: str) -> FailureClassification | None:
+def _classify_error_text(text: str, *, from_structured_error: bool = False) -> FailureClassification | None:
     lower = text.lower()
     if any(
         tok in lower
@@ -553,6 +573,7 @@ def _classify_error_text(text: str) -> FailureClassification | None:
             retryable_startup=False,
             invalidate_capabilities=True,
             reason="quota_exhausted",
+            from_structured_error=from_structured_error,
         )
     if any(
         tok in lower
@@ -570,6 +591,7 @@ def _classify_error_text(text: str) -> FailureClassification | None:
             retryable_startup=False,
             invalidate_capabilities=True,
             reason="rate_limited",
+            from_structured_error=from_structured_error,
         )
     if any(
         tok in lower
@@ -589,6 +611,7 @@ def _classify_error_text(text: str) -> FailureClassification | None:
             retryable_startup=False,
             invalidate_capabilities=True,
             reason="auth_error",
+            from_structured_error=from_structured_error,
         )
     return None
 
@@ -835,8 +858,6 @@ class CodexRunner:
     ) -> FailureClassification:
         if parsed.error_code == "protocol_error":
             return FailureClassification(failure_class="protocol_error", retryable_startup=False, reason="protocol_error")
-        if exit_code == 124:
-            return FailureClassification(failure_class="timeout")
         if exit_code == 0 and parsed.protocol_valid and parsed.terminal_state == "completed":
             return FailureClassification(failure_class="ok")
 
@@ -852,9 +873,10 @@ class CodexRunner:
         )
         zero_tokens = parsed.token_usage is None or parsed.token_usage.get("total_tokens", 0) == 0
 
-        # P2-1: Evaluate ALL structured stream error classes (including transient startup errors) BEFORE stderr!
+        # Evaluate ALL structured stream error classes BEFORE exit_code == 124 and stderr.
+        # (Genuine Worker-enforced timeouts are handled directly in worker.py before classify_failure.)
         if parsed.structured_error:
-            hit = _classify_error_text(parsed.structured_error)
+            hit = _classify_error_text(parsed.structured_error, from_structured_error=True)
             if hit is not None:
                 return hit
             if not parsed.side_effects_started and zero_tokens:
@@ -863,12 +885,16 @@ class CodexRunner:
                         failure_class="startup_error",
                         retryable_startup=True,
                         reason="transient_startup_error",
+                        from_structured_error=True,
                     )
             if not parsed.protocol_valid or parsed.error_code == "protocol_error":
                 return FailureClassification(failure_class="protocol_error", reason=parsed.error_code or "protocol_error")
 
+        if exit_code == 124:
+            return FailureClassification(failure_class="timeout")
+
         if stderr_tail:
-            hit = _classify_error_text(stderr_tail)
+            hit = _classify_error_text(stderr_tail, from_structured_error=False)
             if hit is not None:
                 return hit
             if not parsed.side_effects_started and zero_tokens:

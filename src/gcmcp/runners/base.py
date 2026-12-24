@@ -127,6 +127,7 @@ class FailureClassification:
     retryable_startup: bool = False
     invalidate_capabilities: bool = False
     reason: str | None = None
+    from_structured_error: bool = False
 
 
 @dataclass(frozen=True)

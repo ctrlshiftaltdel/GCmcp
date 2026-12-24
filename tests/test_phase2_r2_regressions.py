@@ -1677,3 +1677,163 @@ sys.exit(0)
     assert w._probe_wakeup.is_set() is True
 
 
+def test_r11_p1_1_token_usage_overflow_triggers_protocol_error_and_commits_cleanly(tmp_path: Path) -> None:
+    """R11 P1-1: 4300-digit token sum overflow MUST fail protocol cleanly and never wedge task in running."""
+    sid = str(uuid.uuid4())
+    huge_nines = "9" * 4300
+
+    # 1. Parser unit check: 4300 nines + 1 does not raise ValueError and fails protocol with usage=None.
+    p = CodexStreamParser()
+    p.feed_line(json.dumps({"type": "thread.started", "thread_id": sid}) + "\n", stream="stdout")
+    p.feed_line(json.dumps({"type": "turn.started"}) + "\n", stream="stdout")
+    p.feed_line(
+        '{"type":"turn.completed","usage":{"input_tokens":' + huge_nines + ',"output_tokens":1}}\n',
+        stream="stdout",
+    )
+    parsed = p.finalize(exit_code=0, aux_files={})
+    assert parsed.protocol_valid is False
+    assert parsed.error_code == "protocol_error"
+    assert parsed.token_usage is None
+
+    # 2. Full Worker execution check: commits failed cleanly without wedging in running or retry queue.
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    fake_codex = _make_script(
+        root / "fake_codex_huge_tokens.py",
+        f"""
+import json, sys
+_ = sys.stdin.read()
+sys.stdout.write(json.dumps({{"type": "thread.started", "thread_id": {sid!r}}}) + "\\n")
+sys.stdout.write(json.dumps({{"type": "turn.started"}}) + "\\n")
+sys.stdout.write('{{"type":"turn.completed","usage":{{"input_tokens":' + ('9' * 4300) + ',"output_tokens":1}}}}\\n')
+sys.stdout.flush()
+sys.exit(0)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=0,
+    )
+    t, _ = db.enqueue_task(runner="codex", prompt="huge tokens", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "protocol_error"
+    assert row["token_usage"] is None
+    assert w._terminal_retry_queue == []
+
+
+def test_r11_p2_1_exit_124_with_structured_quota_error_and_broken_pipe_preserves_quota(tmp_path: Path) -> None:
+    """R11 P2-1: Subprocess self-exiting 124 after emitting structured quota error + BrokenPipe preserves quota_exhausted."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    fake_codex = _make_script(
+        root / "fake_codex_rc124_quota.py",
+        """
+import json, sys
+print(json.dumps({"type": "error", "message": "quota exceeded"}), flush=True)
+sys.exit(124)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=0,
+    )
+    t, _ = db.enqueue_task(runner="codex", prompt="Z" * (256 * 1024), cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    assert w._probe_wakeup.is_set() is False
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "quota_exhausted"
+    assert w._probe_wakeup.is_set() is True
+
+
+def test_r11_p2_2_broken_pipe_does_not_trust_stderr_fallback_classification(tmp_path: Path) -> None:
+    """R11 P2-2: BrokenPipeError with unrecognized structured turn.failed MUST NOT trust stderr '401 Unauthorized'."""
+    proj, bus_dir, codex_src, codex_home_root = _make_dirs(tmp_path)
+    root = config.canonicalize_path(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    db.init_db(bus_dir)
+
+    fake_codex = _make_script(
+        root / "fake_codex_stderr_spoof.py",
+        """
+import json, sys
+print(json.dumps({"type": "turn.failed", "error": {"message": "invalid model"}}), flush=True)
+print("401 Unauthorized", file=sys.stderr, flush=True)
+sys.exit(1)
+""",
+    )
+    codex_runner = CodexRunner(
+        codex_bin=str(fake_codex),
+        codex_home_root=codex_home_root,
+        codex_source_dir=codex_src,
+        bus_dir=bus_dir,
+    )
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner(), codex_runner]),
+        startup_retry_max=0,
+    )
+    t, _ = db.enqueue_task(runner="codex", prompt="Q" * (256 * 1024), cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
+    claimed = db.claim_next_task(allowed_runners=["codex"], bus_dir=bus_dir)
+    assert claimed is not None
+    assert w._probe_wakeup.is_set() is False
+    w.execute_task(claimed)
+
+    row = db.get_task(t["id"], bus_dir=bus_dir)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["failure_class"] == "io_error"
+    assert w._probe_wakeup.is_set() is False
+
+
