@@ -1260,6 +1260,13 @@ class GCmcpWorker:
                 isolation.cleanup_private_task_tmp(self.config.bus_dir, task.task_id, task_tmp_identity)
 
             # 2. P0-3 STRICT ORDER: Commit terminal DB state BEFORE releasing mutex & waking main loop.
+            # Only write a new session_bindings row for newly established sessions (resumed sessions are already bound).
+            should_record_binding = bool(
+                task.session_id is None
+                and session_id
+                and not clear_session_id
+                and failure_class not in ("protocol_error", "io_error", "policy_denied", "validation_error", "crash_recovery")
+            )
             self._commit_terminal_with_retry(
                 {
                     "task_id": task.task_id,
@@ -1268,6 +1275,7 @@ class GCmcpWorker:
                     "summary": summary[:4000],
                     "session_id": session_id,
                     "clear_session_id": clear_session_id,
+                    "record_session_binding": should_record_binding,
                     "git_diff_stat": git_diff_stat,
                     "token_usage": token_usage,
                     "denied_actions": denied_actions or None,
@@ -1356,6 +1364,8 @@ class GCmcpWorker:
             is_ro = False
             row_sid = row.get("session_id")
             session_key = (str(row["runner"]), str(row_sid)) if row_sid else None
+            dispatch_ready = threading.Event()
+            dispatch_aborted = False
             try:
                 runner_obj = self.registry.get(str(row["runner"]))
                 is_shell_pool = runner_obj is not None and runner_obj.pool_type == "shell"
@@ -1372,11 +1382,23 @@ class GCmcpWorker:
                         self._busy_sessions.add(session_key)
                     lock_acquired = True
 
-                fut = executor.submit(self.execute_task, row)
+                def _run_if_dispatched(
+                    task_row: dict[str, Any] = row,
+                    ready_evt: threading.Event = dispatch_ready,
+                ) -> None:
+                    ready_evt.wait()
+                    if dispatch_aborted:
+                        return
+                    self.execute_task(task_row)
+
+                fut = executor.submit(_run_if_dispatched)
                 target_pool = self._active_shell_futures if is_shell_pool else self._active_agent_futures
                 with self._lock:
                     target_pool.add(fut)
+                dispatch_ready.set()
             except Exception as exc:
+                dispatch_aborted = True
+                dispatch_ready.set()
                 logger.error("Failed dispatching claimed task %s: %s", row.get("id"), exc)
                 self._commit_terminal_with_retry(
                     {
@@ -1385,6 +1407,7 @@ class GCmcpWorker:
                         "exit_code": -1,
                         "summary": f"Worker dispatch error: {exc}"[:4000],
                         "failure_class": "runtime_error",
+                        "record_session_binding": False,
                     }
                 )
                 if lock_acquired:

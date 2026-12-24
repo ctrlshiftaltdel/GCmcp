@@ -768,6 +768,7 @@ def complete_task(
     summary: str,
     session_id: str | None = None,
     clear_session_id: bool = False,
+    record_session_binding: bool = True,
     git_diff_stat: str | None = None,
     token_usage: dict[str, int] | None = None,
     denied_actions: list[str] | None = None,
@@ -822,7 +823,7 @@ def complete_task(
                 sql_params,
             )
             updated = cur.rowcount > 0
-            if updated and clean_sid and not clear_session_id and clean_fc != "protocol_error":
+            if updated and record_session_binding and clean_sid and not clear_session_id and clean_fc != "protocol_error":
                 row = conn.execute(
                     "SELECT runner, project_root, mode, write_policy, effective_write_policy FROM tasks WHERE id = ? LIMIT 1;",
                     (task_id,),
