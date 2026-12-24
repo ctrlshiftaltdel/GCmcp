@@ -11,7 +11,7 @@ import stat
 import sys
 from typing import Any
 
-from gcmcp import db
+from gcmcp import config as cfg_mod, db
 from gcmcp.runners.base import (
     ApprovalMode,
     ExecutionMode,
@@ -45,7 +45,7 @@ def _parse_path_list(raw: str | None) -> tuple[str, ...]:
         cleaned = entry.strip()
         if not cleaned:
             continue
-        roots.append(os.path.realpath(os.path.expanduser(cleaned)))
+        roots.append(str(cfg_mod.canonicalize_path(cleaned)))
     return tuple(dict.fromkeys(roots))
 
 
@@ -92,7 +92,7 @@ def _broad_forbidden_roots() -> set[Path]:
 
 def is_overly_broad_root(path: str | Path) -> bool:
     try:
-        resolved = Path(os.path.realpath(str(path)))
+        resolved = cfg_mod.canonicalize_path(path)
     except OSError:
         return True
     return resolved in _broad_forbidden_roots()
@@ -100,9 +100,9 @@ def is_overly_broad_root(path: str | Path) -> bool:
 
 def _is_within_root(target: Path, root: Path) -> bool:
     try:
-        t = Path(os.path.realpath(str(target)))
-        r = Path(os.path.realpath(str(root)))
-    except OSError:
+        t = Path(cfg_mod.path_comparison_key(target))
+        r = Path(cfg_mod.path_comparison_key(root))
+    except (OSError, RuntimeError):
         return False
     return t == r or r in t.parents
 
@@ -185,18 +185,18 @@ class IsolationConfig:
                 config_error="; ".join(errors),
             )
 
-        allow_host = ((default_policy == "host") or (explicit_max == "host")) if explicit_allow_host is None else explicit_allow_host
+        allow_host = False if explicit_allow_host is None else explicit_allow_host
         if explicit_max is not None:
             max_policy = explicit_max
-            if max_policy == "host" and explicit_allow_host is False:
-                errors.append("Conflicting config: GCMCP_MAX_WRITE_POLICY='host' with GCMCP_ALLOW_HOST_POLICY=0")
+            if max_policy == "host" and not allow_host:
+                errors.append("Conflicting config: GCMCP_MAX_WRITE_POLICY='host' requires GCMCP_ALLOW_HOST_POLICY=1")
             elif max_policy != "host":
                 allow_host = False
         else:
             max_policy = "host" if allow_host else default_policy
 
         if default_policy == "host" and not allow_host:
-            errors.append("Conflicting config: GCMCP_DEFAULT_WRITE_POLICY='host' with GCMCP_ALLOW_HOST_POLICY=0")
+            errors.append("Conflicting config: GCMCP_DEFAULT_WRITE_POLICY='host' requires GCMCP_ALLOW_HOST_POLICY=1")
         if default_policy in POLICY_RANK and max_policy in POLICY_RANK:
             if POLICY_RANK[default_policy] > POLICY_RANK[max_policy]:
                 errors.append(
@@ -249,6 +249,32 @@ def validate_config(config: IsolationConfig) -> None:
             raise IsolationError(f"Refusing overly broad authorized root in GCMCP_HOST_ALLOWED_ROOTS: {root_entry}")
 
 
+def validate_policy_combination(
+    mode: str,
+    effective_write_policy: str,
+    approval_mode: str,
+) -> None:
+    """Authoritative check of the converged (mode, effective_write_policy, approval_mode) matrix."""
+    if mode not in ("read_only", "workspace", "full"):
+        raise IsolationError(f"Unsupported execution mode: {mode!r}")
+    if effective_write_policy not in VALID_WRITE_POLICIES:
+        raise IsolationError(f"Unsupported effective_write_policy: {effective_write_policy!r}")
+    if approval_mode not in ("default", "auto"):
+        raise IsolationError(f"Unsupported approval_mode: {approval_mode!r}")
+    if mode == "read_only" and effective_write_policy != "readonly":
+        raise IsolationError(
+            f"Policy conflict: mode='read_only' requires effective_write_policy='readonly', got {effective_write_policy!r}"
+        )
+    if mode == "workspace" and effective_write_policy == "host":
+        raise IsolationError("Policy conflict: mode='workspace' cannot use effective_write_policy='host'")
+    if mode == "full" and effective_write_policy != "host":
+        raise IsolationError(
+            f"Policy conflict: mode='full' requires effective_write_policy='host', got {effective_write_policy!r}"
+        )
+    if effective_write_policy == "readonly" and approval_mode == "auto":
+        raise IsolationError("Policy conflict: approval_mode='auto' is not allowed with effective_write_policy='readonly'")
+
+
 def resolve_execution_policy(
     task: TaskSpec,
     config: IsolationConfig,
@@ -268,11 +294,11 @@ def resolve_execution_policy(
     """
     validate_config(config)
 
-    canonical_root = Path(os.path.realpath(task.project_root))
+    canonical_root = cfg_mod.canonicalize_path(task.project_root)
     if not canonical_root.is_dir():
         raise IsolationError(f"Project root does not exist: {task.project_root}")
 
-    canonical_cwd = Path(os.path.realpath(task.cwd))
+    canonical_cwd = cfg_mod.canonicalize_path(task.cwd)
     if not canonical_cwd.is_dir():
         raise IsolationError(f"Working directory does not exist: {task.cwd}")
     if not _is_within_root(canonical_cwd, canonical_root):
@@ -322,12 +348,20 @@ def resolve_execution_policy(
             raise IsolationError(
                 "mode='full' requires explicit host authorization (GCMCP_ALLOW_HOST_POLICY=1)"
             )
-        effective_wp = (requested_wp or "host")  # type: ignore[assignment]
-        if effective_wp == "readonly":
-            raise IsolationError("Policy conflict: mode='full' cannot be combined with write_policy='readonly'")
+        if requested_wp in ("readonly", "workspace"):
+            raise IsolationError(
+                f"Policy conflict: mode='full' requires write_policy='host' (or default), got {requested_wp!r}"
+            )
+        effective_wp = "host"
     else:
         # mode == "workspace"
+        if requested_wp == "host":
+            raise IsolationError("Policy conflict: write_policy='host' requires mode='full'")
+        if not requested_wp and config.default_policy == "host":
+            raise IsolationError("Policy conflict: default_policy='host' requires mode='full'")
         effective_wp = (requested_wp or config.default_policy)  # type: ignore[assignment]
+
+    validate_policy_combination(mode, effective_wp, approval_mode)
 
     max_pol = config.effective_max_policy()
     if POLICY_RANK[effective_wp] > POLICY_RANK[max_pol]:
@@ -619,6 +653,13 @@ def build_sbpl_profile(
         for lit in runner_write_spec.literals:
             safe_lit = _validate_runner_state_path(lit, real_bus_path, is_literal=True)
             lines.append(f'(allow file-write* (literal "{_sbpl_escape(safe_lit)}"))')
+        for dlit in runner_write_spec.deny_literals:
+            raw_dlit = Path(os.path.expanduser(str(dlit)))
+            if not raw_dlit.is_absolute() or ".." in raw_dlit.parts or not raw_dlit.name:
+                raise IsolationError(f"Invalid runner deny_literal path: {dlit}")
+            safe_parent = _validate_runner_state_path(raw_dlit.parent, real_bus_path, is_literal=False)
+            deny_entry = os.path.join(safe_parent, raw_dlit.name)
+            lines.append(f'(deny file-write* (literal "{_sbpl_escape(deny_entry)}"))')
 
     # Protect Worker control plane unconditionally.
     lines.append(f'(deny file-write* (subpath "{_sbpl_escape(real_bus)}"))')

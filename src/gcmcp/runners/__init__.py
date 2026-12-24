@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from gcmcp.runners.agy import AgyRunner
 from gcmcp.runners.base import RunnerAdapter
+from gcmcp.runners.codex import CodexRunner
 from gcmcp.runners.shell import ShellRunner
 
 
@@ -30,10 +33,17 @@ class RunnerRegistry:
         return list(self._runners.values())
 
 
-def build_default_registry(*, allow_host_commands: bool = True, agy_bin: str | None = None) -> RunnerRegistry:
+def build_default_registry(
+    *,
+    allow_host_commands: bool = True,
+    agy_bin: str | None = None,
+    codex_bin: str | None = None,
+    bus_dir: Path | None = None,
+) -> RunnerRegistry:
     return RunnerRegistry(
         [
             ShellRunner(allow_host_commands=allow_host_commands),
             AgyRunner(agy_bin=agy_bin),
+            CodexRunner(codex_bin=codex_bin, bus_dir=bus_dir),
         ]
     )

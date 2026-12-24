@@ -6,8 +6,10 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
+from typing import Any
 
 DEFAULT_BUS_DIR = Path.home() / ".gcmcp"
 PLIST_LABEL = "com.local.gcmcp.worker"
@@ -116,6 +118,125 @@ def is_network_filesystem(path: str | Path) -> tuple[bool, str | None]:
     if fstype is None:
         return False, None
     return fstype in NETWORK_FS_TYPES, fstype
+
+
+_DARWIN_F_GETPATH = 50
+_DARWIN_PC_CASE_SENSITIVE = 11
+_DARWIN_LIBC: Any = None
+
+
+def _get_darwin_libc() -> Any:
+    global _DARWIN_LIBC
+    if _DARWIN_LIBC is None:
+        import ctypes
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.pathconf.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        libc.pathconf.restype = ctypes.c_long
+        _DARWIN_LIBC = libc
+    return _DARWIN_LIBC
+
+
+def detect_path_case_sensitivity(path: str | Path) -> bool | None:
+    """Detect whether the volume containing `path` is case-sensitive (`True`), insensitive (`False`), or unknown (`None`)."""
+    if sys.platform == "win32":
+        return False
+    if sys.platform != "darwin":
+        return True
+    cur = Path(os.path.realpath(os.path.expanduser(str(path))))
+    while not cur.exists() and cur.parent != cur:
+        cur = cur.parent
+    try:
+        libc = _get_darwin_libc()
+        val = int(libc.pathconf(os.fsencode(str(cur)), _DARWIN_PC_CASE_SENSITIVE))
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+    except Exception:
+        return None
+    return None
+
+
+def is_path_case_sensitive(path: str | Path) -> bool:
+    """Return filesystem case-sensitivity for `path`; fail-closed with RuntimeError if indeterminate."""
+    detected = detect_path_case_sensitivity(path)
+    if detected is None:
+        raise RuntimeError(
+            f"Unable to determine filesystem case sensitivity for path {path!r} (fail-closed)"
+        )
+    return detected
+
+
+def canonicalize_path(path: str | Path) -> Path:
+    """Resolve symlinks AND recover exact kernel on-disk case on macOS without blocking on special files."""
+    resolved = Path(os.path.realpath(os.path.expanduser(str(path))))
+    if sys.platform != "darwin":
+        return resolved
+    import fcntl
+
+    cur = resolved
+    tail_parts: list[str] = []
+    while cur.parent != cur:
+        try:
+            st = os.lstat(str(cur))
+        except OSError:
+            tail_parts.append(cur.name)
+            cur = cur.parent
+            continue
+        if stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode):
+            break
+        # Never open FIFOs, sockets, or device nodes (would block or have side effects).
+        tail_parts.append(cur.name)
+        cur = cur.parent
+    try:
+        st = os.lstat(str(cur))
+    except OSError:
+        st = None
+    if st is not None and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+        fd: int | None = None
+        open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(str(cur), open_flags)
+            raw = fcntl.fcntl(fd, _DARWIN_F_GETPATH, b"\x00" * 1024)
+            kernel_path = raw.split(b"\x00", 1)[0].decode("utf-8", errors="surrogateescape")
+            if kernel_path:
+                cur = Path(kernel_path)
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    for part in reversed(tail_parts):
+        cur = cur / part
+    return cur
+
+
+def path_comparison_key(path: str | Path) -> str:
+    """Canonical path string normalized strictly according to the target volume's case sensitivity."""
+    canon_path = canonicalize_path(path)
+    canon = str(canon_path)
+    if not is_path_case_sensitive(canon_path):
+        return canon.lower()
+    return canon
+
+
+def paths_overlap(a: str | Path, b: str | Path) -> bool:
+    """Fail-closed overlap check (equal or ancestor/descendant), resilient to volume case sensitivity."""
+    ca = canonicalize_path(a)
+    cb = canonicalize_path(b)
+    if ca.exists() and cb.exists():
+        try:
+            if os.path.samefile(ca, cb):
+                return True
+        except OSError:
+            pass
+    pa = Path(path_comparison_key(ca))
+    pb = Path(path_comparison_key(cb))
+    return pa == pb or pa in pb.parents or pb in pa.parents
 
 
 @dataclass(frozen=True)

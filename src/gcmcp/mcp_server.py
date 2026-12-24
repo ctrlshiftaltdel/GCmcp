@@ -21,6 +21,7 @@ MAX_WAIT_SECONDS = 15
 DEFAULT_WAIT_SECONDS = 10
 WORKER_STALE_SECONDS = 60.0
 KNOWN_RUNNERS = frozenset(build_default_registry().names())
+AGENT_RUNNERS = frozenset(build_default_registry().names(pool_type="agent"))
 
 mcp = FastMCP(
     "gcmcp",
@@ -28,7 +29,8 @@ mcp = FastMCP(
         "GCmcp is a local host task bus for Gemini Desktop App. "
         "Use `run_host_command` for deterministic shell commands (0 LLM tokens). "
         "Use `enqueue_task` to delegate async multi-agent planning, implementation, or independent blind review "
-        "(runner='agy', etc.). Keep `wait_seconds <= 15` to avoid MCP client timeouts."
+        "(runner='agy' or runner='codex'; read_only tasks on the same project run in parallel). "
+        "Keep `wait_seconds <= 15` to avoid MCP client timeouts."
     ),
 )
 
@@ -190,6 +192,7 @@ async def run_host_command(
     )
     ro_downgraded = False
     ro_reason: str | None = None
+    clean_wp = write_policy.strip().lower()
     effective_mode = "workspace"
     if read_only:
         ok, reason = verify_readonly_shell_command(command)
@@ -198,6 +201,8 @@ async def run_host_command(
         else:
             ro_downgraded = True
             ro_reason = reason
+    elif clean_wp == "host":
+        effective_mode = "full"
 
     task, dedup = await asyncio.to_thread(
         db.enqueue_task,
@@ -208,7 +213,7 @@ async def run_host_command(
         read_only=read_only,
         read_only_downgraded=ro_downgraded,
         read_only_reason=ro_reason,
-        write_policy=write_policy.strip().lower(),
+        write_policy=clean_wp,
         timeout_seconds=timeout_seconds,
         client_request_id=client_request_id,
     )
@@ -218,8 +223,8 @@ async def run_host_command(
 
 @mcp.tool(
     description=(
-        "Enqueue an asynchronous AI agent task on the host Worker (same project serializes, "
-        "different projects run concurrently). Supports runner='agy' (Phase 1) and future runners."
+        "Enqueue an asynchronous AI agent task on the host Worker (read_only tasks share a project read lock and "
+        "run concurrently; write tasks serialize per project). Supports runner='agy' and runner='codex'."
     )
 )
 async def enqueue_task(
@@ -238,8 +243,11 @@ async def enqueue_task(
     client_request_id: str | None = None,
 ) -> dict[str, Any]:
     clean_runner = (runner or "").strip().lower()
-    if clean_runner not in KNOWN_RUNNERS:
-        raise ValueError(f"Unknown runner={runner!r}; registered runners: {sorted(KNOWN_RUNNERS)}")
+    if clean_runner not in AGENT_RUNNERS:
+        raise ValueError(
+            f"Invalid agent runner={runner!r}; registered agent runners: {sorted(AGENT_RUNNERS)} "
+            "(use run_host_command for shell commands)"
+        )
     if mode not in db.VALID_MODES:
         raise ValueError(f"Invalid mode={mode!r}; must be one of {db.VALID_MODES}")
     if approval_mode not in db.VALID_APPROVAL_MODES:
