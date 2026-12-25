@@ -69,7 +69,10 @@ _GATE_EXEC_SCRIPT = (
     "    os.close(fd)\n"
     "except OSError:\n"
     "    pass\n"
-    "os.execvp(sys.argv[2], sys.argv[2:])\n"
+    "try:\n"
+    "    os.execvp(sys.argv[2], sys.argv[2:])\n"
+    "except OSError:\n"
+    "    os._exit(127)\n"
 )
 
 
@@ -1660,7 +1663,7 @@ class GCmcpWorker:
                     except OSError:
                         pass
 
-                    gated_argv = [sys.executable, "-c", _GATE_EXEC_SCRIPT, str(gate_r), *launch_argv]
+                    gated_argv = [sys.executable, "-I", "-S", "-c", _GATE_EXEC_SCRIPT, str(gate_r), *launch_argv]
 
                     proc: subprocess.Popen[Any] | None = None
                     try:

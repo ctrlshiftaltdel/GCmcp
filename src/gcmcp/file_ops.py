@@ -1498,8 +1498,27 @@ def execute_patch_file_atomic(
         if decision == "io_error":
             return _two_step_abort("io_error", detail, ec=1)
         if decision == "ambiguous_keep_tmp":
-            # DB re-read failed after CAS exception: NEVER unlink tmp; leave for crash recovery.
-            return _err("io_error", detail, ec=1, cleanup_status="skipped_unverified", already_finalized=True)
+            # DB re-read failed after CAS exception: NEVER unlink tmp, but still persist
+            # terminal state via Worker retry queue so tasks.status does not stay 'running' forever.
+            amb_res = db.build_default_file_result(
+                op="patch",
+                path=target_path,
+                dry_run=dry_run,
+                file_state="failed",
+                cleanup_status="skipped_unverified",
+                error_detail=detail,
+                ok=False,
+                applied=False,
+            )
+            raise TwoStepAbortPersistError(
+                task_status="failed",
+                file_state="failed",
+                exit_code=1,
+                failure_class="io_error",
+                summary=detail,
+                result_dict=amb_res,
+                cleanup_status="skipped_unverified",
+            )
 
         # Step 5: Dual 8-tuple fingerprint barrier + content re-hash + final metadata barrier -> os.replace.
         if "before_committing_rehash" in hooks:

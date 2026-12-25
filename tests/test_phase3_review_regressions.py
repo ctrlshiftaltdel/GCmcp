@@ -444,81 +444,128 @@ def test_p1_05_two_step_abort_persist_failure_keeps_tmp_and_queues_pending(
 
 
 def test_p1_06_recover_file_tasks_respects_readonly_policy(tmp_path: Path) -> None:
-    """P1-06: recover_file_tasks under max_policy='readonly' must NOT unlink tmp and marks skipped_unverified."""
-    bus_dir = tmp_path / "bus"
-    db.init_db(bus_dir, enforce_local_fs=False)
-    proj = tmp_path / "proj"
-    proj.mkdir()
-    target = proj / "f.txt"
-    target.write_bytes(b"hello\n")
-    tmp_name = ".gcmcp-patch-test1234.tmp"
-    tmp_file = proj / tmp_name
-    tmp_file.write_bytes(b"world\n")
-    st = os.lstat(tmp_file)
+    """P1-06: recover_file_tasks under max_policy='readonly' must NOT unlink tmp (while workspace cleans identical fixture)."""
+    def _setup_preparing_fixture(sub: str, tmp_name: str) -> tuple[Path, Path, Path, str]:
+        bus_dir = tmp_path / f"bus_{sub}"
+        db.init_db(bus_dir, enforce_local_fs=False)
+        proj = tmp_path / f"proj_{sub}"
+        proj.mkdir()
+        proj_real = cfg_mod.canonicalize_path(proj)
+        proj_st = os.lstat(proj_real)
+        target = proj_real / "f.txt"
+        target.write_bytes(b"hello\n")
+        tmp_bytes = b"world\n"
+        tmp_file = proj_real / tmp_name
+        tmp_file.write_bytes(tmp_bytes)
+        st = os.lstat(tmp_file)
 
-    task, _ = db.enqueue_file_task(
-        op="patch",
-        target_path=str(target),
-        request_payload={"path": str(target)},
-        dry_run=False,
-        timeout_seconds=30,
-        bus_dir=bus_dir,
-    )
-    tid = str(task["id"])
-    mk = cfg_mod.path_comparison_key(proj)
-    db.mark_file_task_ready(tid, canonical_root=str(cfg_mod.canonicalize_path(proj)), mutex_key=mk, bus_dir=bus_dir)
-    db.claim_next_task(
-        busy_read_cwds=set(),
-        busy_write_cwds=set(),
-        busy_sessions=set(),
-        allowed_runners=["file"],
-        worker_pid=os.getpid(),
-        bus_dir=bus_dir,
-    )
-    db.update_file_task_preparing(
-        tid,
-        canonical_root=str(cfg_mod.canonicalize_path(proj)),
-        tmp_name=tmp_name,
-        tmp_dev=int(st.st_dev),
-        tmp_ino=int(st.st_ino),
-        tmp_ctime_ns=int(st.st_ctime_ns),
-        tmp_size=int(st.st_size),
-        bus_dir=bus_dir,
-    )
+        task, _ = db.enqueue_file_task(
+            op="patch",
+            target_path=str(target),
+            request_payload={"path": str(target)},
+            dry_run=False,
+            timeout_seconds=30,
+            bus_dir=bus_dir,
+        )
+        tid = str(task["id"])
+        mk = cfg_mod.path_comparison_key(proj_real)
+        db.mark_file_task_ready(
+            tid,
+            canonical_root=str(proj_real),
+            mutex_key=mk,
+            root_dev=int(proj_st.st_dev),
+            root_ino=int(proj_st.st_ino),
+            parent_dev=int(proj_st.st_dev),
+            parent_ino=int(proj_st.st_ino),
+            rel_dir_path=".",
+            bus_dir=bus_dir,
+        )
+        db.claim_next_task(
+            busy_read_cwds=set(),
+            busy_write_cwds=set(),
+            busy_sessions=set(),
+            allowed_runners=["file"],
+            worker_pid=os.getpid(),
+            bus_dir=bus_dir,
+        )
+        db.update_file_task_preparing(
+            tid,
+            canonical_root=str(proj_real),
+            root_dev=int(proj_st.st_dev),
+            root_ino=int(proj_st.st_ino),
+            parent_dev=int(proj_st.st_dev),
+            parent_ino=int(proj_st.st_ino),
+            rel_dir_path=".",
+            tmp_name=tmp_name,
+            tmp_dev=int(st.st_dev),
+            tmp_ino=int(st.st_ino),
+            tmp_ctime_ns=int(st.st_ctime_ns),
+            tmp_size=int(st.st_size),
+            new_sha256=_sha256_bytes(tmp_bytes),
+            bus_dir=bus_dir,
+        )
+        return bus_dir, proj_real, tmp_file, tid
 
+    valid_tmp_name = ".gcmcp.tmp.0123456789abcdef"
+
+    # 1. Under max_policy='readonly', tmp must NOT be unlinked.
+    bus_ro, proj_ro, tmp_ro, tid_ro = _setup_preparing_fixture("ro", valid_tmp_name)
     ro_cfg = isolation.IsolationConfig(
         max_policy="readonly",
         default_policy="readonly",
-        allowed_project_roots=(str(proj),),
+        allowed_project_roots=(str(proj_ro),),
     )
-    protected = isolation.build_protected_paths(bus_dir=bus_dir, allowed_project_roots=(str(proj),))
-    file_ops.recover_file_tasks(ro_cfg, protected, bus_dir=bus_dir)
+    protected_ro = isolation.build_protected_paths(bus_dir=bus_ro, allowed_project_roots=(str(proj_ro),))
+    file_ops.recover_file_tasks(ro_cfg, protected_ro, bus_dir=bus_ro)
+    assert tmp_ro.exists(), "Temp file must NOT be unlinked under max_policy='readonly'"
+    ft_ro = db.get_file_task_row(tid_ro, bus_dir=bus_ro)
+    assert ft_ro is not None
+    assert ft_ro["cleanup_status"] == "skipped_unverified"
 
-    assert tmp_file.exists(), "Temp file must NOT be unlinked under max_policy='readonly'"
-    ft = db.get_file_task_row(tid, bus_dir=bus_dir)
-    assert ft is not None
-    assert ft["cleanup_status"] == "skipped_unverified"
+    # 2. Under max_policy='workspace' on the identical fixture shape, tmp MUST be verified & unlinked.
+    bus_ws, proj_ws, tmp_ws, tid_ws = _setup_preparing_fixture("ws", valid_tmp_name)
+    ws_cfg = isolation.IsolationConfig(
+        max_policy="workspace",
+        default_policy="workspace",
+        allowed_project_roots=(str(proj_ws),),
+    )
+    protected_ws = isolation.build_protected_paths(bus_dir=bus_ws, allowed_project_roots=(str(proj_ws),))
+    file_ops.recover_file_tasks(ws_cfg, protected_ws, bus_dir=bus_ws)
+    assert not tmp_ws.exists(), "Identical verified tmp fixture must be unlinked under max_policy='workspace'"
+    ft_ws = db.get_file_task_row(tid_ws, bus_dir=bus_ws)
+    assert ft_ws is not None
+    assert ft_ws["cleanup_status"] == "cleaned"
 
 
 def test_p1_07_and_p1_08_maintenance_gate_snapshot_and_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P1-07 & P1-08: Blocker snapshot restore works; lsof failure returns probe_failed (fail-closed)."""
+    """P1-07 & P1-08: Blocker snapshot restore covers bus_dir/bin & local_bin; lsof failure returns probe_failed."""
     gate = _load_maintenance_gate()
     bus_dir = tmp_path / "bus"
     bin_dir = bus_dir / "bin"
+    local_bin = tmp_path / "local_bin"
     bin_dir.mkdir(parents=True)
+    local_bin.mkdir(parents=True)
     orig_script = "#!/bin/sh\necho original\n"
     (bin_dir / "gcmcp").write_text(orig_script, encoding="utf-8")
     (bin_dir / "gcmcp").chmod(0o755)
+    fake_venv_mcp = tmp_path / "fake_venv_mcp"
+    fake_venv_mcp.write_text("#!/bin/sh\necho venv\n", encoding="utf-8")
+    (local_bin / "gcmcp-mcp").symlink_to(fake_venv_mcp)
 
-    snap = gate._install_maintenance_blockers(bus_dir)
+    snap = gate._install_maintenance_blockers(bus_dir, local_bin=local_bin)
     assert "offline upgrade in progress" in (bin_dir / "gcmcp").read_text(encoding="utf-8").lower()
     assert (bin_dir / "gcmcp-mcp").exists()
+    assert not (local_bin / "gcmcp-mcp").is_symlink()
+    assert "offline upgrade in progress" in (local_bin / "gcmcp-mcp").read_text(encoding="utf-8").lower()
 
-    gate._restore_launcher_snapshot(bus_dir, snap)
+    gate._restore_launcher_snapshot(bus_dir, snap, local_bin=local_bin)
     assert (bin_dir / "gcmcp").read_text(encoding="utf-8") == orig_script
     assert not (bin_dir / "gcmcp-mcp").exists()
+    assert (local_bin / "gcmcp-mcp").is_symlink()
+    assert os.readlink(str(local_bin / "gcmcp-mcp")) == str(fake_venv_mcp)
+    assert not (local_bin / "gcmcp").exists()
 
     def _boom(*_a: Any, **_kw: Any) -> Any:
         raise OSError("lsof unavailable")
@@ -594,8 +641,10 @@ def test_p2_01_and_p2_02_install_root_readme_vs_control_plane_and_lexical_roots(
 
 def test_p2_03_and_p2_04_strict_regex_cursor_and_uv_lock() -> None:
     """P2-03 & P2-04: Trailing newline rejected in sha256/tmp_name, non-canonical base64url cursor rejected, uv.lock synced."""
+    assert file_ops.HEX64_RE.fullmatch("a" * 64) is not None
     assert file_ops.HEX64_RE.fullmatch("a" * 64 + "\n") is None
-    assert file_ops.TMP_NAME_RE.fullmatch(".gcmcp-patch-abcd1234.tmp\n") is None
+    assert file_ops.TMP_NAME_RE.fullmatch(".gcmcp.tmp.0123456789abcdef") is not None
+    assert file_ops.TMP_NAME_RE.fullmatch(".gcmcp.tmp.0123456789abcdef\n") is None
     import asyncio
     args_nl = mcp_server.PatchFileAtomicArgs(
         path="/tmp/x.txt",
@@ -612,16 +661,214 @@ def test_p2_03_and_p2_04_strict_regex_cursor_and_uv_lock() -> None:
     with pytest.raises(file_ops.FileOpError):
         file_ops.decode_cursor(valid_cursor + "\n")
 
-    raw_bytes = json.dumps({"o": 0, "l": 1, "s": "a" * 64}, separators=(",", ":")).encode("utf-8")
-    b64 = base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("=")
-    if len(b64) % 4 in (2, 3):
-        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        idx = alphabet.index(b64[-1])
-        mutated = b64[:-1] + alphabet[idx ^ 1]
-        if mutated != b64:
-            with pytest.raises(file_ops.FileOpError):
-                file_ops.decode_cursor(mutated)
+    # Build a valid cursor whose encoded length leaves non-zero trailing padding bits when flipped.
+    raw_bytes = json.dumps(
+        {"v": 1, "offset": 0, "line": 1, "sha256": "a" * 64},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    assert len(raw_bytes) % 3 != 0, "Need non-multiple-of-3 byte length to exercise trailing padding bits"
+    b64 = base64.urlsafe_b64encode(raw_bytes).decode("ascii")
+    assert file_ops.decode_cursor(b64) == (0, 1, "a" * 64)
+    unpadded = b64.rstrip("=")
+    pad_str = "=" * (len(b64) - len(unpadded))
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    idx = alphabet.index(unpadded[-1])
+    mutated = unpadded[:-1] + alphabet[idx ^ 1] + pad_str
+    assert mutated != b64
+    with pytest.raises(file_ops.FileOpError, match="canonical"):
+        file_ops.decode_cursor(mutated)
 
     repo_root = Path(__file__).resolve().parents[1]
     uv_lock = (repo_root / "uv.lock").read_text(encoding="utf-8")
     assert 'requires-dist = [{ name = "mcp", specifier = ">=1.30.0,<2.0.0" }]' in uv_lock
+
+
+def test_r2_p0_01_gate_exec_isolated_and_exits_127_on_execvp_oserror(tmp_path: Path) -> None:
+    """Round 2 P0-1: Gate wrapper runs with -I -S and catches execvp OSError without importing from untrusted cwd."""
+    import sys
+
+    marker = tmp_path / "pwned.txt"
+    (tmp_path / "traceback.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned')\n",
+        encoding="utf-8",
+    )
+    gate_r, gate_w = os.pipe()
+    try:
+        os.set_inheritable(gate_r, True)
+        os.write(gate_w, b"G")
+        os.close(gate_w)
+        gate_w = -1
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                worker._GATE_EXEC_SCRIPT,
+                str(gate_r),
+                "/nonexistent/gcmcp_missing_binary_xyz",
+            ],
+            cwd=str(tmp_path),
+            env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(tmp_path)},
+            pass_fds=(gate_r,),
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    finally:
+        os.close(gate_r)
+        if gate_w != -1:
+            os.close(gate_w)
+
+    assert proc.returncode == 127
+    assert not marker.exists(), "Untrusted cwd module must NEVER be imported by gate wrapper"
+
+
+def test_r2_p1_01_maintenance_gate_drain_alignment_and_dead_worker(tmp_path: Path) -> None:
+    """Round 2 P1-1: Fail-closed when launchd_pid mismatches capabilities; skip drain when dead & worker.lock free."""
+    gate = _load_maintenance_gate()
+    bus_dir = tmp_path / "bus"
+    bus_dir.mkdir()
+
+    # 1. Active launchd_pid with missing capabilities.json -> abort fail-closed.
+    act, detail = gate._resolve_live_drain_target(bus_dir, "loaded", 99999, align_timeout=0.05)
+    assert act == "abort"
+    assert detail is not None
+
+    # 2. Active launchd_pid with mismatched worker_pid -> abort fail-closed.
+    (bus_dir / "capabilities.json").write_text(
+        json.dumps({"worker_pid": 11111, "worker_started_at": "2026-01-01T00:00:00Z"}),
+        encoding="utf-8",
+    )
+    act2, _ = gate._resolve_live_drain_target(bus_dir, "loaded", 99999, align_timeout=0.05)
+    assert act2 == "abort"
+
+    # 3. Active launchd_pid matching capabilities.json -> drain.
+    (bus_dir / "capabilities.json").write_text(
+        json.dumps({"worker_pid": 99999, "worker_started_at": "2026-01-01T00:00:00Z"}),
+        encoding="utf-8",
+    )
+    act3, started = gate._resolve_live_drain_target(bus_dir, "loaded", 99999, align_timeout=0.05)
+    assert act3 == "drain"
+    assert started == "2026-01-01T00:00:00Z"
+
+    # 4. Loaded LaunchAgent with dead Worker (launchd_pid=None) and free worker.lock -> skip stale drain.
+    act4, started4 = gate._resolve_live_drain_target(bus_dir, "loaded", None, align_timeout=0.05)
+    assert act4 == "skip"
+    assert started4 is None
+
+    # 5. Loaded LaunchAgent with launchd_pid=None but held worker.lock -> abort fail-closed.
+    held_fd = gate._open_flock_ex(bus_dir / "worker.lock", timeout=0.0)
+    assert held_fd is not None
+    try:
+        act5, _ = gate._resolve_live_drain_target(bus_dir, "loaded", None, align_timeout=0.05)
+        assert act5 == "abort"
+    finally:
+        gate._close_flock(held_fd)
+
+
+def test_r2_p1_02_detect_legacy_venv_processes_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 2 P1-2: _detect_legacy_venv_processes fails closed when /bin/ps errors or exits non-zero."""
+    gate = _load_maintenance_gate()
+
+    def _ps_err(*_a: Any, **_kw: Any) -> Any:
+        raise OSError("ps failed")
+
+    monkeypatch.setattr(subprocess, "run", _ps_err)
+    status, procs = gate._detect_legacy_venv_processes(tmp_path, {os.getpid()})
+    assert status == "probe_failed"
+    assert procs == []
+
+    def _ps_rc1(*_a: Any, **_kw: Any) -> Any:
+        return subprocess.CompletedProcess(["/bin/ps"], 1, stdout="", stderr="err")
+
+    monkeypatch.setattr(subprocess, "run", _ps_rc1)
+    status2, procs2 = gate._detect_legacy_venv_processes(tmp_path, {os.getpid()})
+    assert status2 == "probe_failed"
+    assert procs2 == []
+
+
+def test_r2_p1_03_ambiguous_keep_tmp_persists_terminal_without_unlinking_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 2 P1-3: ambiguous_keep_tmp keeps tmp on disk AND transitions tasks.status out of 'running'."""
+    bus_dir = tmp_path / "bus"
+    db.init_db(bus_dir, enforce_local_fs=False)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".git").mkdir()
+    target = proj / "doc.txt"
+    content = b"hello\n"
+    target.write_bytes(content)
+
+    iso_cfg = isolation.IsolationConfig(
+        max_policy="workspace",
+        default_policy="workspace",
+        allowed_project_roots=(str(proj),),
+    )
+    w = worker.GCmcpWorker(
+        worker_config=cfg_mod.WorkerConfig(bus_dir=bus_dir, allow_network_fs=True),
+        isolation_config=iso_cfg,
+    )
+    req = {
+        "path": str(target),
+        "expected_sha256": _sha256_bytes(content),
+        "edits": [{"old_text": "hello", "new_text": "world", "expected_occurrences": 1}],
+        "dry_run": False,
+    }
+    task, _ = db.enqueue_file_task(
+        op="patch",
+        target_path=str(target),
+        request_payload=req,
+        dry_run=False,
+        expected_sha256=req["expected_sha256"],
+        timeout_seconds=30,
+        bus_dir=bus_dir,
+    )
+    tid = str(task["id"])
+    mk = cfg_mod.path_comparison_key(proj)
+    db.mark_file_task_ready(tid, canonical_root=str(cfg_mod.canonicalize_path(proj)), mutex_key=mk, bus_dir=bus_dir)
+    row = db.claim_next_task(
+        busy_read_cwds=set(),
+        busy_write_cwds=set(),
+        busy_sessions=set(),
+        allowed_runners=["file"],
+        worker_pid=os.getpid(),
+        bus_dir=bus_dir,
+    )
+    assert row is not None
+
+    def _boom_cas(*_a: Any, **_kw: Any) -> Any:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    orig_get_ft = db.get_file_task_row
+    get_calls = 0
+
+    def _flaky_get_ft(task_id: str, **kw: Any) -> Any:
+        nonlocal get_calls
+        get_calls += 1
+        if get_calls == 2:
+            raise sqlite3.OperationalError("disk I/O error on reread")
+        return orig_get_ft(task_id, **kw)
+
+    monkeypatch.setattr(db, "transition_file_to_committing", _boom_cas)
+    monkeypatch.setattr(db, "get_file_task_row", _flaky_get_ft)
+
+    lease = worker.LockLease(w, mutex_key=mk, is_read_only=False, session_key=None)
+    w._execute_file_task(row, lease)
+
+    t_after = db.get_task(tid, bus_dir=bus_dir)
+    ft_after = orig_get_ft(tid, bus_dir=bus_dir)
+    assert t_after is not None and t_after["status"] == "failed"
+    assert t_after["failure_class"] == "io_error"
+    assert ft_after is not None and ft_after["cleanup_status"] == "skipped_unverified"
+    assert ft_after["tmp_name"]
+    assert (proj / str(ft_after["tmp_name"])).exists()
+    assert target.read_bytes() == content

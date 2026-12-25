@@ -195,8 +195,14 @@ def _detect_non_worker_lock_holders(lock_path: Path, worker_pid: int | None) -> 
     return "confirmed_none", []
 
 
-def _detect_legacy_venv_processes(install_root: Path, exclude_pids: set[int]) -> list[tuple[int, str]]:
-    """Detect processes running from `<install_root>/.venv` during Phase 2 -> Phase 3 first switch."""
+def _detect_legacy_venv_processes(
+    install_root: Path,
+    exclude_pids: set[int],
+) -> tuple[str, list[tuple[int, str]]]:
+    """Detect processes running from `<install_root>/.venv` during Phase 2 -> Phase 3 first switch (fail-closed).
+
+    Returns: ('confirmed_none', []) | ('procs_found', [(pid, cmd), ...]) | ('probe_failed', [])
+    """
     venv_prefix = str((install_root / ".venv").resolve())
     try:
         proc = subprocess.run(
@@ -207,7 +213,9 @@ def _detect_legacy_venv_processes(install_root: Path, exclude_pids: set[int]) ->
             check=False,
         )
     except Exception:
-        return []
+        return "probe_failed", []
+    if proc.returncode != 0:
+        return "probe_failed", []
     found: list[tuple[int, str]] = []
     for line in proc.stdout.splitlines():
         parts = line.strip().split(None, 1)
@@ -219,7 +227,9 @@ def _detect_legacy_venv_processes(install_root: Path, exclude_pids: set[int]) ->
         cmd = parts[1]
         if venv_prefix in cmd:
             found.append((pid, cmd))
-    return found
+    if found:
+        return "procs_found", found
+    return "confirmed_none", []
 
 
 def _db_query_status(bus_dir: Path) -> tuple[list[str], list[str], list[str]]:
@@ -365,37 +375,55 @@ def _install_launchers(install_root: Path, bus_dir: Path, base_python: str) -> N
         os.symlink(str(dst), str(link))
 
 
-def _install_maintenance_blockers(bus_dir: Path) -> dict[str, dict[str, Any]]:
-    """Snapshot existing `$BUS_DIR/bin/gcmcp*` entries and install temporary maintenance blockers."""
+def _install_maintenance_blockers(
+    bus_dir: Path,
+    *,
+    local_bin: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Snapshot existing `$BUS_DIR/bin/gcmcp*` and `~/.local/bin/gcmcp*` entries and install temporary blockers."""
     bus_bin = bus_dir / "bin"
+    eff_local_bin = local_bin if local_bin is not None else (Path.home() / ".local" / "bin")
     bus_bin.mkdir(parents=True, exist_ok=True)
+    eff_local_bin.mkdir(parents=True, exist_ok=True)
     snapshot: dict[str, dict[str, Any]] = {}
     script = (
         "#!/bin/sh\n"
         "echo 'GCmcp Phase 2->3 offline upgrade in progress; retry after install.sh completes.' >&2\n"
         "exit 75\n"
     )
-    for name in ("gcmcp", "gcmcp-worker", "gcmcp-mcp"):
-        dst = bus_bin / name
-        if dst.is_symlink():
-            snapshot[name] = {"kind": "symlink", "target": os.readlink(str(dst))}
-            dst.unlink()
-        elif dst.is_file():
-            st = dst.stat()
-            snapshot[name] = {"kind": "file", "bytes": dst.read_bytes(), "mode": st.st_mode & 0o777}
-        else:
-            snapshot[name] = {"kind": "absent"}
-        _write_atomic_executable(dst, script)
+    seen: set[str] = set()
+    for tdir in (bus_bin, eff_local_bin):
+        for name in ("gcmcp", "gcmcp-worker", "gcmcp-mcp"):
+            dst = tdir / name
+            key = str(dst)
+            if key in seen:
+                continue
+            seen.add(key)
+            if dst.is_symlink():
+                snapshot[key] = {"kind": "symlink", "target": os.readlink(key)}
+                dst.unlink()
+            elif dst.is_file():
+                st = dst.stat()
+                snapshot[key] = {"kind": "file", "bytes": dst.read_bytes(), "mode": st.st_mode & 0o777}
+            else:
+                snapshot[key] = {"kind": "absent"}
+            _write_atomic_executable(dst, script)
     return snapshot
 
 
-def _restore_launcher_snapshot(bus_dir: Path, snapshot: dict[str, dict[str, Any]] | None) -> None:
-    """Restore pre-blocker `$BUS_DIR/bin/gcmcp*` entries before reloading LaunchAgent on pre-mutation abort."""
+def _restore_launcher_snapshot(
+    bus_dir: Path,
+    snapshot: dict[str, dict[str, Any]] | None,
+    *,
+    local_bin: Path | None = None,
+) -> None:
+    """Restore pre-blocker `$BUS_DIR/bin/gcmcp*` and `~/.local/bin/gcmcp*` entries on pre-mutation abort."""
     if not snapshot:
         return
+    del local_bin  # Keys in snapshot are full target paths.
     bus_bin = bus_dir / "bin"
-    for name, meta in snapshot.items():
-        dst = bus_bin / name
+    for key, meta in snapshot.items():
+        dst = Path(key) if os.path.isabs(key) else (bus_bin / key)
         kind = meta.get("kind")
         try:
             if dst.is_symlink() or dst.exists():
@@ -403,8 +431,12 @@ def _restore_launcher_snapshot(bus_dir: Path, snapshot: dict[str, dict[str, Any]
             if kind == "symlink":
                 os.symlink(str(meta["target"]), str(dst))
             elif kind == "file":
-                tmp = bus_bin / f".{name}.{os.getpid()}.restore.tmp"
-                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), int(meta.get("mode", 0o755)))
+                tmp = dst.parent / f".{dst.name}.{os.getpid()}.restore.tmp"
+                fd = os.open(
+                    str(tmp),
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                    int(meta.get("mode", 0o755)),
+                )
                 try:
                     os.write(fd, meta["bytes"])
                     os.fsync(fd)
@@ -552,24 +584,67 @@ def _verify_fresh_worker_heartbeat(
     return False, last_reason
 
 
+def _resolve_live_drain_target(
+    bus_dir: Path,
+    state: str,
+    launchd_pid: int | None,
+    *,
+    align_timeout: float = 2.0,
+) -> tuple[str, str | None]:
+    """Decide whether to drain, skip drain, or abort fail-closed based on launchd_pid vs capabilities.json.
+
+    Returns:
+        ('drain', worker_started_at) | ('skip', None) | ('abort', error_reason)
+    """
+    if state != "loaded":
+        return "skip", None
+
+    if launchd_pid is not None:
+        deadline = time.monotonic() + max(0.0, align_timeout)
+        last_reason = "capabilities.json missing"
+        while True:
+            caps = _read_capabilities(bus_dir)
+            if isinstance(caps, dict):
+                w_pid = caps.get("worker_pid")
+                started = caps.get("worker_started_at")
+                if w_pid == launchd_pid and isinstance(started, str) and started:
+                    return "drain", started
+                last_reason = f"capabilities worker_pid={w_pid!r} != launchd_pid={launchd_pid} (started_at={started!r})"
+            if time.monotonic() >= deadline:
+                return "abort", f"Active LaunchAgent PID {launchd_pid} did not align with capabilities.json ({last_reason})"
+            time.sleep(0.1)
+
+    # state == 'loaded' and launchd_pid is None (dead/crashed Worker): probe worker.lock non-blocking.
+    wlock = _open_flock_ex(bus_dir / "worker.lock", timeout=0.0)
+    if wlock is not None:
+        _close_flock(wlock)
+        return "skip", None
+    return "abort", "LaunchAgent reports no active PID, yet worker.lock is still held by a running process."
+
+
 def _run_restart(install_root: Path, bus_dir: Path, plist_path: Path) -> int:
     if not plist_path.is_file():
         _eprint(f"LaunchAgent plist not found: {plist_path}")
         return 1
 
-    state, _pid = _launchagent_state(plist_path)
+    state, launchd_pid = _launchagent_state(plist_path)
     caps = _read_capabilities(bus_dir)
     old_started_at = (caps or {}).get("worker_started_at")
     drain_set = False
 
     try:
-        if state == "loaded" and old_started_at:
-            drain_set = _set_maintenance_drain(bus_dir, str(old_started_at))
+        drain_action, drain_target = _resolve_live_drain_target(bus_dir, state, launchd_pid)
+        if drain_action == "abort":
+            _eprint(f"Refusing restart without confirmed drain alignment (fail-closed): {drain_target}")
+            return 1
+        if drain_action == "drain" and drain_target:
+            old_started_at = drain_target
+            drain_set = _set_maintenance_drain(bus_dir, drain_target)
             if not drain_set:
                 _eprint("Failed setting maintenance_drain flag before restart; aborting fail-closed.")
                 return 1
             _signal_wake(bus_dir)
-            if not _wait_for_drain(bus_dir, str(old_started_at), timeout=10.0):
+            if not _wait_for_drain(bus_dir, drain_target, timeout=10.0):
                 _eprint("Timed out waiting for Worker to drain active tasks before restart; aborting fail-closed.")
                 return 1
 
@@ -667,13 +742,18 @@ def _run_version_change(
                 _eprint(f"Refusing Phase 2->3 upgrade while {len(running_ids)} task(s) are running: {', '.join(running_ids)}")
                 return 1
         else:
-            if was_loaded and old_started_at:
-                drain_set = _set_maintenance_drain(bus_dir, str(old_started_at))
+            drain_action, drain_target = _resolve_live_drain_target(bus_dir, state, launchd_pid)
+            if drain_action == "abort":
+                _eprint(f"Refusing upgrade without confirmed drain alignment (fail-closed): {drain_target}")
+                return 1
+            if drain_action == "drain" and drain_target:
+                old_started_at = drain_target
+                drain_set = _set_maintenance_drain(bus_dir, drain_target)
                 if not drain_set:
                     _eprint("Failed setting maintenance_drain flag before upgrade; aborting fail-closed.")
                     return 1
                 _signal_wake(bus_dir)
-                if not _wait_for_drain(bus_dir, str(old_started_at), timeout=15.0):
+                if not _wait_for_drain(bus_dir, drain_target, timeout=15.0):
                     _eprint("Timed out waiting for Worker to drain active tasks; aborting without killing tasks.")
                     return 1
             _, committing_ids, pending_cleanup_ids = _db_query_status(bus_dir)
@@ -684,20 +764,12 @@ def _run_version_change(
                 )
                 return 1
 
-        # Step 3: Unload LaunchAgent (if loaded) and acquire exclusive dual locks.
+        # Step 3: Unload LaunchAgent (if loaded), install blockers (on first_switch), and acquire exclusive dual locks.
         if was_loaded:
             subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True, text=True, check=False)
 
         if first_switch:
             launcher_snapshot = _install_maintenance_blockers(bus_dir)
-            legacy_procs = _detect_legacy_venv_processes(install_root, {os.getpid()})
-            if legacy_procs:
-                _eprint(f"Detected lingering processes using {install_root}/.venv: {legacy_procs}")
-                _eprint("Close/disconnect all MCP clients and retry `./install.sh`.")
-                _restore_launcher_snapshot(bus_dir, launcher_snapshot)
-                if was_loaded:
-                    subprocess.run(["launchctl", "load", "-w", str(plist_path)], check=False)
-                return 1
 
         maint_lock_fd = _open_flock_ex(maint_lock_path, timeout=6.0)
         worker_lock_fd = _open_flock_ex(bus_dir / "worker.lock", timeout=6.0) if maint_lock_fd is not None else None
@@ -717,6 +789,33 @@ def _run_version_change(
             if was_loaded:
                 subprocess.run(["launchctl", "load", "-w", str(plist_path)], check=False)
             return 1
+
+        # On Phase 2->3 first switch, probe lingering .venv processes ONLY AFTER worker.lock is held.
+        if first_switch:
+            legacy_status, legacy_procs = _detect_legacy_venv_processes(install_root, {os.getpid()})
+            if legacy_status == "probe_failed":
+                _eprint(
+                    f"Refusing Phase 2->3 upgrade: failed probing lingering {install_root}/.venv processes via /bin/ps (fail-closed)."
+                )
+                _close_flock(worker_lock_fd)
+                _close_flock(maint_lock_fd)
+                worker_lock_fd = None
+                maint_lock_fd = None
+                _restore_launcher_snapshot(bus_dir, launcher_snapshot)
+                if was_loaded:
+                    subprocess.run(["launchctl", "load", "-w", str(plist_path)], check=False)
+                return 1
+            if legacy_status == "procs_found":
+                _eprint(f"Detected lingering processes using {install_root}/.venv: {legacy_procs}")
+                _eprint("Close/disconnect all MCP clients and retry `./install.sh`.")
+                _close_flock(worker_lock_fd)
+                _close_flock(maint_lock_fd)
+                worker_lock_fd = None
+                maint_lock_fd = None
+                _restore_launcher_snapshot(bus_dir, launcher_snapshot)
+                if was_loaded:
+                    subprocess.run(["launchctl", "load", "-w", str(plist_path)], check=False)
+                return 1
 
         # Double-check DB under exclusive locks before mutating anything.
         running_ids, committing_ids, pending_cleanup_ids = _db_query_status(bus_dir)

@@ -179,42 +179,90 @@ Worker 启动并获取单实例 `worker.lock` 后、进入主循环前执行一�
 ```python
 @dataclass(frozen=True)
 class SandboxWriteSpec:
-    subpaths: tuple[Path, ...] = ()   # 允许写入的最小子目录
-    literals: tuple[Path, ...] = ()   # 允许写入的精确文件（如 SQLite DB + wal/shm/journal）
+    subpaths: tuple[Path, ...] = ()       # 允许写入的最小子目录
+    literals: tuple[Path, ...] = ()       # 允许写入的精确文件（如 SQLite DB + wal/shm/journal）
+    deny_literals: tuple[Path, ...] = ()  # 位于 subpaths 之后的显式拒绝文件（如分桶 auth.json / config.toml）
+
+@dataclass(frozen=True)
+class SymlinkOp:
+    link_path: Path
+    target_path: Path
+    source_dev: int | None = None
+    source_ino: int | None = None
+
+@dataclass(frozen=True)
+class RunnerPreparationPlan:
+    prep_mkdir_dirs: tuple[Path, ...] = ()
+    prep_chmod_dirs: tuple[tuple[Path, int], ...] = ()
+    prep_lock_files: tuple[Path, ...] = ()
+    prep_write_files: tuple[Path, ...] = ()
+    prep_symlinks: tuple[SymlinkOp, ...] = ()
+    prep_stale_unlink_entries: tuple[Path, ...] = ()
+    sandbox_write_spec: SandboxWriteSpec = field(default_factory=SandboxWriteSpec)
+    sensitive_paths: tuple[Path, ...] = ()
+    child_env: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    bucket_path: Path | None = None
+    codex_source_dir: Path | None = None
 
 class StreamEventParser(Protocol):
-    def feed_line(self, line: str, *, stream: Literal["stdout", "stderr"]) -> StreamUpdate | None:
+    def feed_line(self, line: str, *, stream: Literal["stdout", "stderr"]) -> StreamUpdate:
         """增量解析单行输出，实时提取 live_activity、session_id、denied_actions、quota/error 信号。"""
 
-    def finalize(self, *, exit_code: int, aux_files: dict[str, Path]) -> ParsedRunResult:
+    def finalize(
+        self,
+        *,
+        exit_code: int | None,
+        aux_files: dict[str, Path],
+        prefer_error: bool = False,
+    ) -> ParsedRunResult:
         """汇总最终 summary、token_usage、session_id、denied_actions。"""
 
+@runtime_checkable
 class RunnerAdapter(Protocol):
     name: str
-    pool_type: Literal["shell", "agent"]
-
-    def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
-        """执行前参数与能力校验（不合法直接抛出 ValueError / IsolationError）。"""
+    pool_type: PoolType
 
     def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
         """探测 CLI 可用性、版本、支持的模型与特性（绝不抛未捕获异常）。"""
 
-    def sandbox_write_spec(self, env: dict[str, str], policy: ResolvedExecutionPolicy) -> SandboxWriteSpec:
-        """声明最小必要写入路径（严禁包含全局配置与认证文件）。"""
+    def create_stream_parser(self) -> StreamEventParser:
+        """为每次任务执行创建独立的增量流解析器，供 Worker 实时更新 live_activity 与空闲检测。"""
+
+    def classify_failure(
+        self,
+        *,
+        exit_code: int | None,
+        parsed: ParsedRunResult,
+        stderr_tail: str,
+    ) -> FailureClassification:
+        """统一分类失败原因（quota_exhausted / auth_error / startup_error / timeout / policy_denied / runtime_error）。"""
+
+    def sensitive_paths(self, env: Mapping[str, str]) -> tuple[Path, ...]:
+        """声明 Runner 自身控制面、状态与凭据敏感路径，纳入 ProtectedPaths 保护。"""
+
+    def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
+        """执行前参数与能力校验（不合法直接抛出 ValueError / IsolationError）。"""
+
+    def plan_preparation(
+        self,
+        task: TaskSpec,
+        policy: ResolvedExecutionPolicy,
+        task_tmp_dir: Path,
+        env: Mapping[str, str],
+    ) -> RunnerPreparationPlan:
+        """无副作用计算两阶段准备计划、最小 SandboxWriteSpec 与脱敏 child_env。"""
+
+    def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+        """按 plan 落地运行态目录与符号链接（桶锁内重验，fail-closed）。"""
 
     def build_command(
         self,
         task: TaskSpec,
         policy: ResolvedExecutionPolicy,
         task_tmp_dir: Path,
+        plan: RunnerPreparationPlan,
     ) -> BuiltCommand:
-        """映射为精确的 argv、env 与辅助输出文件路径。"""
-
-    def create_stream_parser(self) -> StreamEventParser:
-        """为每次任务执行创建独立的增量流解析器，供 Worker 实时更新 live_activity 与空闲检测。"""
-
-    def classify_failure(self, *, exit_code: int, parsed: ParsedRunResult, stderr_tail: str) -> FailureClassification:
-        """统一分类失败原因（quota_exhausted / auth_error / startup_error / timeout / policy_denied / runtime_error）。"""
+        """结合 plan 映射为精确的 argv、env_overrides 与辅助输出文件路径。"""
 ```
 
 #### 实测校准后的 CLI 参数映射表（解决 P1-7）
