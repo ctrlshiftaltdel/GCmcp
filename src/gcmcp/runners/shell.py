@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
-from typing import Literal
+from typing import Literal, Mapping
 
 from gcmcp import config
 from gcmcp.runners.base import (
@@ -16,6 +16,7 @@ from gcmcp.runners.base import (
     PoolType,
     ResolvedExecutionPolicy,
     RunnerCapabilities,
+    RunnerPreparationPlan,
     SandboxWriteSpec,
     StreamUpdate,
     TaskSpec,
@@ -363,19 +364,44 @@ class ShellRunner:
             error=None if self.allow_host_commands else "disabled_by_config",
         )
 
-    def sandbox_write_spec(
+    def sensitive_paths(self, env: Mapping[str, str]) -> tuple[Path, ...]:
+        del env
+        return ()
+
+    def plan_preparation(
         self,
-        env: dict[str, str],
+        task: TaskSpec,
         policy: ResolvedExecutionPolicy,
-    ) -> SandboxWriteSpec:
-        return SandboxWriteSpec()
+        task_tmp_dir: Path,
+        env: Mapping[str, str],
+    ) -> RunnerPreparationPlan:
+        del task
+        tmp_str = str(task_tmp_dir)
+        child_env: dict[str, str] = {
+            "TMPDIR": tmp_str,
+            "TEMP": tmp_str,
+            "TMP": tmp_str,
+            "GOTMPDIR": tmp_str,
+        }
+        if policy.effective_write_policy == "readonly" or policy.mutex_exempt:
+            child_env["GIT_OPTIONAL_LOCKS"] = "0"
+        return RunnerPreparationPlan(
+            sandbox_write_spec=SandboxWriteSpec(),
+            sensitive_paths=self.sensitive_paths(env),
+            child_env=child_env,
+        )
+
+    def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+        del plan
 
     def build_command(
         self,
         task: TaskSpec,
         policy: ResolvedExecutionPolicy,
         task_tmp_dir: Path,
+        plan: RunnerPreparationPlan,
     ) -> BuiltCommand:
+        del task_tmp_dir, plan
         if policy.mutex_exempt:
             # Execute verified read-only commands directly as argv without /bin/bash -lc
             # to eliminate any shell parsing/expansion divergence (P0-R2-1).

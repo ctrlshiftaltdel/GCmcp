@@ -19,6 +19,7 @@ from gcmcp.runners.base import (
     PoolType,
     ResolvedExecutionPolicy,
     RunnerCapabilities,
+    RunnerPreparationPlan,
     SandboxWriteSpec,
     StreamUpdate,
     TaskSpec,
@@ -38,10 +39,16 @@ class _MockAgentRunner:
     def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
         return RunnerCapabilities(name=self.name, available=True, version="1.0")
 
-    def sandbox_write_spec(self, env: dict[str, str], policy: ResolvedExecutionPolicy) -> SandboxWriteSpec:
-        return SandboxWriteSpec()
+    def sensitive_paths(self, env):
+        return ()
 
-    def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path) -> BuiltCommand:
+    def plan_preparation(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path, env) -> RunnerPreparationPlan:
+        return RunnerPreparationPlan(sandbox_write_spec=SandboxWriteSpec(), sensitive_paths=(), child_env=dict(env))
+
+    def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+        pass
+
+    def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path, plan: RunnerPreparationPlan) -> BuiltCommand:
         return BuiltCommand(argv=["/bin/bash", "-lc", task.prompt])
 
     def create_stream_parser(self):
@@ -321,10 +328,16 @@ def test_slow_capability_probe_does_not_block_heartbeat(tmp_path: Path) -> None:
             time.sleep(2.0)
             return RunnerCapabilities(name="slow", available=False, error="timeout")
 
-        def sandbox_write_spec(self, env: dict[str, str], policy: ResolvedExecutionPolicy) -> SandboxWriteSpec:
-            return SandboxWriteSpec()
+        def sensitive_paths(self, env):
+            return ()
 
-        def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path) -> BuiltCommand:
+        def plan_preparation(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path, env) -> RunnerPreparationPlan:
+            return RunnerPreparationPlan(sandbox_write_spec=SandboxWriteSpec(), sensitive_paths=(), child_env=dict(env))
+
+        def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+            pass
+
+        def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path, plan: RunnerPreparationPlan) -> BuiltCommand:
             return BuiltCommand(argv=["/bin/true"])
 
         def create_stream_parser(self):

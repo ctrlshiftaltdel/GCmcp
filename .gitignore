@@ -5,6 +5,8 @@ __pycache__/
 .temp/
 .DS_Store
 .gcmcp/
+.gcmcp-maintenance.lock
+.gcmcp-install-id
 wake
 *.egg-info/
 dist/

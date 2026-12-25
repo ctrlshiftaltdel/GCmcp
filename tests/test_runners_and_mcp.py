@@ -124,7 +124,8 @@ def test_shell_readonly_allowlist_and_p0_1_bypasses(tmp_path: Path) -> None:
         read_only=True,
         read_only_downgraded=False,
     )
-    built_ro = runner.build_command(t_ro, policy_exempt, tmp_path)
+    plan_ro = runner.plan_preparation(t_ro, policy_exempt, tmp_path, {})
+    built_ro = runner.build_command(t_ro, policy_exempt, tmp_path, plan_ro)
     assert built_ro.argv == ["git", "status"], f"Expected direct argv without bash -lc, got {built_ro.argv!r}"
 
     t_rw = TaskSpec(
@@ -136,7 +137,8 @@ def test_shell_readonly_allowlist_and_p0_1_bypasses(tmp_path: Path) -> None:
         mode="workspace",
     )
     policy_rw = isolation.resolve_execution_policy(t_rw, iso_cfg)
-    built_rw = runner.build_command(t_rw, policy_rw, tmp_path)
+    plan_rw = runner.plan_preparation(t_rw, policy_rw, tmp_path, {})
+    built_rw = runner.build_command(t_rw, policy_rw, tmp_path, plan_rw)
     assert built_rw.argv[1:3] == ["-lc", "echo hi"]
 
 
@@ -234,6 +236,7 @@ def test_shell_stream_parser_ssh_controlmaster_hint(tmp_path: Path, monkeypatch)
     bus = tmp_path / "bus"
     proj = tmp_path / "proj"
     proj.mkdir()
+    (proj / ".git").mkdir()
     monkeypatch.setenv("GCMCP_BUS_DIR", str(bus))
     db.init_db(bus)
     import os
@@ -347,7 +350,8 @@ def test_agy_runner_command_contract_no_nested_sandbox_and_stream_parser(tmp_pat
     )
     p_ws = isolation.resolve_execution_policy(t_ws, iso_cfg)
     runner.validate_task(t_ws, p_ws)
-    built_ws = runner.build_command(t_ws, p_ws, task_tmp)
+    plan_ws = runner.plan_preparation(t_ws, p_ws, task_tmp, {})
+    built_ws = runner.build_command(t_ws, p_ws, task_tmp, plan_ws)
     assert "--sandbox" not in built_ws.argv
     assert "--dangerously-skip-permissions" not in built_ws.argv
 
@@ -367,7 +371,8 @@ def test_agy_runner_command_contract_no_nested_sandbox_and_stream_parser(tmp_pat
     )
     policy = isolation.resolve_execution_policy(task, iso_cfg)
     runner.validate_task(task, policy)
-    built = runner.build_command(task, policy, task_tmp)
+    plan = runner.plan_preparation(task, policy, task_tmp, {})
+    built = runner.build_command(task, policy, task_tmp, plan)
     assert "--mode" in built.argv and built.argv[built.argv.index("--mode") + 1] == "auto"
     assert "--effort" in built.argv and built.argv[built.argv.index("--effort") + 1] == "xhigh"
     assert "--resume" in built.argv and built.argv[built.argv.index("--resume") + 1] == "conv-123"

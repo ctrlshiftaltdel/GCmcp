@@ -1,4 +1,4 @@
-"""macOS OS-level write isolation (Seatbelt) and single authoritative execution policy resolver."""
+"""macOS OS-level write isolation (5-stage Seatbelt SBPL), ProtectedPaths closure, and authoritative policy resolver."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import stat
 import sys
-from typing import Any
+from typing import Any, Iterable, Mapping
 
 from gcmcp import config as cfg_mod, db
 from gcmcp.runners.base import (
@@ -98,19 +98,276 @@ def is_overly_broad_root(path: str | Path) -> bool:
     return resolved in _broad_forbidden_roots()
 
 
+def _is_within_key(target_key: str, root_key: str) -> bool:
+    tk = target_key.rstrip("/") or "/"
+    rk = root_key.rstrip("/") or "/"
+    if rk == "/":
+        return True
+    return tk == rk or tk.startswith(rk + "/")
+
+
 def _is_within_root(target: Path, root: Path) -> bool:
     try:
-        t = Path(cfg_mod.path_comparison_key(target))
-        r = Path(cfg_mod.path_comparison_key(root))
+        tk = cfg_mod.path_comparison_key(target)
+        rk = cfg_mod.path_comparison_key(root)
     except (OSError, RuntimeError):
         return False
-    return t == r or r in t.parents
+    return _is_within_key(tk, rk)
 
 
 def _sbpl_escape(path: str) -> str:
     if "\x00" in path or "\n" in path or "\r" in path:
         raise IsolationError(f"Path contains unsafe control character for SBPL policy: {path!r}")
     return path.replace("\\", "\\\\").replace('"', '\\"')
+
+
+@dataclass(frozen=True)
+class ProtectedPaths:
+    """Immutable control-plane execution closure frozen once at Worker startup."""
+
+    install_root: Path
+    bus_and_runner_roots: tuple[Path, ...]
+    bus_and_runner_root_keys: tuple[str, ...]
+    protected_runtime_subtrees: tuple[Path, ...]
+    protected_runtime_subtree_keys: tuple[str, ...]
+    protected_exact_files: tuple[Path, ...]
+    protected_exact_file_keys: tuple[str, ...]
+    source_credential_files: tuple[Path, ...]
+    source_credential_file_keys: tuple[str, ...]
+    runner_binary_paths: tuple[Path, ...]
+
+    def overlaps_bus_and_runner_roots_key(self, target_key: str) -> bool:
+        return any(cfg_mod.paths_overlap_keys(target_key, rk) for rk in self.bus_and_runner_root_keys)
+
+    def is_protected_for_file_key(self, target_key: str) -> tuple[bool, str | None]:
+        for rk in self.bus_and_runner_root_keys:
+            if cfg_mod.paths_overlap_keys(target_key, rk):
+                return True, f"Path overlaps protected bus/runner root ({rk})"
+        for sk in self.protected_runtime_subtree_keys:
+            if cfg_mod.paths_overlap_keys(target_key, sk):
+                return True, f"Path overlaps protected runtime subtree ({sk})"
+        for fk in self.protected_exact_file_keys:
+            if cfg_mod.paths_overlap_keys(target_key, fk):
+                return True, f"Path overlaps protected control-plane file ({fk})"
+        for ck in self.source_credential_file_keys:
+            if cfg_mod.paths_overlap_keys(target_key, ck):
+                return True, f"Path overlaps protected credential file ({ck})"
+        return False, None
+
+
+def _dedup_paths_and_keys(paths: Iterable[Path]) -> tuple[tuple[Path, ...], tuple[str, ...]]:
+    out_paths: list[Path] = []
+    out_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for p in paths:
+        try:
+            canon = cfg_mod.canonicalize_path(p)
+            key = cfg_mod.path_comparison_key(canon)
+        except (OSError, RuntimeError):
+            continue
+        if key not in seen_keys:
+            seen_keys.add(key)
+            out_paths.append(canon)
+            out_keys.append(key)
+    return tuple(out_paths), tuple(out_keys)
+
+
+def _audit_sys_path_and_pth(
+    install_root: Path,
+    allowed_roots: tuple[str, ...],
+) -> list[Path]:
+    """Audit sys.path and .pth files in .venv for any runtime import dirs inside install_root or allowed_roots."""
+    discovered: list[Path] = []
+    scope_roots: list[str] = []
+    try:
+        scope_roots.append(cfg_mod.path_comparison_key(install_root))
+    except (OSError, RuntimeError):
+        pass
+    for r in allowed_roots:
+        try:
+            if not is_overly_broad_root(r):
+                scope_roots.append(cfg_mod.path_comparison_key(r))
+        except (OSError, RuntimeError):
+            continue
+
+    def _in_scope(p: Path) -> bool:
+        try:
+            canon = cfg_mod.canonicalize_path(p)
+            if is_overly_broad_root(canon):
+                return False
+            pk = cfg_mod.path_comparison_key(canon)
+        except (OSError, RuntimeError):
+            return False
+        for sr in scope_roots:
+            if _is_within_key(pk, sr):
+                # Do not protect the entire allowed_root itself, only subdirectories inside it.
+                if pk != sr or sr == scope_roots[0]:
+                    return True
+        return False
+
+    for entry in sys.path:
+        if not entry:
+            continue
+        p = Path(entry)
+        if _in_scope(p):
+            discovered.append(p)
+
+    venv_lib = install_root / ".venv" / "lib"
+    if venv_lib.is_dir() and not venv_lib.is_symlink():
+        try:
+            for pth_file in venv_lib.glob("python*/site-packages/*.pth"):
+                if pth_file.is_symlink() or not pth_file.is_file():
+                    continue
+                try:
+                    for line in pth_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        stripped = line.strip()
+                        if not stripped or stripped.startswith("#") or stripped.startswith("import "):
+                            continue
+                        cand = Path(stripped)
+                        if not cand.is_absolute():
+                            cand = (pth_file.parent / cand).resolve()
+                        if _in_scope(cand):
+                            discovered.append(cand)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    return discovered
+
+
+def _collect_runner_binaries(
+    runners: Mapping[str, Any] | Iterable[Any] | None,
+    env: Mapping[str, str],
+) -> tuple[Path, ...]:
+    raw_bins: list[str] = []
+    runner_objs: list[Any] = []
+    if isinstance(runners, Mapping):
+        runner_objs = list(runners.values())
+    elif runners is not None:
+        runner_objs = list(runners)
+    for r in runner_objs:
+        for attr in ("agy_bin", "codex_bin"):
+            val = getattr(r, attr, None)
+            if isinstance(val, str) and val.strip():
+                raw_bins.append(val.strip())
+    for env_key in ("GCMCP_AGY_BIN", "AGY_BIN", "GCMCP_CODEX_BIN", "CODEX_BIN"):
+        val = env.get(env_key)
+        if val and val.strip():
+            raw_bins.append(val.strip())
+
+    paths: list[Path] = []
+    seen: set[str] = set()
+    for raw in raw_bins:
+        expanded = os.path.expanduser(raw)
+        resolved_str = expanded if os.path.isabs(expanded) else shutil.which(expanded)
+        if not resolved_str:
+            continue
+        for cand_str in (resolved_str, os.path.realpath(resolved_str)):
+            if cand_str and cand_str not in seen:
+                seen.add(cand_str)
+                paths.append(Path(cand_str))
+    return tuple(paths)
+
+
+def build_protected_paths(
+    *,
+    bus_dir: str | Path | None = None,
+    runners: Mapping[str, Any] | Iterable[Any] | None = None,
+    env: Mapping[str, str] | None = None,
+    install_root: Path | None = None,
+    allowed_project_roots: tuple[str, ...] = (),
+) -> ProtectedPaths:
+    """Build the immutable control-plane protection closure covering existing and not-yet-created paths."""
+    active_env = os.environ if env is None else env
+    resolved_bus = cfg_mod.canonicalize_path(cfg_mod.get_bus_dir(bus_dir))
+    default_bus = cfg_mod.canonicalize_path(cfg_mod.DEFAULT_BUS_DIR)
+    inst_root = cfg_mod.canonicalize_path(install_root or cfg_mod.get_install_root())
+    home = cfg_mod.canonicalize_path(Path.home())
+
+    # 1. bus_and_runner_roots
+    bus_runner_raw: list[Path] = [resolved_bus, default_bus]
+    runner_objs: list[Any] = []
+    if isinstance(runners, Mapping):
+        runner_objs = list(runners.values())
+    elif runners is not None:
+        runner_objs = list(runners)
+
+    if runner_objs:
+        for r in runner_objs:
+            fn = getattr(r, "sensitive_paths", None)
+            if callable(fn):
+                for sp in fn(active_env):
+                    bus_runner_raw.append(Path(sp))
+    else:
+        bus_runner_raw.extend(
+            [
+                home / ".gemini" / "antigravity-cli",
+                home / ".codex",
+                Path(os.path.expanduser(active_env.get("GCMCP_CODEX_HOME") or str(home / ".cache" / "gcmcp" / "codex-home"))),
+            ]
+        )
+    bus_runner_paths, bus_runner_keys = _dedup_paths_and_keys(bus_runner_raw)
+
+    # 2. protected_runtime_subtrees
+    runtime_subtrees_raw: list[Path] = [
+        inst_root / "src",
+        inst_root / ".venv",
+        inst_root / "scripts",
+        inst_root / ".git",
+    ]
+    runtime_subtrees_raw.extend(_audit_sys_path_and_pth(inst_root, allowed_project_roots))
+    runtime_paths, runtime_keys = _dedup_paths_and_keys(runtime_subtrees_raw)
+
+    # 3. protected_exact_files
+    exact_files_raw: list[Path] = [
+        inst_root / "pyproject.toml",
+        inst_root / "uv.lock",
+        inst_root / "install.sh",
+        inst_root / ".gcmcp-install-id",
+        inst_root / ".gcmcp-maintenance.lock",
+        inst_root / ".gcmcp-maint-coord.lock",
+        resolved_bus / "bin" / "gcmcp",
+        resolved_bus / "bin" / "gcmcp-worker",
+        resolved_bus / "bin" / "gcmcp-mcp",
+        resolved_bus / "scripts" / "wait_pr_ci.sh",
+        home / ".local" / "bin" / "gcmcp",
+        home / ".local" / "bin" / "gcmcp-worker",
+        home / ".local" / "bin" / "gcmcp-mcp",
+        home / "Library" / "LaunchAgents" / f"{cfg_mod.PLIST_LABEL}.plist",
+    ]
+    exact_paths, exact_keys = _dedup_paths_and_keys(exact_files_raw)
+
+    # 4. source_credential_files
+    cred_files_raw: list[Path] = [
+        home / ".codex" / "auth.json",
+        home / ".codex" / "config.toml",
+        home / ".gemini" / "antigravity-cli" / "settings.json",
+    ]
+    for r in runner_objs:
+        codex_src = getattr(r, "codex_source_dir", None)
+        if isinstance(codex_src, Path):
+            cred_files_raw.append(codex_src / "auth.json")
+            cred_files_raw.append(codex_src / "config.toml")
+        agy_root = getattr(r, "agy_state_root", None)
+        if isinstance(agy_root, Path):
+            cred_files_raw.append(agy_root / "settings.json")
+    cred_paths, cred_keys = _dedup_paths_and_keys(cred_files_raw)
+
+    # 5. runner binaries
+    runner_bins = _collect_runner_binaries(runners, active_env)
+
+    return ProtectedPaths(
+        install_root=inst_root,
+        bus_and_runner_roots=bus_runner_paths,
+        bus_and_runner_root_keys=bus_runner_keys,
+        protected_runtime_subtrees=runtime_paths,
+        protected_runtime_subtree_keys=runtime_keys,
+        protected_exact_files=exact_paths,
+        protected_exact_file_keys=exact_keys,
+        source_credential_files=cred_paths,
+        source_credential_file_keys=cred_keys,
+        runner_binary_paths=runner_bins,
+    )
 
 
 @dataclass(frozen=True)
@@ -249,6 +506,119 @@ def validate_config(config: IsolationConfig) -> None:
             raise IsolationError(f"Refusing overly broad authorized root in GCMCP_HOST_ALLOWED_ROOTS: {root_entry}")
 
 
+def validate_file_roots(
+    config: IsolationConfig,
+    protected: ProtectedPaths,
+) -> dict[str, Any]:
+    """Non-fatal validation of file_tools authorization roots and Runner binary closure.
+
+    Returns a capability summary dict (`read_enabled`, `patch_enabled`, `disabled_reason`, ...).
+    """
+    max_pol = config.effective_max_policy()
+    disabled_reason: str | None = None
+
+    try:
+        validate_config(config)
+    except IsolationError as exc:
+        disabled_reason = str(exc)
+
+    allowed_root_keys: list[str] = []
+    if disabled_reason is None:
+        if not config.allowed_project_roots:
+            disabled_reason = "GCMCP_ALLOWED_PROJECT_ROOTS is empty; file_tools disabled"
+        else:
+            for root_entry in config.allowed_project_roots:
+                try:
+                    cfg_mod.validate_lexical_path(root_entry)
+                except ValueError as exc:
+                    disabled_reason = f"Invalid allowed root {root_entry!r}: {exc}"
+                    break
+                if is_overly_broad_root(root_entry):
+                    disabled_reason = f"Overly broad allowed root: {root_entry}"
+                    break
+                try:
+                    rk = cfg_mod.path_comparison_key(root_entry)
+                except (OSError, RuntimeError) as exc:
+                    disabled_reason = f"Unable to canonicalize allowed root {root_entry!r}: {exc}"
+                    break
+                if protected.overlaps_bus_and_runner_roots_key(rk):
+                    disabled_reason = f"Allowed root {root_entry} overlaps protected bus/runner state root"
+                    break
+                for sk in protected.protected_runtime_subtree_keys:
+                    if _is_within_key(rk, sk):
+                        disabled_reason = f"Allowed root {root_entry} lies inside protected runtime subtree {sk}"
+                        break
+                if disabled_reason is not None:
+                    break
+                for fk in protected.protected_exact_file_keys:
+                    if _is_within_key(rk, fk):
+                        disabled_reason = f"Allowed root {root_entry} matches protected control-plane file {fk}"
+                        break
+                if disabled_reason is not None:
+                    break
+                allowed_root_keys.append(rk)
+
+    if disabled_reason is None and allowed_root_keys:
+        for bin_path in protected.runner_binary_paths:
+            try:
+                bk = cfg_mod.path_comparison_key(bin_path)
+            except (OSError, RuntimeError):
+                continue
+            for rk in allowed_root_keys:
+                if _is_within_key(bk, rk):
+                    disabled_reason = (
+                        f"Configured runner binary ({bin_path}) resolves inside allowed project root ({rk}); "
+                        "file_tools disabled to protect runner interpreter closure"
+                    )
+                    break
+            if disabled_reason is not None:
+                break
+
+    if disabled_reason is not None:
+        return {
+            "enabled": False,
+            "read_enabled": False,
+            "patch_enabled": False,
+            "disabled_reason": disabled_reason,
+            "allowed_roots_count": len(config.allowed_project_roots),
+            "max_policy": max_pol,
+        }
+
+    max_rank = POLICY_RANK.get(max_pol, -1)
+    read_ok = POLICY_RANK["readonly"] <= max_rank
+    patch_ok = POLICY_RANK["workspace"] <= max_rank
+    return {
+        "enabled": read_ok,
+        "read_enabled": read_ok,
+        "patch_enabled": patch_ok,
+        "disabled_reason": None,
+        "allowed_roots_count": len(config.allowed_project_roots),
+        "max_policy": max_pol,
+    }
+
+
+def resolve_file_execution_policy(
+    op: str,
+    dry_run: bool,
+    config: IsolationConfig,
+    protected: ProtectedPaths,
+) -> WritePolicy:
+    """Authoritative policy check for controlled file tools (never escalates to 'host')."""
+    if op not in ("read", "patch"):
+        raise IsolationError(f"Unsupported file operation: {op!r}")
+    caps = validate_file_roots(config, protected)
+    if not caps["enabled"]:
+        raise IsolationError(f"file_tools disabled: {caps['disabled_reason']}")
+    required: WritePolicy = "readonly" if (op == "read" or dry_run) else "workspace"
+    max_pol = config.effective_max_policy()
+    if POLICY_RANK[required] > POLICY_RANK[max_pol]:
+        raise IsolationError(
+            f"File operation {op!r} (dry_run={dry_run}) requires policy {required!r}, "
+            f"exceeding Worker max_policy {max_pol!r}"
+        )
+    return required
+
+
 def validate_policy_combination(
     mode: str,
     effective_write_policy: str,
@@ -278,20 +648,10 @@ def validate_policy_combination(
 def resolve_execution_policy(
     task: TaskSpec,
     config: IsolationConfig,
+    *,
+    protected: ProtectedPaths | None = None,
 ) -> ResolvedExecutionPolicy:
-    """Single authoritative policy decision function (P0-2 fail-closed).
-
-    Enforces:
-    - mode='read_only' MUST map to effective_write_policy='readonly'; conflicts with workspace/host
-      or approval_mode='auto' fail closed.
-    - Verified read-only shell mutex-exempt tasks MUST re-verify against the allowlist on Worker
-      and enforce OS 'readonly' policy.
-    - mode='full' ALWAYS requires explicit host authorization (allow_host_policy=True) and cannot
-      bypass host authorization via write_policy='workspace'.
-    - effective_write_policy='host' ALWAYS requires allow_host_policy=True AND non-empty
-      host_allowed_roots matching project_root (fail-closed).
-    - approval_mode='auto' is gated by config.allow_auto_approval (default False) and disallowed in read_only.
-    """
+    """Single authoritative policy decision function (fail-closed)."""
     validate_config(config)
 
     canonical_root = cfg_mod.canonicalize_path(task.project_root)
@@ -321,7 +681,6 @@ def resolve_execution_policy(
     if requested_wp and requested_wp not in VALID_WRITE_POLICIES:
         raise IsolationError(f"Unsupported write_policy {requested_wp!r}; must be one of {VALID_WRITE_POLICIES}")
 
-    # Mutex exemption: ONLY verified read-only shell tasks (not downgraded), re-verified authoritatively on Worker.
     mutex_exempt = task.runner == "shell" and task.read_only and not task.read_only_downgraded
     if mutex_exempt:
         ok_ro, ro_reason = verify_readonly_shell_command(task.prompt)
@@ -330,7 +689,6 @@ def resolve_execution_policy(
                 f"Worker authoritative read-only verification failed for mutex-exempt shell task: {ro_reason}"
             )
 
-    # Resolve conflicts between mode, mutex_exempt, and requested write_policy.
     if mode == "read_only":
         if requested_wp in ("workspace", "host"):
             raise IsolationError(
@@ -354,7 +712,6 @@ def resolve_execution_policy(
             )
         effective_wp = "host"
     else:
-        # mode == "workspace"
         if requested_wp == "host":
             raise IsolationError("Policy conflict: write_policy='host' requires mode='full'")
         if not requested_wp and config.default_policy == "host":
@@ -373,6 +730,17 @@ def resolve_execution_policy(
         raise IsolationError(
             f"Refusing overly broad project root for policy {effective_wp!r}: {canonical_root}"
         )
+
+    if effective_wp in ("readonly", "workspace"):
+        eff_protected = protected or build_protected_paths(
+            bus_dir=cfg_mod.get_bus_dir(),
+            allowed_project_roots=config.allowed_project_roots,
+        )
+        root_key = cfg_mod.path_comparison_key(canonical_root)
+        if eff_protected.overlaps_bus_and_runner_roots_key(root_key):
+            raise IsolationError(
+                f"Refusing project root {canonical_root} overlapping protected bus/runner state roots"
+            )
 
     if config.allowed_project_roots:
         if not any(_is_within_root(canonical_root, Path(r)) for r in config.allowed_project_roots):
@@ -520,10 +888,6 @@ def assert_no_symlink_components(path: Path, *, anchor: Path | None = None) -> N
             base = home_real
             rel = raw.relative_to(home_real)
         else:
-            # For paths outside HOME (e.g. pytest tmp_path under /private/var/...), start from the
-            # deepest existing realpath ancestor? No: check raw's own tail components above /private or /var.
-            # On macOS, /var -> /private/var and /tmp -> /private/tmp are standard OS symlinks;
-            # resolve only the OS prefix (/var, /tmp) if present, then check all remaining components.
             parts = raw.parts
             if len(parts) >= 2 and parts[0] == "/" and parts[1] in ("var", "tmp", "etc"):
                 base = Path("/private") / parts[1]
@@ -545,7 +909,6 @@ def ensure_safe_runner_state_dir(path: Path) -> None:
     """Validate all components for symlinks BEFORE safely creating any missing directory."""
     assert_no_symlink_components(path)
     raw = Path(os.path.expanduser(str(path)))
-    # Create missing components one by one, re-checking no symlinks at each step.
     home_raw = Path.home()
     home_real = Path(os.path.realpath(str(home_raw)))
     if raw == home_raw or home_raw in raw.parents:
@@ -601,8 +964,16 @@ def build_sbpl_profile(
     runner_write_spec: SandboxWriteSpec | None = None,
     writable_cache_dirs: tuple[str | Path, ...] = (),
     extra_deny_dirs: tuple[str | Path, ...] = (),
+    protected: ProtectedPaths | None = None,
 ) -> str:
-    """Generate a least-privilege macOS Seatbelt SBPL profile."""
+    """Generate a least-privilege 5-stage macOS Seatbelt SBPL profile (last-match-wins).
+
+    Stage 1: Base default deny + device node allows.
+    Stage 2: Project workspace allow (only when policy == 'workspace').
+    Stage 3: Bus & runner state roots deny (AFTER project_root).
+    Stage 4: Minimal task-level legal write exceptions (task_tmp, runner_write_spec, cache) with dual assertions.
+    Stage 5: Layer 3 unconditional final control-plane & credential denies (MUST be last, no project_root exemption).
+    """
     if policy not in ("readonly", "workspace"):
         raise IsolationError(f"SBPL profile only applies to restricted policies, got: {policy!r}")
 
@@ -611,13 +982,14 @@ def build_sbpl_profile(
     real_bus = os.path.realpath(str(bus_dir))
     real_bus_path = Path(real_bus)
 
-    lines: list[str] = [
-        "(version 1)",
-        "(allow default)",
-        "(deny file-write*)",
-        '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper"))',
-    ]
+    eff_protected = protected or build_protected_paths(bus_dir=real_bus_path)
+    project_key = cfg_mod.path_comparison_key(real_project)
+    if eff_protected.overlaps_bus_and_runner_roots_key(project_key):
+        raise IsolationError(
+            f"Refusing SBPL compilation: project_root ({real_project}) overlaps protected bus/runner state roots"
+        )
 
+    # Validate writable cache dirs before emitting rules.
     validated_cache_dirs: list[str] = []
     if policy == "workspace" and writable_cache_dirs:
         bus_cache_base = real_bus_path / "cache"
@@ -641,41 +1013,126 @@ def build_sbpl_profile(
                 )
             validated_cache_dirs.append(real_cache)
 
-    if policy == "workspace":
-        lines.append(f'(allow file-write* (subpath "{_sbpl_escape(real_project)}"))')
-        for real_cache in validated_cache_dirs:
-            lines.append(f'(allow file-write* (subpath "{_sbpl_escape(real_cache)}"))')
+    # Collect Layer 3 deny targets (subpaths and literals) BEFORE Stage 4 dual assertions.
+    layer3_subpaths: list[str] = []
+    layer3_literals: list[str] = []
+    layer3_keys: list[str] = []
 
+    def _add_layer3_subpath(p: str | Path) -> None:
+        canon = str(cfg_mod.canonicalize_path(p))
+        k = cfg_mod.path_comparison_key(canon)
+        if canon not in layer3_subpaths:
+            layer3_subpaths.append(canon)
+        if k not in layer3_keys:
+            layer3_keys.append(k)
+
+    def _add_layer3_literal(p: str | Path) -> None:
+        raw_p = Path(os.path.expanduser(str(p)))
+        # Preserve the exact entry path (without dereferencing a final symlink) so
+        # Seatbelt denies unlink/rename of symlinks like ~/.local/bin/gcmcp or bucket/auth.json.
+        if raw_p.name:
+            parent_canon = cfg_mod.canonicalize_path(raw_p.parent)
+            entry_str = os.path.join(str(parent_canon), raw_p.name)
+            parent_key = cfg_mod.path_comparison_key(parent_canon)
+            cs = cfg_mod.detect_path_case_sensitivity(parent_canon)
+            if cs is None:
+                raise IsolationError(f"Unable to determine case sensitivity for {parent_canon}")
+            entry_name = raw_p.name if cs else raw_p.name.lower()
+            entry_key = f"{parent_key.rstrip('/')}/{entry_name}"
+            if entry_str not in layer3_literals:
+                layer3_literals.append(entry_str)
+            if entry_key not in layer3_keys:
+                layer3_keys.append(entry_key)
+        # Also deny the canonicalized target if it resolves elsewhere (e.g. symlink target).
+        canon = str(cfg_mod.canonicalize_path(raw_p))
+        k = cfg_mod.path_comparison_key(canon)
+        if canon not in layer3_literals:
+            layer3_literals.append(canon)
+        if k not in layer3_keys:
+            layer3_keys.append(k)
+
+    for sp in eff_protected.protected_runtime_subtrees:
+        _add_layer3_subpath(sp)
+    for lit in eff_protected.protected_exact_files:
+        _add_layer3_literal(lit)
+    for cred in eff_protected.source_credential_files:
+        _add_layer3_literal(cred)
+    for deny_dir in extra_deny_dirs:
+        _add_layer3_subpath(deny_dir)
     if runner_write_spec is not None:
-        for sp in runner_write_spec.subpaths:
-            safe_sp = _validate_runner_state_path(sp, real_bus_path, is_literal=False)
-            lines.append(f'(allow file-write* (subpath "{_sbpl_escape(safe_sp)}"))')
-        for lit in runner_write_spec.literals:
-            safe_lit = _validate_runner_state_path(lit, real_bus_path, is_literal=True)
-            lines.append(f'(allow file-write* (literal "{_sbpl_escape(safe_lit)}"))')
         for dlit in runner_write_spec.deny_literals:
             raw_dlit = Path(os.path.expanduser(str(dlit)))
             if not raw_dlit.is_absolute() or ".." in raw_dlit.parts or not raw_dlit.name:
                 raise IsolationError(f"Invalid runner deny_literal path: {dlit}")
             safe_parent = _validate_runner_state_path(raw_dlit.parent, real_bus_path, is_literal=False)
             deny_entry = os.path.join(safe_parent, raw_dlit.name)
-            lines.append(f'(deny file-write* (literal "{_sbpl_escape(deny_entry)}"))')
+            _add_layer3_literal(deny_entry)
 
-    # Protect Worker control plane unconditionally.
-    lines.append(f'(deny file-write* (subpath "{_sbpl_escape(real_bus)}"))')
+    # Collect Stage 4 task-level minimal write exceptions.
+    stage4_entries: list[tuple[str, str]] = []  # ("subpath" | "literal", path_str)
+    if runner_write_spec is not None:
+        for sp in runner_write_spec.subpaths:
+            safe_sp = _validate_runner_state_path(sp, real_bus_path, is_literal=False)
+            stage4_entries.append(("subpath", safe_sp))
+        for lit in runner_write_spec.literals:
+            safe_lit = _validate_runner_state_path(lit, real_bus_path, is_literal=True)
+            stage4_entries.append(("literal", safe_lit))
+    for real_cache in validated_cache_dirs:
+        stage4_entries.append(("subpath", real_cache))
+    stage4_entries.append(("subpath", real_task_tmp))
 
-    for deny_dir in extra_deny_dirs:
-        real_deny = os.path.realpath(str(deny_dir))
-        if real_deny != real_project and not _is_within_root(Path(real_project), Path(real_deny)):
-            lines.append(f'(deny file-write* (subpath "{_sbpl_escape(real_deny)}"))')
+    # Stage 4 Dual Assertions:
+    # (a) No exception path may equal any root in bus_and_runner_roots.
+    # (b) No exception path may equal or sit underneath any Layer 3 deny path.
+    #     (Conversely, a Layer 3 deny nested INSIDE a Stage 4 exception or project_root IS allowed.)
+    bus_runner_root_key_set = set(eff_protected.bus_and_runner_root_keys)
+    for _kind, exc_path in stage4_entries:
+        exc_key = cfg_mod.path_comparison_key(exc_path)
+        if exc_key in bus_runner_root_key_set:
+            raise IsolationError(
+                f"Refusing SBPL exception equal to protected bus/runner root: {exc_path}"
+            )
+        for l3_key in layer3_keys:
+            if _is_within_key(exc_key, l3_key):
+                raise IsolationError(
+                    f"Refusing SBPL exception ({exc_path}) inside Layer 3 protected path ({l3_key})"
+                )
 
+    # --- Emit 5-Stage SBPL ---
+    lines: list[str] = [
+        "(version 1)",
+        "(allow default)",
+        "; Stage 1: Base deny",
+        "(deny file-write*)",
+        '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper"))',
+    ]
+
+    # Stage 2: Project workspace write (workspace policy only)
     if policy == "workspace":
-        for real_cache in validated_cache_dirs:
-            if _is_within_root(Path(real_cache), real_bus_path) and real_cache != real_bus:
-                lines.append(f'(allow file-write* (subpath "{_sbpl_escape(real_cache)}"))')
+        lines.append("; Stage 2: Project workspace write")
+        lines.append(f'(allow file-write* (subpath "{_sbpl_escape(real_project)}"))')
 
-    # Private per-task temp directory is always writable in both readonly and workspace.
-    lines.append(f'(allow file-write* (subpath "{_sbpl_escape(real_task_tmp)}"))')
+    # Stage 3: Bus and runner state roots deny (AFTER project_root)
+    lines.append("; Stage 3: Bus and runner state roots deny")
+    emitted_stage3: set[str] = set()
+    for br_root in eff_protected.bus_and_runner_roots:
+        s = str(br_root)
+        if s not in emitted_stage3:
+            emitted_stage3.add(s)
+            lines.append(f'(deny file-write* (subpath "{_sbpl_escape(s)}"))')
+
+    # Stage 4: Task-level minimal legal write exceptions
+    lines.append("; Stage 4: Task-level minimal write exceptions")
+    for kind, exc_path in stage4_entries:
+        lines.append(f'(allow file-write* ({kind} "{_sbpl_escape(exc_path)}"))')
+
+    # Stage 5: Layer 3 unconditional final control-plane and credential denies
+    lines.append("; Stage 5: Layer 3 unconditional control-plane and credential denies")
+    for sp in layer3_subpaths:
+        lines.append(f'(deny file-write* (subpath "{_sbpl_escape(sp)}"))')
+    for lit in layer3_literals:
+        lines.append(f'(deny file-write* (literal "{_sbpl_escape(lit)}"))')
+
     return "\n".join(lines)
 
 
@@ -690,6 +1147,7 @@ def wrap_command_with_isolation(
     runner_write_spec: SandboxWriteSpec | None = None,
     writable_cache_dirs: tuple[str | Path, ...] = (),
     extra_deny_dirs: tuple[str | Path, ...] = (),
+    protected: ProtectedPaths | None = None,
 ) -> tuple[list[str], str | None]:
     if policy == "host":
         return list(cmd), None
@@ -703,6 +1161,7 @@ def wrap_command_with_isolation(
         runner_write_spec=runner_write_spec,
         writable_cache_dirs=writable_cache_dirs,
         extra_deny_dirs=extra_deny_dirs,
+        protected=protected,
     )
     return [str(sandbox_bin), "-p", profile, *cmd], profile
 

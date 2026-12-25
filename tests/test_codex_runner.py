@@ -116,9 +116,18 @@ def test_codex_bucket_isolation_domain_split_and_overlap_rejection(tmp_path: Pat
 
     tmp_dir = root / "tmp_run"
     tmp_dir.mkdir()
-    built_a_ro = runner.build_command(t_a_ro, p_a_ro, tmp_dir)
-    built_b_ro = runner.build_command(t_b_ro, p_b_ro, tmp_dir)
-    built_a_host = runner.build_command(t_a_host, p_a_host, tmp_dir)
+    base_env = dict(os.environ)
+    plan_a_ro = runner.plan_preparation(t_a_ro, p_a_ro, tmp_dir, base_env)
+    runner.prepare_runtime_state(plan_a_ro)
+    built_a_ro = runner.build_command(t_a_ro, p_a_ro, tmp_dir, plan_a_ro)
+
+    plan_b_ro = runner.plan_preparation(t_b_ro, p_b_ro, tmp_dir, base_env)
+    runner.prepare_runtime_state(plan_b_ro)
+    built_b_ro = runner.build_command(t_b_ro, p_b_ro, tmp_dir, plan_b_ro)
+
+    plan_a_host = runner.plan_preparation(t_a_host, p_a_host, tmp_dir, base_env)
+    runner.prepare_runtime_state(plan_a_host)
+    built_a_host = runner.build_command(t_a_host, p_a_host, tmp_dir, plan_a_host)
 
     bucket_a_ro = Path(built_a_ro.env_overrides["CODEX_HOME"])
     bucket_b_ro = Path(built_b_ro.env_overrides["CODEX_HOME"])
@@ -133,7 +142,11 @@ def test_codex_bucket_isolation_domain_split_and_overlap_rejection(tmp_path: Pat
     assert (bucket_a_ro / "config.toml").is_symlink()
 
     # T01 & T02: SBPL allows bucket subpath, explicitly denies auth.json & config.toml literals, and never allows ~/.codex.
-    rw_spec = runner.sandbox_write_spec(built_a_ro.env_overrides, p_a_ro)
+    protected = isolation.build_protected_paths(
+        bus_dir=bus_dir,
+        runners=[runner],
+        allowed_project_roots=iso_cfg.allowed_project_roots,
+    )
     task_tmp, identity = isolation.create_private_task_tmp(bus_dir, t_a_ro.task_id)
     try:
         sbpl = isolation.build_sbpl_profile(
@@ -141,7 +154,8 @@ def test_codex_bucket_isolation_domain_split_and_overlap_rejection(tmp_path: Pat
             project_root=p_a_ro.project_root,
             task_tmp_dir=task_tmp,
             bus_dir=bus_dir,
-            runner_write_spec=rw_spec,
+            runner_write_spec=plan_a_ro.sandbox_write_spec,
+            protected=protected,
         )
         allow_pos = sbpl.index(f'(allow file-write* (subpath "{bucket_a_ro}"))')
         deny_auth_pos = sbpl.index(f'(deny file-write* (literal "{bucket_a_ro / "auth.json"}"))')
@@ -157,7 +171,7 @@ def test_codex_bucket_isolation_domain_split_and_overlap_rejection(tmp_path: Pat
     finally:
         isolation.cleanup_private_task_tmp(bus_dir, t_a_ro.task_id, identity)
 
-    # T05: Overlapping GCMCP_CODEX_HOME with bus_dir, project_root, or ~/.codex MUST fail closed!
+    # T05: Overlapping GCMCP_CODEX_HOME with bus_dir, project_root, or ~/.codex MUST fail closed with ZERO writes!
     for bad_root in (bus_dir, bus_dir / "nested", proj_a, codex_src, codex_src / "sub"):
         bad_runner = CodexRunner(
             codex_bin="/usr/bin/true",
@@ -166,9 +180,10 @@ def test_codex_bucket_isolation_domain_split_and_overlap_rejection(tmp_path: Pat
             bus_dir=bus_dir,
         )
         with pytest.raises(isolation.IsolationError, match="overlapping"):
-            bad_runner.build_command(t_a_ro, p_a_ro, tmp_dir)
+            bad_runner.plan_preparation(t_a_ro, p_a_ro, tmp_dir, base_env)
+        assert not (bad_root / "restricted").exists()
 
-    # P0-2: project_root overlapping codex_source_dir MUST also fail closed!
+    # P0-2: project_root overlapping codex_source_dir MUST also fail closed with ZERO writes!
     t_overlap_src = TaskSpec(
         task_id="task_1700000000_00000009",
         runner="codex",
@@ -179,7 +194,7 @@ def test_codex_bucket_isolation_domain_split_and_overlap_rejection(tmp_path: Pat
     )
     p_overlap_src = isolation.resolve_execution_policy(t_overlap_src, iso_cfg)
     with pytest.raises(isolation.IsolationError, match="Codex credential source"):
-        runner.build_command(t_overlap_src, p_overlap_src, tmp_dir)
+        runner.plan_preparation(t_overlap_src, p_overlap_src, tmp_dir, base_env)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt enforcement requires macOS")
@@ -221,15 +236,23 @@ def test_codex_seatbelt_enforces_bucket_and_credential_protection(tmp_path: Path
     p_b = isolation.resolve_execution_policy(t_b, iso_cfg)
     tmp_dir = root / "tmp_run"
     tmp_dir.mkdir()
-    built_a = runner.build_command(t_a, p_a, tmp_dir)
-    built_b = runner.build_command(t_b, p_b, tmp_dir)
+    base_env = dict(os.environ)
+    plan_a = runner.plan_preparation(t_a, p_a, tmp_dir, base_env)
+    runner.prepare_runtime_state(plan_a)
+    built_a = runner.build_command(t_a, p_a, tmp_dir, plan_a)
+    plan_b = runner.plan_preparation(t_b, p_b, tmp_dir, base_env)
+    runner.prepare_runtime_state(plan_b)
+    built_b = runner.build_command(t_b, p_b, tmp_dir, plan_b)
     bucket_a = Path(built_a.env_overrides["CODEX_HOME"])
     bucket_b = Path(built_b.env_overrides["CODEX_HOME"])
+    protected = isolation.build_protected_paths(
+        bus_dir=bus_dir,
+        runners=[runner],
+        allowed_project_roots=iso_cfg.allowed_project_roots,
+    )
 
     task_tmp, identity = isolation.create_private_task_tmp(bus_dir, t_a.task_id)
     try:
-        rw_spec = runner.sandbox_write_spec(built_a.env_overrides, p_a)
-
         def _run(script: str) -> int:
             cmd, _ = isolation.wrap_command_with_isolation(
                 ["/bin/bash", "-lc", script],
@@ -238,7 +261,8 @@ def test_codex_seatbelt_enforces_bucket_and_credential_protection(tmp_path: Path
                 task_tmp_dir=task_tmp,
                 bus_dir=bus_dir,
                 config=iso_cfg,
-                runner_write_spec=rw_spec,
+                runner_write_spec=plan_a.sandbox_write_spec,
+                protected=protected,
             )
             return subprocess.run(cmd, cwd=str(proj_a), capture_output=True, text=True, timeout=10).returncode
 
@@ -294,7 +318,9 @@ def test_codex_cli_flag_scopes_and_stdin_prompt(tmp_path: Path) -> None:
     )
     p_new = isolation.resolve_execution_policy(t_new, iso_cfg)
     runner.validate_task(t_new, p_new)
-    b_new = runner.build_command(t_new, p_new, tmp_dir)
+    plan_new = runner.plan_preparation(t_new, p_new, tmp_dir, dict(os.environ))
+    runner.prepare_runtime_state(plan_new)
+    b_new = runner.build_command(t_new, p_new, tmp_dir, plan_new)
     exec_idx = b_new.argv.index("exec")
     assert b_new.argv[:exec_idx] == ["/usr/local/bin/codex", "-a", "never", "-s", "danger-full-access", "-C", str(proj_a)]
     assert "--json" in b_new.argv[exec_idx:]
@@ -323,7 +349,9 @@ def test_codex_cli_flag_scopes_and_stdin_prompt(tmp_path: Path) -> None:
     )
     p_res = isolation.resolve_execution_policy(t_res, iso_cfg)
     runner.validate_task(t_res, p_res)
-    b_res = runner.build_command(t_res, p_res, tmp_dir)
+    plan_res = runner.plan_preparation(t_res, p_res, tmp_dir, dict(os.environ))
+    runner.prepare_runtime_state(plan_res)
+    b_res = runner.build_command(t_res, p_res, tmp_dir, plan_res)
     exec_idx2 = b_res.argv.index("exec")
     assert b_res.argv[exec_idx2 : exec_idx2 + 2] == ["exec", "resume"]
     assert "--dangerously-bypass-approvals-and-sandbox" in b_res.argv[exec_idx2:]

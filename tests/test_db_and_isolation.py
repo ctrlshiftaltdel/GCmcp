@@ -411,6 +411,11 @@ def test_sbpl_profile_contains_minimal_agy_paths_and_excludes_settings(tmp_path:
         allowed_project_roots=(str(root),),
     )
     runner = AgyRunner(agy_state_root=agy_state)
+    protected = isolation.build_protected_paths(
+        bus_dir=bus_dir,
+        runners=[runner],
+        allowed_project_roots=iso_cfg.allowed_project_roots,
+    )
     task = TaskSpec(
         task_id="task_1700000000_44444445",
         runner="agy",
@@ -419,26 +424,34 @@ def test_sbpl_profile_contains_minimal_agy_paths_and_excludes_settings(tmp_path:
         project_root=str(proj_a),
         mode="read_only",
     )
-    policy = isolation.resolve_execution_policy(task, iso_cfg)
-    rw_spec = runner.sandbox_write_spec(dict(os.environ), policy)
+    policy = isolation.resolve_execution_policy(task, iso_cfg, protected=protected)
     task_tmp, identity = isolation.create_private_task_tmp(bus_dir, task.task_id)
     try:
+        plan = runner.plan_preparation(task, policy, task_tmp, dict(os.environ))
         sbpl = isolation.build_sbpl_profile(
             policy=policy.effective_write_policy,
             project_root=policy.project_root,
             task_tmp_dir=task_tmp,
             bus_dir=bus_dir,
-            runner_write_spec=rw_spec,
+            runner_write_spec=plan.sandbox_write_spec,
+            protected=protected,
         )
-        assert f'(allow file-write* (subpath "{agy_state / "conversations"}"))' in sbpl
-        assert f'(allow file-write* (subpath "{agy_state / "brain"}"))' in sbpl
-        assert f'(allow file-write* (subpath "{agy_state / "cache"}"))' in sbpl
-        assert f'(allow file-write* (literal "{agy_state / "conversation_summaries.db"}"))' in sbpl
-        assert f'(deny file-write* (subpath "{bus_dir}"))' in sbpl
-        # Global agy_state root and settings.json MUST NOT be allowed!
-        assert f'(subpath "{agy_state}")' not in sbpl
-        assert "settings.json" not in sbpl
-        # Project root MUST NOT be writable in readonly mode.
+        # Stage 3 denies bus_dir and agy_state root.
+        deny_bus_pos = sbpl.index(f'(deny file-write* (subpath "{bus_dir}"))')
+        deny_agy_pos = sbpl.index(f'(deny file-write* (subpath "{agy_state}"))')
+        # Stage 4 allows minimal task-level subpaths/literals AFTER Stage 3.
+        allow_conv_pos = sbpl.index(f'(allow file-write* (subpath "{agy_state / "conversations"}"))')
+        allow_brain_pos = sbpl.index(f'(allow file-write* (subpath "{agy_state / "brain"}"))')
+        allow_cache_pos = sbpl.index(f'(allow file-write* (subpath "{agy_state / "cache"}"))')
+        allow_db_pos = sbpl.index(f'(allow file-write* (literal "{agy_state / "conversation_summaries.db"}"))')
+        allow_tmp_pos = sbpl.index(f'(allow file-write* (subpath "{task_tmp}"))')
+        for pos in (allow_conv_pos, allow_brain_pos, allow_cache_pos, allow_db_pos, allow_tmp_pos):
+            assert pos > deny_bus_pos and pos > deny_agy_pos
+        # Stage 5 unconditionally denies settings.json AFTER Stage 4.
+        deny_settings_pos = sbpl.index(f'(deny file-write* (literal "{agy_state / "settings.json"}"))')
+        assert deny_settings_pos > allow_tmp_pos
+        # Global agy_state root MUST NOT be allowed, and project root MUST NOT be writable in readonly mode.
+        assert f'(allow file-write* (subpath "{agy_state}"))' not in sbpl
         assert f'(allow file-write* (subpath "{proj_a}"))' not in sbpl
     finally:
         isolation.cleanup_private_task_tmp(bus_dir, task.task_id, identity)
@@ -465,6 +478,11 @@ def test_seatbelt_protects_runner_global_config_and_cross_project(tmp_path: Path
         allowed_project_roots=(str(root),),
     )
     runner = AgyRunner(agy_state_root=agy_state)
+    protected = isolation.build_protected_paths(
+        bus_dir=bus_dir,
+        runners=[runner],
+        allowed_project_roots=iso_cfg.allowed_project_roots,
+    )
     task = TaskSpec(
         task_id="task_1700000000_44444444",
         runner="agy",
@@ -473,12 +491,13 @@ def test_seatbelt_protects_runner_global_config_and_cross_project(tmp_path: Path
         project_root=str(proj_a),
         mode="read_only",
     )
-    policy = isolation.resolve_execution_policy(task, iso_cfg)
+    policy = isolation.resolve_execution_policy(task, iso_cfg, protected=protected)
     assert policy.effective_write_policy == "readonly"
 
     task_tmp, identity = isolation.create_private_task_tmp(bus_dir, task.task_id)
     try:
-        rw_spec = runner.sandbox_write_spec(dict(os.environ), policy)
+        plan = runner.plan_preparation(task, policy, task_tmp, dict(os.environ))
+        runner.prepare_runtime_state(plan)
 
         def _run(script: str) -> int:
             cmd, _ = isolation.wrap_command_with_isolation(
@@ -488,7 +507,8 @@ def test_seatbelt_protects_runner_global_config_and_cross_project(tmp_path: Path
                 task_tmp_dir=task_tmp,
                 bus_dir=bus_dir,
                 config=iso_cfg,
-                runner_write_spec=rw_spec,
+                runner_write_spec=plan.sandbox_write_spec,
+                protected=protected,
             )
             return subprocess.run(cmd, cwd=str(proj_a), capture_output=True, text=True, timeout=10).returncode
 

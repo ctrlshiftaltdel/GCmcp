@@ -7,7 +7,7 @@ license = { text = "MIT" }
 requires-python = ">=3.11"
 keywords = ["mcp", "gemini", "gcmcp", "agent", "task-queue", "kqueue", "seatbelt"]
 dependencies = [
-    "mcp>=1.6.0,<2.0.0",
+    "mcp>=1.30.0,<2.0.0",
 ]
 
 [dependency-groups]

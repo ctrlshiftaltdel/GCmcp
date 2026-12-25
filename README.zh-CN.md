@@ -1,13 +1,17 @@
 # GCmcp
 
-面向 Gemini Desktop App（macOS）的通用本地 MCP 任务总线与多 Agent 宿主执行底座。
+面向 Gemini Desktop App（macOS）的通用本地 MCP 任务总线、多 Agent 宿主执行底座与受控文件工具。
 
 ## 核心特性
 
-- **事件驱动零高频轮询**：基于 macOS `kqueue`（`EVFILT_VNODE` + 水平触发 self-pipe + `KQ_FILTER_SIGNAL`）与 `SELECT EXISTS` 无锁预检；降级模式使用 `select` + `signal.set_wakeup_fd`，保证 `< 100ms` 响应 `SIGTERM`。
-- **最小权限 OS 写隔离**：统一权限裁决 `resolve_execution_policy()` + macOS Seatbelt 写隔离，仅放行 Runner 最小必要运行状态路径（`CodexRunner` 采用 `(policy_domain, project_root_hash)` 分桶 `CODEX_HOME` + `deny_literals` 锁定 `auth.json` 与 `config.toml`），`session_id` 强绑定 `(runner, project_root, policy_domain)` 禁止跨项目/跨权限域续聊。
-- **插件化多 Agent 架构与项目级读写锁**：`RunnerAdapter` 统一抽象校验、最小状态白名单、命令构建、纯流式解析与错误分类，内置 `shell`、`agy` 与 `codex`；支持同项目只读多 Agent 并行盲审与写任务互斥防饥饿调度。
-- **精简 6 工具 MCP 契约**：`run_host_command`、`enqueue_task`、`get_task_status`、`list_tasks`、`cancel_task`、`get_capabilities`，支持可选 `client_request_id` 幂等去重与日志精确分页切片。
+- **事件驱动零高频轮询**：基于 macOS `kqueue`（`EVFILT_VNODE` + 水平触发 self-pipe）与 `SELECT EXISTS` 无锁预检；唯一 `signal.set_wakeup_fd` 停机协调线程配合 3s/5s 双层预算，保证 `< 100ms` 响应 `SIGTERM` 并在强退前保锁落盘。
+- **最小权限 OS 写隔离（5 段 SBPL）**：统一权限裁决 `resolve_execution_policy()` + 5 段式 macOS Seatbelt 写隔离与 `ProtectedPaths` 完整执行闭包保护（禁止写入 `bus_dir`、安装目录、`~/.local/bin/gcmcp*` 及 Runner 二进制/配置）；`CodexRunner` 采用 `(policy_domain, project_root_hash)` 分桶 `CODEX_HOME` + `deny_literals` 锁定 `auth.json` 与 `config.toml`，`session_id` 强绑定 `(runner, project_root, policy_domain)` 禁止跨项目/跨权限域续聊。
+- **插件化多 Agent 架构与项目级读写锁**：`RunnerAdapter` 两阶段准备协议（`plan_preparation` + `prepare_runtime_state`）统一抽象校验、最小状态白名单、命令构建、纯流式解析与错误分类，内置 `shell`、`agy` 与 `codex`；所有子进程统一经 `gate_r`/`gate_w` + `GCMCP_WORKER_CHILD=1` 受控启动；支持同项目只读多 Agent 并行盲审与写任务互斥防饥饿调度。
+- **8 工具正交 MCP 契约（含受控文件引擎）**：
+  - 任务与宿主命令：`run_host_command`、`enqueue_task`、`get_task_status`、`list_tasks`、`cancel_task`、`get_capabilities`；
+  - 受控文件盲区补齐：`read_file_slice`（大文件分页切片读 + SHA-256 摘要）与 `patch_file_atomic`（基于 `expected_sha256` 乐观锁的原子替换补丁 + `dry_run` 预览）；采用 A5 逐级 `O_NOFOLLOW` 防符号链接穿越、8 元组临时文件指纹屏障、BSD 不可变标志检查、两步清理与崩溃恢复对账。
+  - 全工具支持 `client_request_id` 幂等去重（File 工具额外校验 `request_digest`）。
+- **离线维护启动器与安全升级**：`install.sh` 生成 2 行 POSIX 启动器与 `$BUS_DIR/bin/gcmcp*` / `~/.local/bin/gcmcp*` 软链，经 `scripts/launcher.py` 与 `scripts/maintenance_gate.py` 协同锁与结构化 `maintenance_drain` 实现离线安全切换，并硬拒绝在 Worker 子进程（`GCMCP_WORKER_CHILD=1`）内自举升级/重启。
 
 ## 快速开始
 
@@ -18,7 +22,9 @@ uv sync
 ./install.sh
 ```
 
-详细架构与分期实施计划见 [ARCHITECTURE.zh-CN.md](docs/ARCHITECTURE.zh-CN.md)、[PHASE1-PLAN.zh-CN.md](docs/PHASE1-PLAN.zh-CN.md) 与 [PHASE2-PLAN.zh-CN.md](docs/PHASE2-PLAN.zh-CN.md)。
+> **Phase 2 → Phase 3 升级提示**：首次切换至 Phase 3 启动器架构时，请务必在**宿主机外部终端**手动执行 `./install.sh`（切勿在 Worker 子进程内执行 `./install.sh` 或 `gcmcp update/restart`）。
+
+详细架构与分期实施计划见 [ARCHITECTURE.zh-CN.md](docs/ARCHITECTURE.zh-CN.md)、[PHASE1-PLAN.zh-CN.md](docs/PHASE1-PLAN.zh-CN.md)、[PHASE2-PLAN.zh-CN.md](docs/PHASE2-PLAN.zh-CN.md) 与 [PHASE3-PLAN.zh-CN.md](docs/PHASE3-PLAN.zh-CN.md)。
 
 ## 已知限制与排错
 

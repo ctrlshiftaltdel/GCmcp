@@ -24,6 +24,7 @@ from gcmcp.runners.base import (
     PoolType,
     ResolvedExecutionPolicy,
     RunnerCapabilities,
+    RunnerPreparationPlan,
     SandboxWriteSpec,
     TaskSpec,
 )
@@ -364,12 +365,17 @@ def test_p1_6_stale_bucket_symlinks_cleaned_when_source_disappears(tmp_path: Pat
     p = isolation.resolve_execution_policy(t, iso_cfg)
     tmp_dir = root / "tmp_run"
     tmp_dir.mkdir()
-    b1 = runner.build_command(t, p, tmp_dir)
+    base_env = dict(os.environ)
+    plan1 = runner.plan_preparation(t, p, tmp_dir, base_env)
+    runner.prepare_runtime_state(plan1)
+    b1 = runner.build_command(t, p, tmp_dir, plan1)
     bucket = Path(b1.env_overrides["CODEX_HOME"])
     assert (bucket / "config.toml").is_symlink()
 
     (codex_src / "config.toml").unlink()
-    runner.build_command(t, p, tmp_dir)
+    plan2 = runner.plan_preparation(t, p, tmp_dir, base_env)
+    runner.prepare_runtime_state(plan2)
+    runner.build_command(t, p, tmp_dir, plan2)
     assert not (bucket / "config.toml").exists() and not (bucket / "config.toml").is_symlink()
 
 
@@ -425,7 +431,7 @@ def test_p2_2_build_command_validates_policy_before_creating_bucket(tmp_path: Pa
         cwd=proj_a,
     )
     with pytest.raises(isolation.IsolationError, match="read_only"):
-        runner.build_command(t, bad_policy, tmp_path)
+        runner.plan_preparation(t, bad_policy, tmp_path, dict(os.environ))
     assert not fresh_buckets.exists()
 
 
@@ -480,10 +486,16 @@ sys.exit(1)
         def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
             return RunnerCapabilities(name=self.name, available=True)
 
-        def sandbox_write_spec(self, env: dict[str, str], policy: ResolvedExecutionPolicy) -> SandboxWriteSpec:
-            return SandboxWriteSpec()
+        def sensitive_paths(self, env):
+            return ()
 
-        def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path) -> BuiltCommand:
+        def plan_preparation(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path, env) -> RunnerPreparationPlan:
+            return RunnerPreparationPlan(sandbox_write_spec=SandboxWriteSpec(), sensitive_paths=(), child_env=dict(env))
+
+        def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+            pass
+
+        def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path, plan: RunnerPreparationPlan) -> BuiltCommand:
             return BuiltCommand(argv=[str(fake_reader)], stdin_data=task.prompt)
 
         def create_stream_parser(self) -> ShellStreamParser:
@@ -522,10 +534,16 @@ sys.exit(1)
         def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
             return RunnerCapabilities(name=self.name, available=True)
 
-        def sandbox_write_spec(self, env: dict[str, str], policy: ResolvedExecutionPolicy) -> SandboxWriteSpec:
-            return SandboxWriteSpec()
+        def sensitive_paths(self, env):
+            return ()
 
-        def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path) -> BuiltCommand:
+        def plan_preparation(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path, env) -> RunnerPreparationPlan:
+            return RunnerPreparationPlan(sandbox_write_spec=SandboxWriteSpec(), sensitive_paths=(), child_env=dict(env))
+
+        def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+            pass
+
+        def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path, plan: RunnerPreparationPlan) -> BuiltCommand:
             return BuiltCommand(argv=[str(fake_side_effect)])
 
         def create_stream_parser(self) -> _AlwaysRetryableSideEffectParser:

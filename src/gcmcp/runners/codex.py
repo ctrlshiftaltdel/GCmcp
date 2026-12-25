@@ -11,7 +11,8 @@ import re
 import shutil
 import subprocess
 import threading
-from typing import Any, Literal
+import stat
+from typing import Any, Literal, Mapping
 
 from gcmcp import config as cfg_mod, isolation
 from gcmcp.runners.base import (
@@ -21,8 +22,10 @@ from gcmcp.runners.base import (
     PoolType,
     ResolvedExecutionPolicy,
     RunnerCapabilities,
+    RunnerPreparationPlan,
     SandboxWriteSpec,
     StreamUpdate,
+    SymlinkOp,
     TaskSpec,
     TerminalState,
 )
@@ -640,11 +643,20 @@ class CodexRunner:
         self.codex_source_dir = codex_source_dir or default_codex_source_dir()
         self._explicit_bus_dir = bus_dir
 
-    def _home_root(self) -> Path:
-        return self._explicit_home_root or default_codex_home_root()
+    def _home_root(self, env: Mapping[str, str] | None = None) -> Path:
+        if self._explicit_home_root is not None:
+            return self._explicit_home_root
+        if env is not None:
+            env_root = env.get("GCMCP_CODEX_HOME")
+            if env_root and env_root.strip():
+                return Path(os.path.expanduser(env_root.strip()))
+        return default_codex_home_root()
 
     def _bus_dir(self) -> Path:
         return self._explicit_bus_dir or cfg_mod.get_bus_dir()
+
+    def sensitive_paths(self, env: Mapping[str, str]) -> tuple[Path, ...]:
+        return (self.codex_source_dir, self._home_root(env))
 
     def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
         isolation.validate_policy_combination(policy.mode, policy.effective_write_policy, policy.approval_mode)
@@ -681,9 +693,13 @@ class CodexRunner:
             models=models,
         )
 
-    def _compute_bucket_path(self, policy: ResolvedExecutionPolicy) -> Path:
+    def _compute_bucket_path(
+        self,
+        policy: ResolvedExecutionPolicy,
+        env: Mapping[str, str] | None = None,
+    ) -> Path:
         root = _validate_codex_home_root(
-            self._home_root(),
+            self._home_root(env),
             project_root=policy.project_root,
             bus_dir=self._bus_dir(),
             codex_source_dir=self.codex_source_dir,
@@ -692,13 +708,97 @@ class CodexRunner:
         proj_hash = hashlib.sha256(proj_key.encode("utf-8")).hexdigest()[:16]
         return root / policy.policy_domain / proj_hash
 
-    def _prepare_codex_bucket(self, policy: ResolvedExecutionPolicy) -> Path:
-        """Create/validate isolated `(policy_domain, project_root_hash)` CODEX_HOME bucket with locked bindings."""
-        bucket = self._compute_bucket_path(policy)
+    def plan_preparation(
+        self,
+        task: TaskSpec,
+        policy: ResolvedExecutionPolicy,
+        task_tmp_dir: Path,
+        env: Mapping[str, str],
+    ) -> RunnerPreparationPlan:
+        """Pure two-phase preparation plan for Codex (zero filesystem writes)."""
+        del task
+        isolation.validate_policy_combination(policy.mode, policy.effective_write_policy, policy.approval_mode)
+        bucket = self._compute_bucket_path(policy, env)
         root = bucket.parents[1]
+        lock_file = root / ".bucket.lock"
+
+        symlinks: list[SymlinkOp] = []
+        stale_unlinks: list[Path] = []
+        for entry_name in ("auth.json", "config.toml"):
+            src = self.codex_source_dir / entry_name
+            dst = bucket / entry_name
+            if src.exists() or src.is_symlink():
+                isolation.assert_no_symlink_components(src)
+                if src.is_symlink() or not src.is_file():
+                    raise isolation.IsolationError(
+                        f"Refusing non-regular or symlink Codex source file: {src}"
+                    )
+                src_st = os.lstat(str(src))
+                if not stat.S_ISREG(src_st.st_mode):
+                    raise isolation.IsolationError(
+                        f"Refusing non-regular Codex source file: {src}"
+                    )
+                src_real = Path(os.path.realpath(str(src)))
+                symlinks.append(
+                    SymlinkOp(
+                        link_path=dst,
+                        target_path=src_real,
+                        source_dev=src_st.st_dev,
+                        source_ino=src_st.st_ino,
+                    )
+                )
+            else:
+                stale_unlinks.append(dst)
+
+        deny_list: list[Path] = [
+            bucket / "auth.json",
+            bucket / "config.toml",
+        ]
+        if self.codex_source_dir.is_dir() and not self.codex_source_dir.is_symlink():
+            deny_list.extend(
+                [
+                    self.codex_source_dir / "auth.json",
+                    self.codex_source_dir / "config.toml",
+                ]
+            )
+
+        tmp_str = str(task_tmp_dir)
+        child_env: dict[str, str] = {
+            "TMPDIR": tmp_str,
+            "TEMP": tmp_str,
+            "TMP": tmp_str,
+            "GOTMPDIR": tmp_str,
+            "CODEX_HOME": str(bucket),
+        }
+        if policy.effective_write_policy == "readonly":
+            child_env["GIT_OPTIONAL_LOCKS"] = "0"
+
+        return RunnerPreparationPlan(
+            prep_mkdir_dirs=(root, bucket),
+            prep_chmod_dirs=((bucket, 0o700),),
+            prep_lock_files=(lock_file,),
+            prep_symlinks=tuple(symlinks),
+            prep_stale_unlink_entries=tuple(stale_unlinks),
+            sandbox_write_spec=SandboxWriteSpec(
+                subpaths=(bucket,),
+                deny_literals=tuple(deny_list),
+            ),
+            sensitive_paths=self.sensitive_paths(env),
+            child_env=child_env,
+            bucket_path=bucket,
+            codex_source_dir=self.codex_source_dir,
+        )
+
+    def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+        """Materialize CODEX_HOME bucket with in-bucket-lock re-verification & concurrent idempotency."""
+        bucket = plan.bucket_path
+        if bucket is None:
+            return
+        root = bucket.parents[1]
+        source_dir = plan.codex_source_dir or self.codex_source_dir
         isolation.ensure_safe_runner_state_dir(root)
         lock = _get_bucket_lock(str(bucket))
-        lock_file = root / ".bucket.lock"
+        lock_file = plan.prep_lock_files[0] if plan.prep_lock_files else (root / ".bucket.lock")
         with lock:
             lf_fd = os.open(
                 str(lock_file),
@@ -707,94 +807,84 @@ class CodexRunner:
             )
             try:
                 fcntl.flock(lf_fd, fcntl.LOCK_EX)
-                isolation.ensure_safe_runner_state_dir(bucket)
-                try:
-                    os.chmod(bucket, 0o700)
-                except OSError as exc:
-                    raise isolation.IsolationError(f"Failed setting mode 0700 on Codex bucket {bucket}: {exc}") from exc
+                for d in plan.prep_mkdir_dirs:
+                    isolation.ensure_safe_runner_state_dir(d)
+                for d, mode in plan.prep_chmod_dirs:
+                    try:
+                        os.chmod(d, mode)
+                    except OSError as exc:
+                        raise isolation.IsolationError(
+                            f"Failed setting mode {oct(mode)} on Codex bucket {d}: {exc}"
+                        ) from exc
 
-                for entry_name in ("auth.json", "config.toml"):
-                    src = self.codex_source_dir / entry_name
-                    dst = bucket / entry_name
-                    if src.exists() or src.is_symlink():
-                        isolation.assert_no_symlink_components(src)
-                        if src.is_symlink() or not src.is_file():
-                            raise isolation.IsolationError(
-                                f"Refusing non-regular or symlink Codex source file: {src}"
-                            )
-                        src_real = Path(os.path.realpath(str(src)))
-                        if dst.is_dir() and not dst.is_symlink():
-                            raise isolation.IsolationError(
-                                f"Refusing unexpected directory at Codex bucket entry: {dst}"
-                            )
-                        if dst.is_symlink():
-                            if os.readlink(dst) != str(src_real):
-                                dst.unlink()
-                                dst.symlink_to(src_real)
-                        elif dst.exists():
+                # In-lock re-verification for planned symlinks (idempotent under concurrency).
+                for sym in plan.prep_symlinks:
+                    src = source_dir / sym.link_path.name
+                    if not (src.exists() or src.is_symlink()):
+                        raise isolation.IsolationError(
+                            f"Codex source credential vanished between plan and prepare: {src}"
+                        )
+                    isolation.assert_no_symlink_components(src)
+                    src_st = os.lstat(str(src))
+                    if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
+                        raise isolation.IsolationError(
+                            f"Refusing non-regular or symlink Codex source file: {src}"
+                        )
+                    if (
+                        sym.source_dev is not None
+                        and sym.source_ino is not None
+                        and (src_st.st_dev, src_st.st_ino) != (sym.source_dev, sym.source_ino)
+                    ):
+                        raise isolation.IsolationError(
+                            f"Codex source credential identity drifted between plan and prepare: {src}"
+                        )
+                    src_real = Path(os.path.realpath(str(src)))
+                    if src_real != sym.target_path:
+                        raise isolation.IsolationError(
+                            f"Codex source credential target drifted between plan and prepare: {src}"
+                        )
+                    dst = sym.link_path
+                    if dst.is_dir() and not dst.is_symlink():
+                        raise isolation.IsolationError(
+                            f"Refusing unexpected directory at Codex bucket entry: {dst}"
+                        )
+                    if dst.is_symlink():
+                        if os.readlink(dst) != str(src_real):
                             dst.unlink()
                             dst.symlink_to(src_real)
-                        else:
-                            dst.symlink_to(src_real)
+                    elif dst.exists():
+                        dst.unlink()
+                        dst.symlink_to(src_real)
                     else:
-                        # P1-6: Source missing -> never leave stale/unverified entry in bucket!
-                        if dst.is_dir() and not dst.is_symlink():
-                            raise isolation.IsolationError(
-                                f"Refusing unexpected directory at missing Codex entry: {dst}"
-                            )
-                        if dst.is_symlink() or dst.exists():
-                            dst.unlink()
+                        dst.symlink_to(src_real)
+
+                # In-lock re-verification before unlinking stale entries: never delete a valid link
+                # if source has since appeared concurrently.
+                for stale in plan.prep_stale_unlink_entries:
+                    src = source_dir / stale.name
+                    if src.exists() and not src.is_symlink() and src.is_file():
+                        continue
+                    if stale.is_dir() and not stale.is_symlink():
+                        raise isolation.IsolationError(
+                            f"Refusing unexpected directory at missing Codex entry: {stale}"
+                        )
+                    if stale.is_symlink() or stale.exists():
+                        stale.unlink()
             finally:
                 try:
                     fcntl.flock(lf_fd, fcntl.LOCK_UN)
                 except OSError:
                     pass
                 os.close(lf_fd)
-        return bucket
-
-    def sandbox_write_spec(
-        self,
-        env: dict[str, str],
-        policy: ResolvedExecutionPolicy,
-    ) -> SandboxWriteSpec:
-        """Allow writes ONLY to this project+domain's CODEX_HOME bucket; deny bucket + source credentials."""
-        bucket_str = env.get("CODEX_HOME")
-        if bucket_str:
-            bucket = Path(bucket_str)
-            expected = self._compute_bucket_path(policy)
-            if os.path.realpath(str(bucket)) != os.path.realpath(str(expected)):
-                raise isolation.IsolationError(
-                    f"CODEX_HOME mismatch: got {bucket}, expected bucket {expected}"
-                )
-        else:
-            bucket = self._prepare_codex_bucket(policy)
-
-        isolation.ensure_safe_runner_state_dir(bucket)
-        deny_list: list[Path] = [
-            bucket / "auth.json",
-            bucket / "config.toml",
-        ]
-        # P0-2: Also explicitly deny writes to the real credential source paths if source dir exists.
-        if self.codex_source_dir.is_dir() and not self.codex_source_dir.is_symlink():
-            deny_list.extend(
-                [
-                    self.codex_source_dir / "auth.json",
-                    self.codex_source_dir / "config.toml",
-                ]
-            )
-        return SandboxWriteSpec(
-            subpaths=(bucket,),
-            deny_literals=tuple(deny_list),
-        )
 
     def build_command(
         self,
         task: TaskSpec,
         policy: ResolvedExecutionPolicy,
         task_tmp_dir: Path,
+        plan: RunnerPreparationPlan,
     ) -> BuiltCommand:
         del task_tmp_dir  # Pure JSONL stream; no `-o` output file in task_tmp_dir.
-        # P2-2: Validate converged policy matrix BEFORE any filesystem side effects (_prepare_codex_bucket).
         isolation.validate_policy_combination(policy.mode, policy.effective_write_policy, policy.approval_mode)
 
         bypass_sandbox = False
@@ -813,7 +903,9 @@ class CodexRunner:
                 f"effective_write_policy={policy.effective_write_policy!r}"
             )
 
-        bucket = self._prepare_codex_bucket(policy)
+        bucket_str = plan.child_env.get("CODEX_HOME") or (str(plan.bucket_path) if plan.bucket_path else "")
+        if not bucket_str:
+            raise isolation.IsolationError("Missing CODEX_HOME in RunnerPreparationPlan")
 
         sub_flags = ["--json", "--skip-git-repo-check"]
         if bypass_sandbox:
@@ -844,7 +936,7 @@ class CodexRunner:
 
         return BuiltCommand(
             argv=argv,
-            env_overrides={"CODEX_HOME": str(bucket)},
+            env_overrides={"CODEX_HOME": bucket_str},
             aux_files={},
             text_stream=True,
             stdin_data=task.prompt,
