@@ -140,6 +140,184 @@ def test_shell_readonly_allowlist_and_p0_1_bypasses(tmp_path: Path) -> None:
     assert built_rw.argv[1:3] == ["-lc", "echo hi"]
 
 
+def test_shell_stream_parser_ssh_controlmaster_hint(tmp_path: Path, monkeypatch) -> None:
+    from gcmcp import config as cfg_mod, db, worker as worker_mod
+    from gcmcp.runners.shell import MAX_SHELL_SUMMARY_CHARS, _SSH_CONTROLMASTER_HINT
+
+    runner = ShellRunner()
+    expected_suffix = f"\n{_SSH_CONTROLMASTER_HINT}"
+    trunc_marker = "...[truncated; showing tail; see log_path for full output]\n"
+    ssh_err = "unix_listener: cannot bind to path /Users/me/.ssh/cm-git@github.com:22.abc: Operation not permitted\n"
+
+    # 1. Non-zero exit with oversized stderr -> preserves full hint within 4000 chars.
+    p1 = runner.create_stream_parser()
+    p1.feed_line("x" * 5000 + "\n", stream="stderr")
+    p1.feed_line(ssh_err, stream="stderr")
+    res1 = p1.finalize(exit_code=255, aux_files={}, prefer_error=True)
+    assert res1.summary.endswith(expected_suffix)
+    assert res1.summary.startswith(trunc_marker)
+    assert len(res1.summary) <= MAX_SHELL_SUMMARY_CHARS
+
+    # 2. Exact budget boundary: body == max_body -> no truncation; body == max_body + 1 -> truncated + full hint.
+    max_body = MAX_SHELL_SUMMARY_CHARS - len(expected_suffix)
+    p_exact = runner.create_stream_parser()
+    pad_exact = "a" * (max_body - len(ssh_err.strip()) - 1)
+    p_exact.feed_line(pad_exact + "\n", stream="stderr")
+    p_exact.feed_line(ssh_err, stream="stderr")
+    res_exact = p_exact.finalize(exit_code=255, aux_files={}, prefer_error=True)
+    assert res_exact.summary.endswith(expected_suffix)
+    assert not res_exact.summary.startswith(trunc_marker)
+    assert len(res_exact.summary) == MAX_SHELL_SUMMARY_CHARS
+
+    p_over = runner.create_stream_parser()
+    p_over.feed_line(pad_exact + "b\n", stream="stderr")
+    p_over.feed_line(ssh_err, stream="stderr")
+    res_over = p_over.finalize(exit_code=255, aux_files={}, prefer_error=True)
+    assert res_over.summary.endswith(expected_suffix)
+    assert res_over.summary.startswith(trunc_marker)
+    assert len(res_over.summary) <= MAX_SHELL_SUMMARY_CHARS
+
+    # 3. Git over SSH (exit 128) -> appends full hint.
+    p_git = runner.create_stream_parser()
+    p_git.feed_line(ssh_err, stream="stderr")
+    p_git.feed_line("fatal: Could not read from remote repository.\n", stream="stderr")
+    res_git = p_git.finalize(exit_code=128, aux_files={}, prefer_error=True)
+    assert res_git.summary.endswith(expected_suffix)
+
+    # 4. Early SSH error evicted from 32 KiB stderr ring buffer (> 65536 chars later) -> still appends full hint (P2-2).
+    p_evict = runner.create_stream_parser()
+    p_evict.feed_line(ssh_err, stream="stderr")
+    for _ in range(100):
+        p_evict.feed_line("z" * 700 + "\n", stream="stderr")
+    res_evict = p_evict.finalize(exit_code=255, aux_files={}, prefer_error=True)
+    assert res_evict.summary.endswith(expected_suffix)
+    assert len(res_evict.summary) <= MAX_SHELL_SUMMARY_CHARS
+
+    # 5. Both stdout and stderr oversized -> preserves tail and full hint within 4000 chars.
+    p_both = runner.create_stream_parser()
+    p_both.feed_line("o" * 3000 + "\n", stream="stdout")
+    p_both.feed_line("e" * 3000 + "\n", stream="stderr")
+    p_both.feed_line(ssh_err, stream="stderr")
+    res_both = p_both.finalize(exit_code=255, aux_files={}, prefer_error=True)
+    assert res_both.summary.endswith(expected_suffix)
+    assert len(res_both.summary) <= MAX_SHELL_SUMMARY_CHARS
+
+    # 6. Negative cases: exit 0, exit None, stdout-only, single token, cross-line split (P2-1), unrelated error.
+    for lines, rc in (
+        ([(ssh_err, "stderr")], 0),
+        ([(ssh_err, "stderr")], None),
+        ([(ssh_err, "stdout")], 255),
+        ([("unix_listener: cannot bind to path /tmp/cm: Address already in use\n", "stderr")], 255),
+        ([("chmod: Operation not permitted\n", "stderr")], 1),
+        (
+            [
+                ("unix_listener: cannot bind to path /tmp/cm: Address already in use\n", "stderr"),
+                ("chmod: Operation not permitted\n", "stderr"),
+            ],
+            255,
+        ),
+        ([("fatal: repository not found\n", "stderr")], 128),
+    ):
+        p_neg = runner.create_stream_parser()
+        for ln, st in lines:
+            p_neg.feed_line(ln, stream=st)  # type: ignore[arg-type]
+        res_neg = p_neg.finalize(exit_code=rc, aux_files={}, prefer_error=(rc not in (None, 0)))
+        assert "[hint]" not in res_neg.summary
+
+    # 7. P1-1 E2E regression: Worker exit prefix + DB persistence preserves full hint within 4000 chars.
+    composed = worker_mod._format_bounded_summary("shell exited with code 255.\n", res1.summary)
+    assert composed.startswith("shell exited with code 255.\n")
+    assert composed.endswith(expected_suffix)
+    assert composed.count(trunc_marker) == 1
+    assert len(composed) <= 4000
+
+    bus = tmp_path / "bus"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    monkeypatch.setenv("GCMCP_BUS_DIR", str(bus))
+    db.init_db(bus)
+    import os
+    import shlex
+    import sys
+
+    py_quoted = shlex.quote(sys.executable)
+    task_row, _ = db.enqueue_task(
+        runner="shell",
+        prompt=(
+            f"{py_quoted} -c 'import sys; "
+            "sys.stderr.write(\"x\"*5000 + \"\\n\"); "
+            "sys.stderr.write(\"unix_listener: cannot bind to path /tmp/cm: Operation not permitted\\n\"); "
+            "sys.exit(255)'"
+        ),
+        cwd=str(proj),
+        mode="full",
+        write_policy="host",
+        bus_dir=bus,
+    )
+    claimed = db.claim_next_task(
+        busy_read_cwds=set(),
+        busy_write_cwds=set(),
+        busy_sessions=set(),
+        allowed_runners=["shell"],
+        worker_pid=os.getpid(),
+        bus_dir=bus,
+    )
+    assert claimed is not None and claimed["id"] == task_row["id"]
+    iso_cfg = isolation.IsolationConfig(
+        default_policy="workspace",
+        max_policy="host",
+        allow_host_policy=True,
+        allowed_project_roots=(str(tmp_path),),
+        host_allowed_roots=(str(tmp_path),),
+    )
+    w = worker_mod.GCmcpWorker(
+        worker_config=cfg_mod.WorkerConfig(bus_dir=bus),
+        isolation_config=iso_cfg,
+        register_signals=False,
+    )
+    w.execute_task(claimed)
+    done = db.get_task(task_row["id"], bus_dir=bus)
+    assert done is not None
+    assert done["status"] == "failed"
+    assert done["exit_code"] == 255
+    assert done["summary"].startswith("shell exited with code 255.\n")
+    assert done["summary"].endswith(expected_suffix)
+    assert len(done["summary"]) <= 4000
+
+    # Timeout branch (exit 124) also preserves full hint within 4000 chars (P2-1).
+    timeout_row, _ = db.enqueue_task(
+        runner="shell",
+        prompt=(
+            f"{py_quoted} -c 'import sys, time; "
+            "sys.stderr.write(\"y\"*5000 + \"\\n\"); "
+            "sys.stderr.write(\"unix_listener: cannot bind to path /tmp/cm: Operation not permitted\\n\"); "
+            "sys.stderr.flush(); time.sleep(10)'"
+        ),
+        cwd=str(proj),
+        mode="full",
+        write_policy="host",
+        timeout_seconds=1,
+        bus_dir=bus,
+    )
+    claimed_to = db.claim_next_task(
+        busy_read_cwds=set(),
+        busy_write_cwds=set(),
+        busy_sessions=set(),
+        allowed_runners=["shell"],
+        worker_pid=os.getpid(),
+        bus_dir=bus,
+    )
+    assert claimed_to is not None and claimed_to["id"] == timeout_row["id"]
+    w.execute_task(claimed_to)
+    done_to = db.get_task(timeout_row["id"], bus_dir=bus)
+    assert done_to is not None
+    assert done_to["status"] == "failed"
+    assert done_to["exit_code"] == 124
+    assert done_to["summary"].startswith("Task timed out or stalled.\n")
+    assert done_to["summary"].endswith(expected_suffix)
+    assert len(done_to["summary"]) <= 4000
+
+
 def test_agy_runner_command_contract_no_nested_sandbox_and_stream_parser(tmp_path: Path) -> None:
     proj = tmp_path / "proj"
     proj.mkdir()

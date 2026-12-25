@@ -89,9 +89,14 @@
   - 放行精确文件（`literal`）：`~/.gemini/antigravity-cli/conversation_summaries.db` 及其 SQLite 伴生文件（`-wal` / `-shm` / `-journal`）；
   - 日志重定向：通过 `agy --log-file <task_tmp>/agy.log` 重定向至任务私有临时目录，无需放行 `~/.gemini/antigravity-cli/log/`；
   - **明确禁写**：`~/.gemini/antigravity-cli/settings.json`、`bin/`、`builtin/`、`plugin_cli_shims/`、`daemon/`、`updater/`、`history.jsonl`、`installation_id`、`jetski_state.pbtxt`。
-- **Phase 2 `codex-cli 0.180.0` 边界原则**：优先实测独立运行状态目录或最小子目录，**绝不放行整个 `~/.codex/`**，确保 `config.toml` 与认证凭据不可被受限任务篡改。
-- **跨项目续聊防护**：`session_id` 在数据库与 Runner 侧强绑定 `(runner, project_root)`；续聊前校验历史记录中的 `runner` 与 `project_root` 一致，不一致默认拒绝（fail-closed）。
+- **Phase 2 `codex-cli 0.180.0` 分桶隔离（已实现）**：通过 `CODEX_HOME` 指向按 `(policy_domain, project_root_hash)` 分桶的独立状态目录（默认 `~/.cache/gcmcp/codex-home/<policy_domain>/<project_hash>`，其中 `project_hash` 为规范化项目路径比较键的 SHA-256 前 16 位十六进制字符），**绝不放行整个 `~/.codex/`**；在受限策略（`readonly` / `workspace`）下以 SBPL `deny_literals` 始终锁定桶内 `auth.json` 与 `config.toml` 只读（且当源目录 `~/.codex` 存在且非符号链接时同步锁定源目录对应文件；`host` 策略仍使用独立分桶，但不启用外层 SBPL）。
+- **跨项目 / 跨权限域续聊防护**：`session_bindings` 以 `session_id` 为主键，强绑定 `(runner, project_root, policy_domain)`（`readonly` / `workspace` 共享 `restricted` 域，`host` 为独立 `host` 域）；允许对无歧义历史任务记录回填绑定，未知或冲突绑定默认拒绝续聊（fail-closed）。
 - **SBPL 安全校验**：`SandboxWriteSpec` 仅由 Worker 本地注册的 `RunnerAdapter` 提供（绝不接受 MCP 传参），生成 SBPL 前逐级校验无符号链接、非过宽根目录、不在 `<bus_dir>` 内。
+
+#### 3.1.3 沙盒已知限制与排错（SSH `ControlMaster`）
+- **冲突原因**：在 `readonly` / `workspace` 写隔离下，Seatbelt 严守安全边界，**绝不放宽** `~/.ssh/`（含私钥与配置）及共享 `/tmp/` 的写入与 Unix socket 绑定权限。若宿主机 `~/.ssh/config` 启用了 `ControlMaster auto` 且 `ControlPath` 指向 `~/.ssh/` 或 `/tmp/`，`ssh`（常见 exit 255）或 `git` over SSH（常见 exit 128）会因 `unix_listener: cannot bind ... Operation not permitted` 失败。此外，OpenSSH `ControlPath` 不展开裸 `$TMPDIR`（现代版本需 `${TMPDIR}` 语法），且 `ControlPersist` 常驻后台 mux 进程与单任务进程组回收模型冲突。
+- **推荐用法**：对 Agent 使用的 Host 关闭 `ControlMaster`；或在命令中显式传入 `-o ControlMaster=no -o ControlPath=none`（彻底禁用复用，避免连接已有 master socket）；对 `git` over SSH 设置 `GIT_SSH_COMMAND="ssh -o ControlMaster=no -o ControlPath=none"`。
+- **轻量诊断提示**：`ShellRunner` 在命令非零退出且 `stderr` 同一行同时包含 `unix_listener: cannot bind` 与 `Operation not permitted` 时，会在摘要末尾附加 `-o ControlMaster=no -o ControlPath=none` / `GIT_SSH_COMMAND` 排错提示（不改变退出码、不放宽沙盒权限）。
 
 ---
 
@@ -216,12 +221,12 @@ class RunnerAdapter(Protocol):
 
 | 统一字段 | `shell`（Phase 1） | `agy 1.6.4`（Phase 1，已实测） | `codex-cli 0.180.0`（Phase 2，已实测） |
 | :--- | :--- | :--- | :--- |
-| `mode="read_only"` | 白名单校验通过 + OS `readonly` | `--mode plan --output-format stream-json -p` + OS `readonly` | `codex exec -s read-only --json -o <last_msg>` + OS `readonly` |
-| `mode="workspace"` | `/bin/bash -lc` + OS `workspace` | `--mode accept-edits --output-format stream-json -p` + OS `workspace` | `codex exec -s workspace-write --json -o <last_msg>` + OS `workspace` |
-| `mode="full"` | 需 `host` 授权 | `--mode auto`（仅当授权 `approval_mode="auto"` 可附加 `--dangerously-skip-permissions`） | 需显式授权；注意 `--approve-for-me` 仍为 `workspace-write` 沙盒，与 `host` 写策略独立 |
-| `model` / `effort` | N/A | `--model <m> --effort <none\|low\|medium\|high\|xhigh\|max>` | `-m <m> --effort <level>` |
-| `session_id` 续聊 | N/A | `--resume <session_id>`（校验绑定 `project_root`） | `codex exec resume <session_id>`（校验绑定 `project_root`） |
-| 日志与辅助输出 | stdout/stderr | `--log-file <task_tmp>/agy.log` | `-o <task_tmp>/last_message.txt` |
+| `mode="read_only"` | 白名单校验通过 + OS `readonly`（直接 `argv`，无 `bash -lc`） | `--mode plan --output-format stream-json -p` + OS `readonly` | `codex -a never -s danger-full-access -C <cwd> exec --json --skip-git-repo-check -`（prompt 经 stdin，外层 OS `readonly` 隔离，禁用嵌套 Seatbelt） |
+| `mode="workspace"` | `/bin/bash -lc` + OS `effective_write_policy`（`workspace` 或 `readonly`） | `--mode accept-edits --output-format stream-json -p` + OS `effective_write_policy` | `codex -a never -s danger-full-access -C <cwd> exec --json --skip-git-repo-check -`（prompt 经 stdin，外层按 `effective_write_policy` 施加 `workspace` 或 `readonly` 隔离，禁用嵌套 Seatbelt） |
+| `mode="full"` | 需 `host` 授权 | `--mode auto`（仅当授权 `approval_mode="auto"` 可附加 `--dangerously-skip-permissions`） | 需显式 `host` 授权；`approval_mode="default"` 走 `codex -s workspace-write -C <cwd> exec --json --skip-git-repo-check -`；`approval_mode="auto"` 替换为 `codex -C <cwd> exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox -`（不带 `-s workspace-write`） |
+| `model` / `effort` | N/A | `--model <m> --effort <none\|low\|medium\|high\|xhigh\|max>` | `-m <m> --effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra\|persistent>` |
+| `session_id` 续聊 | N/A | `--resume <session_id>`（校验绑定 `(runner, project_root, policy_domain)`） | `codex <global_flags> exec resume --json --skip-git-repo-check <uuid> -`（强校验 UUID 且绑定 `(runner, project_root, policy_domain)`） |
+| 日志与辅助输出 | stdout/stderr | `--log-file <task_tmp>/agy.log` | 纯 JSONL stdout 有限状态机 + stdin 传 prompt（无 `-o last_message.txt`；运行态写入分桶 `CODEX_HOME`） |
 
 ---
 
