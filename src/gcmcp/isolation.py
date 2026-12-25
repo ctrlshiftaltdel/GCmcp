@@ -71,7 +71,7 @@ def _parse_env_bool_strict(name: str) -> tuple[bool | None, str | None]:
     return None, f"Invalid {name}={raw!r}; expected boolean (1/0/true/false/yes/no/on/off)"
 
 
-def _broad_forbidden_roots() -> set[Path]:
+def _broad_forbidden_root_keys() -> set[str]:
     candidates = [
         "/",
         "/Users",
@@ -89,59 +89,88 @@ def _broad_forbidden_roots() -> set[Path]:
         "/Applications",
         os.path.expanduser("~"),
     ]
-    roots: set[Path] = set()
+    keys: set[str] = set()
     for item in candidates:
         if not item:
             continue
         try:
-            roots.add(Path(os.path.realpath(item)))
-        except OSError:
+            keys.add(cfg_mod.path_comparison_key(item))
+        except (OSError, RuntimeError):
             continue
-    return roots
+    return keys
 
 
-def _broad_shared_install_roots() -> set[Path]:
+def _broad_shared_install_root_keys() -> set[str]:
     home = os.path.expanduser("~")
     candidates = [
         "/opt",
         "/opt/homebrew",
+        "/opt/homebrew/bin",
         "/usr/local",
+        "/usr/local/bin",
+        os.path.join(home, "Library"),
         os.path.join(home, ".local"),
         os.path.join(home, ".local", "share"),
         os.path.join(home, ".local", "bin"),
         os.path.join(home, ".config"),
         os.path.join(home, ".cache"),
+        os.path.join(home, ".ssh"),
+        os.path.join(home, ".codex"),
+        os.path.join(home, ".gemini"),
+        os.path.join(home, ".gemini", "antigravity-cli"),
         os.path.join(home, "Projects"),
         os.path.join(home, "Documents"),
         os.path.join(home, "Desktop"),
         os.path.join(home, "Downloads"),
     ]
-    roots = _broad_forbidden_roots()
+    keys = _broad_forbidden_root_keys()
     for item in candidates:
         if not item:
             continue
         try:
-            roots.add(cfg_mod.canonicalize_path(item))
-        except OSError:
+            keys.add(cfg_mod.path_comparison_key(item))
+        except (OSError, RuntimeError):
             continue
-    return roots
+    return keys
+
+
+def _sensitive_install_overlap_keys() -> tuple[str, ...]:
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(home, ".ssh"),
+        os.path.join(home, ".codex"),
+        os.path.join(home, ".gemini"),
+        os.path.join(home, ".gemini", "antigravity-cli"),
+    ]
+    out: list[str] = []
+    for item in candidates:
+        try:
+            out.append(cfg_mod.path_comparison_key(item))
+        except (OSError, RuntimeError):
+            continue
+    return tuple(dict.fromkeys(out))
 
 
 def is_overly_broad_root(path: str | Path) -> bool:
     try:
-        resolved = cfg_mod.canonicalize_path(path)
-    except OSError:
+        key = cfg_mod.path_comparison_key(path)
+    except (OSError, RuntimeError):
         return True
-    return resolved in _broad_forbidden_roots()
+    return key in _broad_forbidden_root_keys()
 
 
 def is_overly_broad_install_root(path: str | Path) -> bool:
-    """Reject overly broad system/home/shared parent dirs as a release install_root."""
+    """Reject overly broad system/home/shared parent dirs or credential roots as a release install_root."""
     try:
-        resolved = cfg_mod.canonicalize_path(path)
-    except OSError:
+        key = cfg_mod.path_comparison_key(path)
+    except (OSError, RuntimeError):
         return True
-    return resolved in _broad_shared_install_roots()
+    if key in _broad_shared_install_root_keys():
+        return True
+    for sens_key in _sensitive_install_overlap_keys():
+        if cfg_mod.paths_overlap_keys(key, sens_key):
+            return True
+    return False
 
 
 def _is_within_key(target_key: str, root_key: str) -> bool:
@@ -388,8 +417,8 @@ def _collect_runner_binaries(
 def _is_release_install_root(inst_root: Path) -> bool:
     """Check whether an explicitly supplied install_root carries a trusted release anchor."""
     manifest = cfg_mod.read_install_manifest(inst_root)
-    if manifest is not None and manifest.get("install_mode") == "release":
-        return True
+    if manifest is not None:
+        return manifest.get("install_mode") == "release"
     releases_dir = inst_root / "releases"
     if (
         releases_dir.is_dir()
@@ -429,7 +458,12 @@ def build_protected_paths(
         elif is_release:
             cur_link = inst_root / "current"
             if cur_link.exists():
-                eff_runtime_root = cfg_mod.canonicalize_path(cur_link)
+                cand_runtime = cfg_mod.canonicalize_path(cur_link)
+                releases_dir = cfg_mod.canonicalize_path(inst_root / "releases")
+                if _is_within_root(cand_runtime, releases_dir) and cand_runtime != releases_dir:
+                    eff_runtime_root = cand_runtime
+                else:
+                    eff_runtime_root = inst_root
             else:
                 eff_runtime_root = inst_root
         else:

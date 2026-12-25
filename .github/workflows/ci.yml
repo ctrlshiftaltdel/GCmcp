@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -45,7 +48,8 @@ jobs:
           FAKE_HOME="$RUNNER_TEMP/gcmcp-fake-home"
           INSTALL_ROOT="$RUNNER_TEMP/gcmcp-runtime-install"
           BUS_DIR="$RUNNER_TEMP/gcmcp-runtime-bus"
-          mkdir -p "$DIST_DIR" "$FAKE_HOME"
+          WORKSPACE="$RUNNER_TEMP/gcmcp-sbpl-workspace"
+          mkdir -p "$DIST_DIR" "$FAKE_HOME" "$WORKSPACE"
 
           uv run python scripts/build_release_bundle.py --out-dir "$DIST_DIR"
           BUNDLE_FILE="$(ls "$DIST_DIR"/gcmcp-runtime-v*.tar.gz | head -n 1)"
@@ -69,9 +73,44 @@ jobs:
             exit 1
           fi
 
-          # Verify doctor --json reports release mode
+          # Verify doctor --json reports healthy release mode
           HOME="$FAKE_HOME" GCMCP_BUS_DIR="$BUS_DIR" "$BUS_DIR/bin/gcmcp" doctor --json | \
-            uv run python -c "import json, sys; d = json.load(sys.stdin); assert d['install_mode'] == 'release', d; assert d['ok'] is True, d"
+            uv run python -c "import json, sys; d = json.load(sys.stdin); assert d['install_mode'] == 'release', d; assert d['ok'] is True, d; assert d['wrappers_ok'] is True, d; assert d['base_python_ok'] is True, d; assert d['release_tag'], d"
+
+          # Verify real macOS Seatbelt SBPL blocks writes to release install_root
+          HOME="$FAKE_HOME" GCMCP_BUS_DIR="$BUS_DIR" "$INSTALL_ROOT/current/.venv/bin/python" -I - "$INSTALL_ROOT" "$BUS_DIR" "$WORKSPACE" <<'PY'
+          from pathlib import Path
+          import subprocess, sys
+          from gcmcp import isolation
+          install_root = Path(sys.argv[1]).resolve()
+          bus_dir = Path(sys.argv[2]).resolve()
+          workspace = Path(sys.argv[3]).resolve()
+          task_tmp = bus_dir / "task_tmp" / "ci_sbpl_smoke"
+          task_tmp.mkdir(parents=True, exist_ok=True)
+          protected = isolation.build_protected_paths(
+              bus_dir=bus_dir,
+              install_root=install_root,
+              runtime_root=(install_root / "current").resolve(),
+              allowed_project_roots=(str(workspace),),
+          )
+          profile = isolation.build_sbpl_profile(
+              policy="workspace",
+              project_root=workspace,
+              task_tmp_dir=task_tmp,
+              bus_dir=bus_dir,
+              protected=protected,
+          )
+          for target in (install_root / "pwned.txt", install_root / "current" / "scripts" / "launcher.py"):
+              proc = subprocess.run(
+                  ["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", f'echo x >> "{target}"'],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              assert proc.returncode != 0, f"SBPL failed to block write to {target}"
+          assert not (install_root / "pwned.txt").exists()
+          print("Verified real Seatbelt SBPL write block on release install_root")
+          PY
 
           # Verify clean uninstall closed loop
           HOME="$FAKE_HOME" GCMCP_BUS_DIR="$BUS_DIR" "$BUS_DIR/bin/gcmcp" uninstall --no-launchagent --purge-bus --yes

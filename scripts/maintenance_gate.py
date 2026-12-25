@@ -38,6 +38,7 @@ MIN_SQLITE_VERSION = (3, 35, 0)
 
 DEFAULT_RELEASE_REPO = "ctrlshiftaltdel/GCmcp"
 SUPPORTED_SCHEMA_VERSION = 1
+MAX_TAR_MEMBER_BYTES = 50 * 1024 * 1024  # 50 MiB per-member safety cap
 
 TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -73,6 +74,13 @@ def _eprint(msg: str) -> None:
 def _info(msg: str) -> None:
     sys.stdout.write(f"==> {msg}\n")
     sys.stdout.flush()
+
+
+def _is_valid_repo_slug(repo: Any) -> bool:
+    if not isinstance(repo, str) or not REPO_RE.match(repo):
+        return False
+    owner, name = repo.split("/", 1)
+    return owner not in (".", "..") and name not in (".", "..")
 
 
 def _read_trusted_json_file(path: Path) -> dict[str, Any] | None:
@@ -114,7 +122,25 @@ def _canonical_path(path: str | Path) -> Path:
     return Path(os.path.realpath(os.path.expanduser(str(path))))
 
 
-def _broad_forbidden_roots() -> set[Path]:
+def _path_cmp_key(path: str | Path) -> str:
+    """Case-aware comparison key (case-insensitive on macOS darwin, preserving Unicode ß via .lower())."""
+    canon = str(_canonical_path(path)).rstrip("/") or "/"
+    return canon.lower() if sys.platform == "darwin" else canon
+
+
+def _keys_overlap(ka: str, kb: str) -> bool:
+    ka = ka.rstrip("/") or "/"
+    kb = kb.rstrip("/") or "/"
+    if ka == kb or ka == "/" or kb == "/":
+        return True
+    return kb.startswith(ka + "/") or ka.startswith(kb + "/")
+
+
+def _paths_overlap(a: str | Path, b: str | Path) -> bool:
+    return _keys_overlap(_path_cmp_key(a), _path_cmp_key(b))
+
+
+def _broad_forbidden_root_keys() -> set[str]:
     candidates = [
         "/",
         "/Users",
@@ -132,70 +158,91 @@ def _broad_forbidden_roots() -> set[Path]:
         "/Applications",
         os.path.expanduser("~"),
     ]
-    roots: set[Path] = set()
+    keys: set[str] = set()
     for item in candidates:
         if not item:
             continue
         try:
-            roots.add(_canonical_path(item))
+            keys.add(_path_cmp_key(item))
         except OSError:
             continue
-    return roots
+    return keys
 
 
-def _broad_shared_install_roots() -> set[Path]:
+def _broad_shared_install_root_keys() -> set[str]:
     home = os.path.expanduser("~")
     candidates = [
         "/opt",
         "/opt/homebrew",
+        "/opt/homebrew/bin",
         "/usr/local",
+        "/usr/local/bin",
+        os.path.join(home, "Library"),
         os.path.join(home, ".local"),
         os.path.join(home, ".local", "share"),
         os.path.join(home, ".local", "bin"),
         os.path.join(home, ".config"),
         os.path.join(home, ".cache"),
+        os.path.join(home, ".ssh"),
+        os.path.join(home, ".codex"),
+        os.path.join(home, ".gemini"),
+        os.path.join(home, ".gemini", "antigravity-cli"),
         os.path.join(home, "Projects"),
         os.path.join(home, "Documents"),
         os.path.join(home, "Desktop"),
         os.path.join(home, "Downloads"),
     ]
-    roots = _broad_forbidden_roots()
+    keys = _broad_forbidden_root_keys()
     for item in candidates:
         if not item:
             continue
         try:
-            roots.add(_canonical_path(item))
+            keys.add(_path_cmp_key(item))
         except OSError:
             continue
-    return roots
+    return keys
+
+
+def _sensitive_overlap_keys() -> list[str]:
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(home, ".ssh"),
+        os.path.join(home, ".codex"),
+        os.path.join(home, ".gemini"),
+        os.path.join(home, ".gemini", "antigravity-cli"),
+        os.path.join(home, "Library"),
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+    ]
+    out: list[str] = []
+    for item in candidates:
+        if not item:
+            continue
+        try:
+            out.append(_path_cmp_key(item))
+        except OSError:
+            continue
+    return out
 
 
 def _is_overly_broad_root(path: str | Path) -> bool:
     try:
-        return _canonical_path(path) in _broad_forbidden_roots()
+        return _path_cmp_key(path) in _broad_forbidden_root_keys()
     except OSError:
         return True
 
 
 def _is_overly_broad_install_root(path: str | Path) -> bool:
     try:
-        return _canonical_path(path) in _broad_shared_install_roots()
+        key = _path_cmp_key(path)
+        if key in _broad_shared_install_root_keys():
+            return True
+        for sens in _sensitive_overlap_keys():
+            if _keys_overlap(key, sens):
+                return True
+        return False
     except OSError:
         return True
-
-
-def _paths_overlap(a: str | Path, b: str | Path) -> bool:
-    ca = str(_canonical_path(a)).rstrip("/") or "/"
-    cb = str(_canonical_path(b)).rstrip("/") or "/"
-    if sys.platform == "darwin":
-        ca_k = ca.lower()
-        cb_k = cb.lower()
-    else:
-        ca_k = ca
-        cb_k = cb
-    if ca_k == cb_k or ca_k == "/" or cb_k == "/":
-        return True
-    return cb_k.startswith(ca_k + "/") or ca_k.startswith(cb_k + "/")
 
 
 def _looks_like_source_repo(path: Path) -> bool:
@@ -272,6 +319,19 @@ def _plist_bus_dir(plist_path: Path) -> Path | None:
     return None
 
 
+def _infer_install_root_from_runtime(rt: Path) -> Path:
+    """Resolve `install_root` from a discovered `runtime_root` without misclassifying editable repos under `releases/`."""
+    if rt.parent.name == "releases":
+        meta = _read_trusted_json_file(rt / RELEASE_META_FILENAME)
+        if meta is not None and meta.get("install_mode") == "release":
+            return rt.parent.parent
+        if not rt.exists():
+            parent_manifest = _read_trusted_json_file(rt.parent.parent / INSTALL_MANIFEST_FILENAME)
+            if parent_manifest is not None and parent_manifest.get("install_mode") == "release":
+                return rt.parent.parent
+    return rt
+
+
 def _detect_active_install_root(bus_dir: Path) -> Path | None:
     """Infer the currently active install_root from `$BUS_DIR/bin/gcmcp-worker`."""
     worker_bin = bus_dir / "bin" / "gcmcp-worker"
@@ -282,10 +342,7 @@ def _detect_active_install_root(bus_dir: Path) -> Path | None:
             target = Path(os.path.realpath(str(worker_bin)))
             # Phase 2 direct symlink: <root>/.venv/bin/gcmcp-worker
             if len(target.parents) >= 3 and target.parents[1].name == ".venv":
-                rt = target.parents[2]
-                if rt.parent.name == "releases":
-                    return rt.parent.parent
-                return rt
+                return _infer_install_root_from_runtime(target.parents[2])
         except OSError:
             return None
         return None
@@ -308,10 +365,7 @@ def _detect_active_install_root(bus_dir: Path) -> Path | None:
                     lp = lp.resolve()
                 except OSError:
                     pass
-                rt = lp.parent.parent
-                if rt.parent.name == "releases":
-                    return rt.parent.parent
-                return rt
+                return _infer_install_root_from_runtime(lp.parent.parent)
     return None
 
 
@@ -396,18 +450,23 @@ def _acquire_ordered_locks(lock_paths: list[Path], *, timeout: float) -> list[in
     """Acquire exclusive flocks in canonical lexicographical path order to prevent AB-BA deadlocks."""
     dedup: dict[str, Path] = {}
     for lp in lock_paths:
-        key = str(_canonical_path(lp))
+        key = _path_cmp_key(lp)
         dedup[key] = lp
     ordered = [dedup[k] for k in sorted(dedup.keys())]
     fds: list[int] = []
-    for lp in ordered:
-        fd = _open_flock_ex(lp, timeout=timeout)
-        if fd is None:
-            for held in reversed(fds):
-                _close_flock(held)
-            return None
-        fds.append(fd)
-    return fds
+    try:
+        for lp in ordered:
+            fd = _open_flock_ex(lp, timeout=timeout)
+            if fd is None:
+                for held in reversed(fds):
+                    _close_flock(held)
+                return None
+            fds.append(fd)
+        return fds
+    except Exception:
+        for held in reversed(fds):
+            _close_flock(held)
+        raise
 
 
 def _release_locks(fds: list[int] | None) -> None:
@@ -569,15 +628,32 @@ def _clear_maintenance_drain(bus_dir: Path) -> None:
 
 def _is_outside_dir(candidate: Path, root: Path) -> bool:
     try:
-        cand_real = _canonical_path(candidate)
-        root_real = _canonical_path(root)
-        return cand_real != root_real and root_real not in cand_real.parents
+        ck = _path_cmp_key(candidate)
+        rk = _path_cmp_key(root)
+        return ck != rk and not ck.startswith(rk.rstrip("/") + "/")
     except OSError:
         return False
 
 
+def _probe_isolated_python(candidate: Path) -> bool:
+    """Verify candidate is a real executable Python >= 3.9 that runs cleanly under `-I -S` (rejects CLT stub)."""
+    if not candidate.is_file() or not os.access(str(candidate), os.X_OK):
+        return False
+    try:
+        proc = subprocess.run(
+            [str(candidate), "-I", "-S", "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 def _resolve_base_python(install_root: Path, runtime_root: Path | None = None) -> str:
-    """Resolve base Python outside `<install_root>` (pyvenv.cfg home -> uv python find -> /usr/bin/python3)."""
+    """Resolve a live base Python outside `<install_root>` (pyvenv.cfg home -> uv python find -> /usr/bin/python3)."""
     eff_rt = runtime_root or install_root
     candidates: list[Path] = []
     pyvenv_cfg = eff_rt / ".venv" / "pyvenv.cfg"
@@ -598,11 +674,18 @@ def _resolve_base_python(install_root: Path, runtime_root: Path | None = None) -
             candidates.append(Path(proc.stdout.strip()))
     candidates.append(Path("/usr/bin/python3"))
 
+    seen: set[str] = set()
     for cand in candidates:
-        if cand.is_file() and os.access(str(cand), os.X_OK):
-            if _is_outside_dir(cand, install_root) and _is_outside_dir(cand, eff_rt):
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        if _is_outside_dir(cand, install_root) and _is_outside_dir(cand, eff_rt):
+            if _probe_isolated_python(cand):
                 return str(cand)
-    return "/usr/bin/python3"
+    raise RuntimeError(
+        f"Unable to locate a working external base Python >= 3.9 outside {install_root} (fail-closed)."
+    )
 
 
 def _write_atomic_bytes(dst: Path, content: bytes, mode: int = 0o600) -> None:
@@ -850,10 +933,24 @@ def _sha256_file(path: Path) -> str:
 
 def _parse_sha256sums(checksums_path: Path, target_filename: str) -> str:
     """Strictly parse SHA256SUMS.txt for `target_filename`; reject missing, duplicate, or invalid digests."""
-    if not checksums_path.is_file() or checksums_path.is_symlink():
-        raise RuntimeError(f"Missing or invalid checksums file: {checksums_path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(checksums_path), flags)
+    except OSError as exc:
+        raise RuntimeError(f"Missing or invalid checksums file: {checksums_path}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+            raise RuntimeError(f"Invalid checksums file: {checksums_path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            content = fh.read().decode("utf-8", errors="strict")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
     matches: list[str] = []
-    for raw_line in checksums_path.read_text(encoding="utf-8", errors="strict").splitlines():
+    for raw_line in content.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -871,16 +968,18 @@ def _parse_sha256sums(checksums_path: Path, target_filename: str) -> str:
     return matches[0]
 
 
-def _validate_safe_rel_path(rel: str) -> Path:
-    if not rel or "\x00" in rel or rel.startswith("/") or rel.startswith("\\"):
+def _validate_safe_rel_path(rel: str, *, allow_trailing_slash: bool = False) -> tuple[Path, list[str]]:
+    """Strictly validate raw POSIX relative path (never relies on Path().parts collapsing `.` or `//`)."""
+    if not rel or "\x00" in rel or "\\" in rel or rel.startswith("/"):
         raise RuntimeError(f"Unsafe relative path in archive/manifest: {rel!r}")
-    p = Path(rel)
-    if p.is_absolute():
-        raise RuntimeError(f"Absolute path forbidden in archive/manifest: {rel!r}")
-    for part in p.parts:
+    trimmed = rel[:-1] if (allow_trailing_slash and rel.endswith("/")) else rel
+    if not trimmed or trimmed.endswith("/"):
+        raise RuntimeError(f"Malformed relative path in archive/manifest: {rel!r}")
+    parts = trimmed.split("/")
+    for part in parts:
         if part in ("", ".", ".."):
-            raise RuntimeError(f"Traversal/dot segment forbidden in archive/manifest: {rel!r}")
-    return p
+            raise RuntimeError(f"Traversal/dot/empty segment forbidden in archive/manifest: {rel!r}")
+    return Path(*parts), parts
 
 
 def _verify_and_extract_bundle(
@@ -889,68 +988,105 @@ def _verify_and_extract_bundle(
     expected_tag: str,
     dest_dir: Path,
 ) -> tuple[Path, dict[str, Any]]:
-    """3-layer integrity verification (Layers 1 & 2) + safe member-by-member tar extraction."""
+    """3-layer integrity verification (Layers 1 & 2) + safe member-by-member tar extraction on a single FD."""
     if not TAG_RE.match(expected_tag):
         raise RuntimeError(f"Invalid release tag format: {expected_tag!r}")
-    if not bundle_path.is_file() or bundle_path.is_symlink():
-        raise RuntimeError(f"Missing or invalid bundle file: {bundle_path}")
 
-    # Layer 1: Archive-level SHA-256
     expected_tar_sha = _parse_sha256sums(checksums_path, bundle_path.name)
-    actual_tar_sha = _sha256_file(bundle_path)
-    if actual_tar_sha != expected_tar_sha:
-        raise RuntimeError(
-            f"Bundle SHA-256 mismatch for {bundle_path.name}: expected {expected_tar_sha}, got {actual_tar_sha}"
-        )
 
-    # Layer 2: Safe tar pre-inspection & manual extraction (no symlinks, hardlinks, devices, or '..')
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    top_dirs: set[str] = set()
+    # Open bundle ONCE with O_NOFOLLOW so Layer 1 SHA-256 and Layer 2 tar extraction share the exact same inode/FD.
+    b_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        b_fd = os.open(str(bundle_path), b_flags)
+    except OSError as exc:
+        raise RuntimeError(f"Missing or invalid bundle file: {bundle_path}") from exc
+
+    top_name: str
     extracted_files: set[str] = set()
+    try:
+        b_st = os.fstat(b_fd)
+        if not stat.S_ISREG(b_st.st_mode):
+            raise RuntimeError(f"Bundle is not a regular file: {bundle_path}")
+        with os.fdopen(b_fd, "rb") as b_fh:
+            b_fd = -1
+            h = hashlib.sha256()
+            while True:
+                chunk = b_fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+            actual_tar_sha = h.hexdigest()
+            if actual_tar_sha != expected_tar_sha:
+                raise RuntimeError(
+                    f"Bundle SHA-256 mismatch for {bundle_path.name}: expected {expected_tar_sha}, got {actual_tar_sha}"
+                )
+            b_fh.seek(0)
 
-    with tarfile.open(str(bundle_path), mode="r:gz") as tf:
-        members = tf.getmembers()
-        if not members:
-            raise RuntimeError("Empty release bundle archive")
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            top_dirs: set[str] = set()
+            seen_member_keys: set[str] = set()
+            validated_members: list[tuple[tarfile.TarInfo, Path, list[str]]] = []
 
-        # Pre-check ALL members before writing anything to disk.
-        for m in members:
-            if m.issym() or m.islnk() or m.ischr() or m.isblk() or m.isfifo() or m.isdev():
-                raise RuntimeError(f"Forbidden non-regular/link/device tar member: {m.name!r}")
-            if not (m.isfile() or m.isdir()):
-                raise RuntimeError(f"Unsupported tar member type for: {m.name!r}")
-            rel = _validate_safe_rel_path(m.name)
-            top_dirs.add(rel.parts[0])
+            with tarfile.open(fileobj=b_fh, mode="r:gz") as tf:
+                members = tf.getmembers()
+                if not members:
+                    raise RuntimeError("Empty release bundle archive")
 
-        if len(top_dirs) != 1:
-            raise RuntimeError(f"Bundle archive must have exactly one top-level directory, found: {sorted(top_dirs)}")
-        top_name = next(iter(top_dirs))
+                # Pre-check ALL members before writing anything to disk.
+                for m in members:
+                    if m.issym() or m.islnk() or m.ischr() or m.isblk() or m.isfifo() or m.isdev():
+                        raise RuntimeError(f"Forbidden non-regular/link/device tar member: {m.name!r}")
+                    if not (m.isfile() or m.isdir()):
+                        raise RuntimeError(f"Unsupported tar member type for: {m.name!r}")
+                    if m.isfile() and (m.size < 0 or m.size > MAX_TAR_MEMBER_BYTES):
+                        raise RuntimeError(f"Tar member exceeds size cap ({m.size} bytes): {m.name!r}")
+                    rel_p, parts = _validate_safe_rel_path(m.name, allow_trailing_slash=m.isdir())
+                    if m.isfile() and len(parts) < 2:
+                        raise RuntimeError(f"Top-level regular file forbidden in archive: {m.name!r}")
+                    norm_key = "/".join(parts)
+                    cmp_key = norm_key.lower() if sys.platform == "darwin" else norm_key
+                    if cmp_key in seen_member_keys:
+                        raise RuntimeError(f"Duplicate tar member path: {m.name!r}")
+                    seen_member_keys.add(cmp_key)
+                    top_dirs.add(parts[0])
+                    validated_members.append((m, rel_p, parts))
 
-        for m in members:
-            rel = _validate_safe_rel_path(m.name)
-            target = dest_dir / rel
-            if m.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-                os.chmod(str(target), 0o755)
-            elif m.isfile():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                src_fh = tf.extractfile(m)
-                if src_fh is None:
-                    raise RuntimeError(f"Unable to read tar member: {m.name!r}")
-                safe_mode = 0o755 if (m.mode & 0o111) else 0o644
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                fd = os.open(str(target), flags, safe_mode)
-                try:
-                    while True:
-                        buf = src_fh.read(65536)
-                        if not buf:
-                            break
-                        os.write(fd, buf)
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-                rel_inside = Path(*rel.parts[1:]).as_posix()
-                extracted_files.add(rel_inside)
+                if len(top_dirs) != 1:
+                    raise RuntimeError(
+                        f"Bundle archive must have exactly one top-level directory, found: {sorted(top_dirs)}"
+                    )
+                top_name = next(iter(top_dirs))
+
+                for m, rel_p, parts in validated_members:
+                    target = dest_dir / rel_p
+                    if m.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        os.chmod(str(target), 0o755)
+                    elif m.isfile():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        src_fh = tf.extractfile(m)
+                        if src_fh is None:
+                            raise RuntimeError(f"Unable to read tar member: {m.name!r}")
+                        safe_mode = 0o755 if (m.mode & 0o111) else 0o644
+                        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                        fd = os.open(str(target), flags, safe_mode)
+                        written = 0
+                        try:
+                            while True:
+                                buf = src_fh.read(65536)
+                                if not buf:
+                                    break
+                                written += len(buf)
+                                if written > MAX_TAR_MEMBER_BYTES:
+                                    raise RuntimeError(f"Extracted tar member exceeded size cap: {m.name!r}")
+                                os.write(fd, buf)
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        extracted_files.add("/".join(parts[1:]))
+    finally:
+        if b_fd >= 0:
+            os.close(b_fd)
 
     bundle_root = dest_dir / top_name
     manifest_path = bundle_root / "RELEASE_MANIFEST.json"
@@ -985,14 +1121,14 @@ def _verify_and_extract_bundle(
         raise RuntimeError(f"Bundle contains unexpected unlisted files: {sorted(unexpected)}")
 
     for rel_str, meta in files_map.items():
-        rel_p = _validate_safe_rel_path(rel_str)
+        rel_p, _ = _validate_safe_rel_path(rel_str)
         if not isinstance(meta, dict):
             raise RuntimeError(f"Invalid manifest entry for {rel_str!r}")
         exp_sha = meta.get("sha256")
         exp_size = meta.get("size")
         if not isinstance(exp_sha, str) or not SHA256_RE.match(exp_sha):
             raise RuntimeError(f"Invalid sha256 in manifest for {rel_str!r}")
-        if not isinstance(exp_size, int) or exp_size < 0:
+        if not isinstance(exp_size, int) or exp_size < 0 or exp_size > MAX_TAR_MEMBER_BYTES:
             raise RuntimeError(f"Invalid size in manifest for {rel_str!r}")
         fpath = bundle_root / rel_p
         if not fpath.is_file() or fpath.is_symlink():
@@ -1015,10 +1151,11 @@ def _verify_and_extract_bundle(
 
 
 def _curl_resolve_latest_tag(repo: str) -> str:
-    if not REPO_RE.match(repo):
+    if not _is_valid_repo_slug(repo):
         raise RuntimeError(f"Invalid GitHub repository slug: {repo!r}")
     curl_bin = "/usr/bin/curl" if Path("/usr/bin/curl").is_file() else (shutil.which("curl") or "curl")
     url = f"https://github.com/{repo}/releases/latest"
+    expected_prefix = f"https://github.com/{repo}/releases/tag/"
     proc = subprocess.run(
         [curl_bin, "-fsSI", "--proto", "=https", "--tlsv1.2", "--proto-redir", "=https", url],
         capture_output=True,
@@ -1031,10 +1168,9 @@ def _curl_resolve_latest_tag(repo: str) -> str:
     for line in proc.stdout.splitlines():
         if line.lower().startswith("location:"):
             loc = line.split(":", 1)[1].strip()
-            m = re.search(r"/releases/tag/([^/?#\s]+)$", loc)
-            if m:
-                tag = m.group(1)
-                if TAG_RE.match(tag):
+            if loc.startswith(expected_prefix):
+                tag = loc[len(expected_prefix):].split("?", 1)[0].split("#", 1)[0]
+                if "/" not in tag and TAG_RE.match(tag):
                     return tag
     raise RuntimeError(f"Unable to extract valid release tag from redirect headers for {repo}")
 
@@ -1085,12 +1221,15 @@ def _prebuild_release_dir(
     target_dir = releases_dir / expected_tag
     if active_runtime_root is not None:
         try:
-            if _canonical_path(target_dir) == _canonical_path(active_runtime_root):
+            if _path_cmp_key(target_dir) == _path_cmp_key(active_runtime_root):
                 target_dir = releases_dir / f"{expected_tag}-{uuid.uuid4().hex[:8]}"
         except OSError:
             pass
+
+    if target_dir.is_symlink():
+        target_dir.unlink()
     elif target_dir.exists():
-        # Clean leftover failed/unreferenced directory with same tag if not active.
+        # Clean leftover stale/unreferenced directory with same tag (guaranteed != active_runtime_root).
         shutil.rmtree(target_dir)
 
     created_target = False
@@ -1188,6 +1327,11 @@ def _prebuild_release_dir(
     except Exception:
         if created_target and target_dir.exists():
             shutil.rmtree(target_dir, ignore_errors=True)
+        try:
+            if releases_dir.is_dir() and not any(releases_dir.iterdir()):
+                releases_dir.rmdir()
+        except OSError:
+            pass
         raise
     finally:
         if stage_dir.exists():
@@ -1297,6 +1441,18 @@ def _resolve_live_drain_target(
     return "abort", "LaunchAgent reports no active PID, yet worker.lock is still held by a running process."
 
 
+def _check_active_root_matches(install_root: Path, bus_dir: Path, action_name: str) -> bool:
+    """Fail-closed if `$BUS_DIR` is actively managed by a different `install_root`."""
+    active_root = _detect_active_install_root(bus_dir)
+    if active_root is not None and _path_cmp_key(active_root) != _path_cmp_key(install_root):
+        _eprint(
+            f"Refusing {action_name}: active GCmcp in {bus_dir} belongs to {active_root}, "
+            f"not {install_root}. Run `{action_name}` from the active installation or pass --switch-install-root during install."
+        )
+        return False
+    return True
+
+
 def _run_restart(install_root: Path, bus_dir: Path, plist_path: Path) -> int:
     if not plist_path.is_file():
         _eprint(f"LaunchAgent plist not found: {plist_path}")
@@ -1370,13 +1526,16 @@ def _run_version_change(
     # Check bus_dir consistency with existing plist (unless --no-launchagent).
     if not no_launchagent:
         p_bus = _plist_bus_dir(plist_path)
-        if p_bus is not None and p_bus != bus_dir:
+        if p_bus is not None and _path_cmp_key(p_bus) != _path_cmp_key(bus_dir):
             _eprint(f"Refusing maintenance: GCMCP_BUS_DIR ({bus_dir}) differs from LaunchAgent plist ({p_bus}).")
             return 1
 
+    if is_update and not _check_active_root_matches(install_root, bus_dir, "update"):
+        return 1
+
     switching = (
         prev_install_root is not None
-        and _canonical_path(prev_install_root) != _canonical_path(install_root)
+        and _path_cmp_key(prev_install_root) != _path_cmp_key(install_root)
     )
     if switching and not switch_install_root:
         _eprint(
@@ -1647,13 +1806,13 @@ def _run_release_install_or_update(
     """Prebuild immutable release dir (zero downtime), then atomically switch under offline maintenance locks."""
     if not no_launchagent:
         p_bus = _plist_bus_dir(plist_path)
-        if p_bus is not None and _canonical_path(p_bus) != _canonical_path(bus_dir):
+        if p_bus is not None and _path_cmp_key(p_bus) != _path_cmp_key(bus_dir):
             _eprint(f"Refusing release install: GCMCP_BUS_DIR ({bus_dir}) differs from LaunchAgent plist ({p_bus}).")
             return 1
 
     switching = (
         prev_install_root is not None
-        and _canonical_path(prev_install_root) != _canonical_path(install_root)
+        and _path_cmp_key(prev_install_root) != _path_cmp_key(install_root)
     )
     if switching and not switch_install_root:
         _eprint(
@@ -1683,7 +1842,11 @@ def _run_release_install_or_update(
     worker_pid = launchd_pid or (caps.get("worker_pid") if isinstance(caps, dict) else None)
 
     active_check_root = prev_install_root if switching and prev_install_root is not None else install_root
-    first_switch = _is_phase2_first_switch(active_check_root, bus_dir) if (bus_dir / "bin" / "gcmcp-worker").exists() or (bus_dir / "bin" / "gcmcp-worker").is_symlink() else False
+    first_switch = (
+        _is_phase2_first_switch(active_check_root, bus_dir)
+        if ((bus_dir / "bin" / "gcmcp-worker").exists() or (bus_dir / "bin" / "gcmcp-worker").is_symlink())
+        else False
+    )
 
     lock_check_roots = [install_root]
     if switching and prev_install_root is not None:
@@ -1904,10 +2067,17 @@ def _run_release_update(
     bundle_file: str | None,
     checksums_file: str | None,
 ) -> int:
+    if bool(bundle_file) != bool(checksums_file):
+        _eprint("Error: --bundle-file and --checksums-file must be provided together (fail-closed).")
+        return 2
+
+    if not check_only and not _check_active_root_matches(install_root, bus_dir, "update"):
+        return 1
+
     manifest = _read_trusted_json_file(install_root / INSTALL_MANIFEST_FILENAME) or {}
     release_meta = _read_trusted_json_file(runtime_root / RELEASE_META_FILENAME) or {}
     repo = repo_override or manifest.get("repo") or DEFAULT_RELEASE_REPO
-    if not isinstance(repo, str) or not REPO_RE.match(repo):
+    if not _is_valid_repo_slug(repo):
         _eprint(f"Invalid release repository slug: {repo!r}")
         return 1
     current_tag = release_meta.get("tag") or manifest.get("tag")
@@ -1933,13 +2103,13 @@ def _run_release_update(
         _info(f"GCmcp is already at {target_tag}; pass --force to reinstall.")
         return 0
 
+    dl_parent = install_root / ".staging"
     dl_dir: Path | None = None
     try:
         if bundle_file and checksums_file:
             bpath = Path(os.path.expanduser(bundle_file)).resolve()
             cpath = Path(os.path.expanduser(checksums_file)).resolve()
         else:
-            dl_parent = install_root / ".staging"
             dl_parent.mkdir(mode=0o700, exist_ok=True)
             dl_dir = dl_parent / f"dl-{os.getpid()}-{int(time.time() * 1000)}"
             dl_dir.mkdir(mode=0o700, exist_ok=False)
@@ -1971,6 +2141,11 @@ def _run_release_update(
     finally:
         if dl_dir is not None and dl_dir.exists():
             shutil.rmtree(dl_dir, ignore_errors=True)
+        try:
+            if dl_parent.is_dir() and not any(dl_parent.iterdir()):
+                dl_parent.rmdir()
+        except OSError:
+            pass
 
 
 def _run_uninstall(
@@ -1986,16 +2161,50 @@ def _run_uninstall(
     force: bool,
     no_launchagent: bool,
 ) -> int:
-    if purge_bus and not yes:
-        if not sys.stdin.isatty():
-            _eprint("Refusing --purge-bus in non-interactive mode without --yes.")
+    # Front-load ALL static path, manifest, active-root, and plist checks BEFORE any unload or deletion!
+    if not no_launchagent:
+        p_bus = _plist_bus_dir(plist_path)
+        if p_bus is not None and _path_cmp_key(p_bus) != _path_cmp_key(bus_dir):
+            _eprint(f"Refusing uninstall: GCMCP_BUS_DIR ({bus_dir}) differs from LaunchAgent plist ({p_bus}).")
             return 1
-        sys.stdout.write(f"Confirm deleting ALL GCmcp bus data in {bus_dir}? [y/N]: ")
-        sys.stdout.flush()
-        ans = sys.stdin.readline().strip().lower()
-        if ans not in ("y", "yes"):
-            _eprint("Uninstall cancelled by user.")
+
+    if not _check_active_root_matches(install_root, bus_dir, "uninstall"):
+        return 1
+
+    if install_mode == "release":
+        if _is_overly_broad_install_root(install_root):
+            _eprint(f"Refusing to delete overly broad/sensitive install_root: {install_root}")
             return 1
+        if _looks_like_source_repo(install_root):
+            _eprint(f"Refusing to delete install_root that contains source repo files: {install_root}")
+            return 1
+        manifest = _read_trusted_json_file(install_root / INSTALL_MANIFEST_FILENAME)
+        if manifest is None or manifest.get("install_mode") != "release":
+            _eprint(
+                f"Refusing to delete install_root without a trusted release manifest: {install_root}"
+            )
+            return 1
+
+    if purge_bus:
+        home = Path.home()
+        protected_never_touch = (home / ".ssh", home / ".codex", home / ".gemini", home / ".gemini" / "antigravity-cli")
+        if _is_overly_broad_root(bus_dir):
+            _eprint(f"Refusing --purge-bus on overly broad directory: {bus_dir}")
+            return 1
+        for p_dir in protected_never_touch:
+            if _paths_overlap(bus_dir, p_dir):
+                _eprint(f"Refusing --purge-bus: {bus_dir} overlaps protected directory {p_dir}")
+                return 1
+        if not yes:
+            if not sys.stdin.isatty():
+                _eprint("Refusing --purge-bus in non-interactive mode without --yes.")
+                return 1
+            sys.stdout.write(f"Confirm deleting ALL GCmcp bus data in {bus_dir}? [y/N]: ")
+            sys.stdout.flush()
+            ans = sys.stdin.readline().strip().lower()
+            if ans not in ("y", "yes"):
+                _eprint("Uninstall cancelled by user.")
+                return 1
 
     state, launchd_pid = ("not_installed", None) if no_launchagent else _launchagent_state(plist_path)
     was_loaded = state == "loaded"
@@ -2018,6 +2227,7 @@ def _run_uninstall(
         return 1
 
     drain_set = False
+    unloaded = False
     exclusive_fds: list[int] | None = None
     try:
         if was_loaded:
@@ -2044,16 +2254,19 @@ def _run_uninstall(
             )
             return 1
 
-        if not no_launchagent:
-            if was_loaded:
-                subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True, text=True, check=False)
-            if plist_path.is_file() or plist_path.is_symlink():
-                plist_path.unlink()
+        if not no_launchagent and was_loaded:
+            subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True, text=True, check=False)
+            unloaded = True
 
         excl_targets = [maint_lock_path, bus_dir / "worker.lock"]
         exclusive_fds = _acquire_ordered_locks(excl_targets, timeout=6.0)
         if exclusive_fds is None:
             _eprint("Failed acquiring exclusive maintenance & worker locks within 6s; refusing uninstall.")
+            if drain_set:
+                _clear_maintenance_drain(bus_dir)
+                drain_set = False
+            if unloaded:
+                subprocess.run(["launchctl", "load", "-w", str(plist_path)], check=False)
             return 1
 
         running_ids, committing_ids, pending_cleanup_ids = _db_query_status(bus_dir)
@@ -2062,25 +2275,33 @@ def _run_uninstall(
                 f"Refusing uninstall: DB still has active/unrecovered tasks "
                 f"(running={running_ids}, committing={committing_ids}, cleanup_pending={pending_cleanup_ids})."
             )
+            _release_locks(exclusive_fds)
+            if drain_set:
+                _clear_maintenance_drain(bus_dir)
+                drain_set = False
+            if unloaded:
+                subprocess.run(["launchctl", "load", "-w", str(plist_path)], check=False)
             return 1
 
         if drain_set:
             _clear_maintenance_drain(bus_dir)
             drain_set = False
 
+        # Safe to delete LaunchAgent plist only AFTER exclusive locks & final DB check pass.
+        if not no_launchagent and (plist_path.is_file() or plist_path.is_symlink()):
+            plist_path.unlink()
+
         # Remove ~/.local/bin/gcmcp* ONLY if symlink points to $BUS_DIR/bin/gcmcp*.
         local_bin = Path.home() / ".local" / "bin"
-        canon_bus_bin = _canonical_path(bus_dir / "bin")
+        canon_bus_bin_key = _path_cmp_key(bus_dir / "bin")
         for name in ("gcmcp", "gcmcp-worker", "gcmcp-mcp"):
             link = local_bin / name
             if link.is_symlink():
                 try:
                     raw_target = Path(os.readlink(str(link)))
-                    resolved_target = _canonical_path(
-                        raw_target if raw_target.is_absolute() else (link.parent / raw_target)
-                    )
-                    expected_target = canon_bus_bin / name
-                    if resolved_target == expected_target:
+                    resolved_target = raw_target if raw_target.is_absolute() else (link.parent / raw_target)
+                    expected_target = Path(canon_bus_bin_key) / name
+                    if _path_cmp_key(resolved_target) == str(expected_target):
                         link.unlink()
                 except OSError:
                     pass
@@ -2104,16 +2325,6 @@ def _run_uninstall(
         _release_locks(exclusive_fds)
 
         if install_mode == "release":
-            manifest = _read_trusted_json_file(install_root / INSTALL_MANIFEST_FILENAME)
-            if _is_overly_broad_install_root(install_root):
-                _eprint(f"Refusing to delete overly broad install_root: {install_root}")
-                return 1
-            if _looks_like_source_repo(install_root):
-                _eprint(f"Refusing to delete install_root that contains source repo files: {install_root}")
-                return 1
-            if manifest is not None and manifest.get("install_mode") != "release":
-                _eprint(f"Refusing to delete install_root with non-release manifest: {manifest.get('install_mode')!r}")
-                return 1
             try:
                 os.chdir(str(Path.home()))
             except OSError:
@@ -2142,15 +2353,6 @@ def _run_uninstall(
             _info(f"Uninstalled GCmcp control-plane hooks for editable repo: {install_root}")
 
         if purge_bus:
-            home = Path.home()
-            protected_never_touch = (home / ".codex", home / ".gemini" / "antigravity-cli")
-            if _is_overly_broad_root(bus_dir):
-                _eprint(f"Refusing --purge-bus on overly broad directory: {bus_dir}")
-                return 1
-            for p_dir in protected_never_touch:
-                if _paths_overlap(bus_dir, p_dir):
-                    _eprint(f"Refusing --purge-bus: {bus_dir} overlaps protected runner directory {p_dir}")
-                    return 1
             if bus_dir.is_dir() and not bus_dir.is_symlink():
                 shutil.rmtree(bus_dir)
                 _info(f"Purged bus directory: {bus_dir}")
@@ -2228,11 +2430,11 @@ def main(argv: list[str] | None = None) -> None:
         if not TAG_RE.match(args.tag):
             _eprint(f"Invalid --tag {args.tag!r}")
             sys.exit(1)
-        if not REPO_RE.match(args.repo):
+        if not _is_valid_repo_slug(args.repo):
             _eprint(f"Invalid --repo {args.repo!r}")
             sys.exit(1)
         if _is_overly_broad_install_root(target_install_root):
-            _eprint(f"Refusing overly broad --install-root: {target_install_root}")
+            _eprint(f"Refusing overly broad/sensitive --install-root: {target_install_root}")
             sys.exit(1)
         if _is_overly_broad_root(bus_dir):
             _eprint(f"Refusing overly broad --bus-dir: {bus_dir}")
@@ -2252,7 +2454,7 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(1)
 
         prev_root = _detect_active_install_root(bus_dir)
-        switching = prev_root is not None and _canonical_path(prev_root) != _canonical_path(target_install_root)
+        switching = prev_root is not None and _path_cmp_key(prev_root) != _path_cmp_key(target_install_root)
         if switching and not args.switch_install_root:
             _eprint(
                 f"Active GCmcp in {bus_dir} is managed by {prev_root}. "
@@ -2261,6 +2463,26 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(1)
 
         if args.dry_run:
+            plist_conflict = False
+            p_bus: Path | None = None
+            if not args.no_launchagent:
+                p_bus = _plist_bus_dir(plist_path)
+                if p_bus is not None and _path_cmp_key(p_bus) != _path_cmp_key(bus_dir):
+                    plist_conflict = True
+            caps = _read_capabilities(bus_dir)
+            _, launchd_pid = ("not_installed", None) if args.no_launchagent else _launchagent_state(plist_path)
+            worker_pid = launchd_pid or (caps.get("worker_pid") if isinstance(caps, dict) else None)
+            lock_probes: dict[str, dict[str, Any]] = {}
+            probe_roots = [target_install_root]
+            if switching and prev_root is not None:
+                probe_roots.append(prev_root)
+            for lroot in probe_roots:
+                lpath = lroot / MAINT_LOCK_FILENAME
+                pstat, holders = _detect_non_worker_lock_holders(
+                    lpath,
+                    worker_pid if isinstance(worker_pid, int) else None,
+                )
+                lock_probes[str(lroot)] = {"status": pstat, "holders": holders}
             print(
                 json.dumps(
                     {
@@ -2274,13 +2496,18 @@ def main(argv: list[str] | None = None) -> None:
                         "switching": switching,
                         "no_restart": bool(args.no_restart),
                         "no_launchagent": bool(args.no_launchagent),
+                        "plist_bus_dir": str(p_bus) if p_bus else None,
+                        "plist_conflict": plist_conflict,
+                        "lock_probes": lock_probes,
                     },
                     ensure_ascii=False,
                     indent=2,
                 )
             )
-            sys.exit(0)
+            has_lock_blocker = any(v["status"] != "confirmed_none" for v in lock_probes.values())
+            sys.exit(1 if (plist_conflict or has_lock_blocker) else 0)
 
+        existed_before = target_install_root.exists()
         coord_roots = [target_install_root]
         if switching and prev_root is not None:
             coord_roots.append(prev_root)
@@ -2288,11 +2515,26 @@ def main(argv: list[str] | None = None) -> None:
         if coord_fds is None:
             _eprint("Another GCmcp maintenance operation already holds the coordinator lock.")
             sys.exit(75)
+        rc = 1
         try:
             active_rt = None
             cur_link = target_install_root / "current"
             if cur_link.exists():
                 active_rt = _canonical_path(cur_link)
+            existing_manifest = _read_trusted_json_file(target_install_root / INSTALL_MANIFEST_FILENAME)
+            if (
+                not switching
+                and not args.force
+                and prev_root is not None
+                and _path_cmp_key(prev_root) == _path_cmp_key(target_install_root)
+                and existing_manifest is not None
+                and existing_manifest.get("install_mode") == "release"
+                and existing_manifest.get("tag") == args.tag
+                and active_rt is not None
+            ):
+                _info(f"GCmcp is already installed at {args.tag} ({target_install_root}); pass --force to reinstall.")
+                rc = 0
+                sys.exit(0)
             rc = _run_release_install_or_update(
                 install_root=target_install_root,
                 bus_dir=bus_dir,
@@ -2310,6 +2552,12 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(rc)
         finally:
             _release_locks(coord_fds)
+            if rc != 0 and not existed_before and target_install_root.is_dir():
+                cur_exists = (target_install_root / "current").exists() or (target_install_root / "current").is_symlink()
+                rel_dir = target_install_root / "releases"
+                has_releases = rel_dir.is_dir() and any(rel_dir.iterdir())
+                if not cur_exists and not has_releases:
+                    shutil.rmtree(target_install_root, ignore_errors=True)
 
     install_root, runtime_root, install_mode = _resolve_script_roots()
     bus_dir = _get_bus_dir(plist_path, explicit_bus_dir=getattr(args, "bus_dir", None))
@@ -2356,7 +2604,7 @@ def main(argv: list[str] | None = None) -> None:
     prev_root: Path | None = None
     if args.action == "install":
         prev_root = _detect_active_install_root(bus_dir)
-        if prev_root is not None and _canonical_path(prev_root) != _canonical_path(install_root):
+        if prev_root is not None and _path_cmp_key(prev_root) != _path_cmp_key(install_root):
             if not args.switch_install_root:
                 _eprint(
                     f"Active GCmcp in {bus_dir} is managed by {prev_root}. "

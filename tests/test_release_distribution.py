@@ -741,3 +741,227 @@ def test_dist_uninstall_01_to_03_release_purge_and_editable_safety(
     assert (ed_repo / ".venv").is_dir()  # preserved without --remove-venv
     assert not (ed_repo / config.INSTALL_ID_FILENAME).exists()
     assert not (ed_repo / config.INSTALL_MANIFEST_FILENAME).exists()
+
+
+def test_round1_security_regressions_p0_and_p1(
+    tmp_path: Path, built_bundle_v1: dict[str, Any], built_bundle_v2: dict[str, Any]
+) -> None:
+    """Regression suite for Round 1 blind-review P0/P1 hardening."""
+    gate = _load_module(MAINT_GATE_SCRIPT, "maint_gate_r1_regressions")
+
+    # P0-1: Case-insensitive broad-root & sensitive-overlap rejection
+    home = Path.home()
+    for bad_root in (Path("/"), home, home / ".local", home / ".local" / "share", home / ".local" / "bin"):
+        assert gate._is_overly_broad_install_root(bad_root), f"Must reject broad root {bad_root}"
+    if sys.platform == "darwin" and not config.is_path_case_sensitive(home):
+        upper_share = Path(str(home / ".LOCAL" / "SHARE"))
+        assert gate._is_overly_broad_install_root(upper_share)
+        assert isolation.is_overly_broad_install_root(upper_share)
+
+    # P0-2 & P0-3: Uninstall rejects missing/untrusted release manifest AND refuses plist pointing to another bus_dir
+    fake_home = tmp_path / "r1_home"
+    install_root = tmp_path / "r1_install"
+    bus_dir = tmp_path / "r1_bus"
+    r1 = _install_offline_release(built_bundle_v1, fake_home=fake_home, install_root=install_root, bus_dir=bus_dir)
+    assert r1.returncode == 0, r1.stderr
+
+    # Seed a plist pointing to a DIFFERENT bus_dir -> uninstall must refuse BEFORE deleting plist or install_root
+    la_dir = fake_home / "Library" / "LaunchAgents"
+    la_dir.mkdir(parents=True, exist_ok=True)
+    plist_file = la_dir / f"{config.PLIST_LABEL}.plist"
+    plist_file.write_text(
+        "<plist><dict><key>ProgramArguments</key><array><string>/other/bus/bin/gcmcp-worker</string></array></dict></plist>",
+        encoding="utf-8",
+    )
+    r_plist_mismatch = subprocess.run(
+        [str(bus_dir / "bin" / "gcmcp"), "uninstall"],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_plist_mismatch.returncode != 0
+    assert plist_file.is_file()
+    assert install_root.is_dir()
+    plist_file.unlink()
+
+    # Delete release manifest -> uninstall must fail closed without deleting install_root
+    manifest_path = install_root / config.INSTALL_MANIFEST_FILENAME
+    saved_manifest = manifest_path.read_text(encoding="utf-8")
+    manifest_path.unlink()
+    r_no_manifest = subprocess.run(
+        [str(bus_dir / "bin" / "gcmcp"), "uninstall", "--no-launchagent"],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_no_manifest.returncode != 0
+    assert install_root.is_dir()
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # P1-4: Inactive install_root (when $BUS_DIR/bin/gcmcp-worker points elsewhere) cannot run update or uninstall
+    other_root = tmp_path / "other_active_root"
+    (other_root / "scripts").mkdir(parents=True)
+    orig_worker_wrapper = (bus_dir / "bin" / "gcmcp-worker").read_text(encoding="utf-8")
+    (bus_dir / "bin" / "gcmcp-worker").write_text(
+        f'#!/bin/sh\nexec /usr/bin/python3 -I -S "{other_root / "scripts" / "launcher.py"}" worker "$@"\n',
+        encoding="utf-8",
+    )
+    r_inactive_un = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(install_root / "current" / "scripts" / "maintenance_gate.py"),
+            "uninstall",
+            "--no-launchagent",
+        ],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_inactive_un.returncode != 0
+    assert "Refusing uninstall: active GCmcp" in r_inactive_un.stderr
+    (bus_dir / "bin" / "gcmcp-worker").write_text(orig_worker_wrapper, encoding="utf-8")
+
+    # P1-3: Stale non-active release directory with target tag is cleaned up before prebuild
+    stale_v2 = install_root / "releases" / built_bundle_v2["tag"]
+    stale_v2.mkdir(parents=True, exist_ok=True)
+    (stale_v2 / "stale.txt").write_text("leftover", encoding="utf-8")
+    r_upg = subprocess.run(
+        [
+            str(bus_dir / "bin" / "gcmcp"),
+            "update",
+            "--version",
+            built_bundle_v2["tag"],
+            "--no-launchagent",
+            "--bundle-file",
+            str(built_bundle_v2["bundle_file"]),
+            "--checksums-file",
+            str(built_bundle_v2["checksums_file"]),
+        ],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert r_upg.returncode == 0, f"stdout={r_upg.stdout}\nstderr={r_upg.stderr}"
+    assert not (stale_v2 / "stale.txt").exists()
+
+    # P1-9: Half-specified --bundle-file without --checksums-file must be rejected
+    r_half = subprocess.run(
+        [
+            str(bus_dir / "bin" / "gcmcp"),
+            "update",
+            "--no-launchagent",
+            "--bundle-file",
+            str(built_bundle_v1["bundle_file"]),
+        ],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_half.returncode != 0
+    assert "provided together" in r_half.stderr
+
+    # P1-5: Duplicate tar member rejected
+    orig_bundle = Path(built_bundle_v1["bundle_file"])
+    tag = built_bundle_v1["tag"]
+    dup_tar = tmp_path / f"dup-{tag}.tar.gz"
+    with tarfile.open(str(orig_bundle), "r:gz") as src_tf:
+        with dup_tar.open("wb") as raw_fh:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+                with tarfile.open(fileobj=gz_fh, mode="w") as dst_tf:
+                    for m in src_tf.getmembers():
+                        if m.isfile():
+                            data = src_tf.extractfile(m).read()
+                            m2 = tarfile.TarInfo(name=m.name)
+                            m2.size = len(data)
+                            m2.mode = m.mode
+                            dst_tf.addfile(m2, io.BytesIO(data))
+                            if m.name.endswith("scripts/wait_pr_ci.sh"):
+                                m_dup = tarfile.TarInfo(name=m.name)
+                                m_dup.size = len(data)
+                                m_dup.mode = m.mode
+                                dst_tf.addfile(m_dup, io.BytesIO(data))
+                        else:
+                            dst_tf.addfile(m)
+    dup_sums = tmp_path / "DUP_SUMS.txt"
+    dup_sums.write_text(f"{hashlib.sha256(dup_tar.read_bytes()).hexdigest()}  {dup_tar.name}\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Duplicate"):
+        gate._verify_and_extract_bundle(dup_tar, dup_sums, tag, tmp_path / "ext_dup")
+
+    # P1-6: Editable repo inside a parent directory named `releases/` must NOT be misclassified as release
+    releases_parent = tmp_path / "releases" / "GCmcp"
+    (releases_parent / "scripts").mkdir(parents=True)
+    inferred_root = gate._infer_install_root_from_runtime(releases_parent)
+    assert inferred_root.resolve() == releases_parent.resolve()
+
+    # P1-8: Fresh failed install-release leaves zero orphan install_root directory
+    fresh_fail_root = tmp_path / "fresh_fail_root"
+    fresh_fail_bus = tmp_path / "fresh_fail_bus"
+    bad_tar = tmp_path / f"bad-{orig_bundle.name}"
+    bad_bytes = bytearray(orig_bundle.read_bytes())
+    bad_bytes[-1] ^= 0xFF
+    bad_tar.write_bytes(bytes(bad_bytes))
+    r_fresh_fail = _install_offline_release(
+        {"bundle_file": str(bad_tar), "checksums_file": str(built_bundle_v1["checksums_file"])},
+        fake_home=fake_home,
+        install_root=fresh_fail_root,
+        bus_dir=fresh_fail_bus,
+    )
+    assert r_fresh_fail.returncode != 0
+    assert not fresh_fail_root.exists()
+
+    # Cross-root switch blocked when old install_root has a resident maintenance lock
+    old_root = install_root
+    new_root = tmp_path / "switched_root"
+    lock_holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fcntl, os, sys, time; "
+                "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600); "
+                "fcntl.flock(fd, fcntl.LOCK_SH); "
+                "print('LOCKED', flush=True); "
+                "time.sleep(30)"
+            ),
+            str(old_root / config.MAINT_LOCK_FILENAME),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert lock_holder.stdout is not None
+        assert lock_holder.stdout.readline().strip() == "LOCKED"
+        r_sw_blk = _install_offline_release(
+            built_bundle_v1,
+            fake_home=fake_home,
+            install_root=new_root,
+            bus_dir=bus_dir,
+            extra_args=["--switch-install-root"],
+        )
+        assert r_sw_blk.returncode != 0
+        assert "resident non-Worker" in r_sw_blk.stderr
+    finally:
+        lock_holder.terminate()
+        lock_holder.wait(timeout=5)
+
+    # install.sh pipe guard (running install.sh without local repo files fails cleanly)
+    install_sh_src = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+    r_pipe = subprocess.run(
+        ["bash", "-s"],
+        input=install_sh_src,
+        cwd=str(tmp_path),
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_pipe.returncode != 0
+    assert "local git clone of GCmcp" in r_pipe.stderr

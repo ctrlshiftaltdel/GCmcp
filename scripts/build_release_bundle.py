@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 from typing import Any
 
 REQUIRED_SCRIPTS = (
@@ -39,13 +40,16 @@ def _read_pyproject_meta(repo_root: Path) -> tuple[str, str]:
     pyproject = repo_root / "pyproject.toml"
     if not pyproject.is_file():
         raise RuntimeError(f"pyproject.toml not found in {repo_root}")
-    text = pyproject.read_text(encoding="utf-8")
-    ver_m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
-    if not ver_m:
-        raise RuntimeError("Could not parse project.version from pyproject.toml")
-    req_m = re.search(r'^requires-python\s*=\s*"([^"]+)"', text, re.MULTILINE)
-    requires_python = req_m.group(1) if req_m else ">=3.11"
-    return ver_m.group(1).strip(), requires_python.strip()
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    proj = data.get("project")
+    if not isinstance(proj, dict):
+        raise RuntimeError("Missing [project] table in pyproject.toml")
+    version = proj.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise RuntimeError("Could not parse [project].version from pyproject.toml")
+    requires_python = proj.get("requires-python")
+    req_str = requires_python.strip() if isinstance(requires_python, str) and requires_python.strip() else ">=3.11"
+    return version.strip(), req_str
 
 
 def _detect_git_sha(repo_root: Path) -> str:
@@ -118,7 +122,7 @@ def build_release_bundle(
     eff_tag = tag or f"v{version}"
     if not TAG_RE.match(eff_tag):
         raise RuntimeError(f"Invalid release tag: {eff_tag!r}")
-    if not allow_version_mismatch and eff_tag.lstrip("v") != version:
+    if not allow_version_mismatch and eff_tag != f"v{version}":
         raise RuntimeError(
             f"Tag {eff_tag!r} does not match pyproject.toml version {version!r} "
             "(pass --allow-version-mismatch only for synthetic tests)"
@@ -160,11 +164,10 @@ def build_release_bundle(
             )
             if proc.returncode != 0:
                 raise RuntimeError(f"uv build --wheel failed: {proc.stderr.strip() or proc.stdout.strip()}")
-            expected_whl = whl_out / f"gcmcp-{version}-py3-none-any.whl"
-            if not expected_whl.is_file():
-                found = list(whl_out.glob("*.whl"))
-                raise RuntimeError(f"Expected wheel {expected_whl.name} not found; built: {[p.name for p in found]}")
-            built_wheel = expected_whl
+            found = sorted(whl_out.glob("gcmcp-*.whl"))
+            if len(found) != 1:
+                raise RuntimeError(f"Expected exactly 1 gcmcp-*.whl; built: {[p.name for p in found]}")
+            built_wheel = found[0]
 
         # 2. Export hash-locked production requirements.txt (no dev deps, no editable project)
         if requirements_path is not None:
@@ -201,7 +204,7 @@ def build_release_bundle(
                 raise RuntimeError("uv export did not emit --hash=sha256: entries in requirements.txt")
 
         # 3. Assemble whitelist-only payload map: rel_path -> (bytes, mode)
-        wheel_name = f"gcmcp-{version}-py3-none-any.whl"
+        wheel_name = built_wheel.name if wheel_path is None else f"gcmcp-{version}-py3-none-any.whl"
         wheel_bytes = built_wheel.read_bytes()
 
         payload: dict[str, tuple[bytes, int]] = {

@@ -2,6 +2,14 @@
 set -euo pipefail
 umask 077
 
+_GCMCP_ONLINE_TMP_DIR=""
+_gcmcp_cleanup_tmp() {
+  if [[ -n "${_GCMCP_ONLINE_TMP_DIR:-}" && -d "${_GCMCP_ONLINE_TMP_DIR}" ]]; then
+    rm -rf "${_GCMCP_ONLINE_TMP_DIR}"
+  fi
+}
+trap _gcmcp_cleanup_tmp EXIT
+
 usage() {
   cat <<'EOF'
 Usage: install-online.sh [options]
@@ -22,59 +30,69 @@ Options:
 EOF
 }
 
+expand_tilde() {
+  local raw="$1"
+  if [[ "$raw" == "~" ]]; then
+    printf '%s\n' "$HOME"
+  elif [[ "$raw" == "~/"* ]]; then
+    printf '%s\n' "${HOME}/${raw#\~/}"
+  else
+    printf '%s\n' "$raw"
+  fi
+}
+
+validate_base_python_candidate() {
+  local cand="$1"
+  local install_root="$2"
+  [[ -n "$cand" && -x "$cand" ]] || return 1
+  "$cand" -I -S -c '
+import os, sys
+if sys.version_info < (3, 9):
+    sys.exit(1)
+py = os.path.realpath(sys.argv[1])
+root = os.path.realpath(os.path.expanduser(sys.argv[2]))
+if sys.platform == "darwin":
+    py_k, root_k = py.lower(), root.lower()
+else:
+    py_k, root_k = py, root
+if py_k == root_k or py_k.startswith(root_k.rstrip("/") + "/"):
+    sys.exit(1)
+' "$cand" "$install_root" >/dev/null 2>&1
+}
+
 resolve_base_python() {
   local install_root="$1"
-  local candidate=""
+  local cand=""
 
   if [[ -f "$install_root/current/.venv/pyvenv.cfg" ]]; then
     local py_home=""
     py_home="$(awk -F= '/^[[:space:]]*home[[:space:]]*=/{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit}' "$install_root/current/.venv/pyvenv.cfg" || true)"
-    if [[ -n "$py_home" && -x "$py_home/python3" ]]; then
-      candidate="$py_home/python3"
+    if [[ -n "$py_home" ]]; then
+      cand="$py_home/python3"
+      if validate_base_python_candidate "$cand" "$install_root"; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
     fi
   fi
 
-  if [[ -z "$candidate" ]]; then
-    local uv_py=""
-    uv_py="$(uv python find '>=3.11' 2>/dev/null || true)"
-    if [[ -n "$uv_py" && -x "$uv_py" ]]; then
-      candidate="$uv_py"
-    fi
+  local uv_py=""
+  uv_py="$(uv python find '>=3.11' 2>/dev/null || true)"
+  if validate_base_python_candidate "$uv_py" "$install_root"; then
+    printf '%s\n' "$uv_py"
+    return 0
   fi
 
-  if [[ -z "$candidate" ]]; then
-    echo "==> Installing managed Python 3.12 via uv (avoids Xcode CLT prompt)..." >&2
-    uv python install 3.12 >/dev/null
-    local uv_py=""
-    uv_py="$(uv python find '>=3.11' 2>/dev/null || true)"
-    if [[ -n "$uv_py" && -x "$uv_py" ]]; then
-      candidate="$uv_py"
-    fi
+  echo "==> Installing managed Python 3.12 via uv (avoids Xcode CLT prompt)..." >&2
+  uv python install 3.12 >/dev/null
+  uv_py="$(uv python find '>=3.11' 2>/dev/null || true)"
+  if validate_base_python_candidate "$uv_py" "$install_root"; then
+    printf '%s\n' "$uv_py"
+    return 0
   fi
 
-  if [[ -z "$candidate" ]]; then
-    echo "Error: unable to find an external Python >= 3.11 via uv." >&2
-    return 1
-  fi
-
-  if ! "$candidate" -I -S -c 'import sys; assert sys.version_info >= (3, 9)' >/dev/null 2>&1; then
-    echo "Error: resolved base python failed isolated check (-I -S): $candidate" >&2
-    return 1
-  fi
-
-  # Verify realpath of BASE_PYTHON is strictly outside install_root.
-  if ! "$candidate" -I -S -c '
-import os, sys
-py = os.path.realpath(sys.argv[1])
-root = os.path.realpath(os.path.expanduser(sys.argv[2]))
-if py == root or py.startswith(root.rstrip("/") + "/"):
-    sys.exit(1)
-' "$candidate" "$install_root"; then
-    echo "Error: base python ($candidate) must reside outside install_root ($install_root)." >&2
-    return 1
-  fi
-
-  printf '%s\n' "$candidate"
+  echo "Error: unable to find a valid external Python >= 3.11 outside install_root ($install_root) via uv." >&2
+  return 1
 }
 
 resolve_latest_tag() {
@@ -84,18 +102,22 @@ resolve_latest_tag() {
     curl_bin="$(command -v curl)"
   fi
   local latest_url="https://github.com/${repo}/releases/latest"
+  local expected_prefix="https://github.com/${repo}/releases/tag/"
   local headers=""
   headers="$("$curl_bin" -fsSI --proto '=https' --tlsv1.2 --proto-redir '=https' "$latest_url")"
   local tag=""
-  tag="$(printf '%s\n' "$headers" | awk '
-    BEGIN { IGNORECASE = 1 }
-    /^location:/ {
-      sub(/\r$/, "", $0)
-      sub(/^location:[[:space:]]*/, "", $0)
-      if (match($0, /\/releases\/tag\/[^\/?#[:space:]]+$/)) {
-        t = substr($0, RSTART + 14, RLENGTH - 14)
-        print t
-        exit
+  tag="$(printf '%s\n' "$headers" | awk -v prefix="$expected_prefix" '
+    tolower($0) ~ /^location:[[:space:]]*/ {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/, "", line)
+      if (index(line, prefix) == 1) {
+        rest = substr(line, length(prefix) + 1)
+        sub(/[?#].*$/, "", rest)
+        if (rest != "" && index(rest, "/") == 0) {
+          print rest
+          exit
+        }
       }
     }
   ')"
@@ -104,6 +126,19 @@ resolve_latest_tag() {
     return 1
   fi
   printf '%s\n' "$tag"
+}
+
+validate_repo_slug() {
+  local repo="$1"
+  if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    return 1
+  fi
+  local owner="${repo%%/*}"
+  local name="${repo#*/}"
+  if [[ "$owner" == "." || "$owner" == ".." || "$name" == "." || "$name" == ".." ]]; then
+    return 1
+  fi
+  return 0
 }
 
 main() {
@@ -164,7 +199,12 @@ main() {
     esac
   done
 
-  if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  install_root="$(expand_tilde "$install_root")"
+  bus_dir="$(expand_tilde "$bus_dir")"
+  [[ -n "$bundle_file" ]] && bundle_file="$(expand_tilde "$bundle_file")"
+  [[ -n "$checksums_file" ]] && checksums_file="$(expand_tilde "$checksums_file")"
+
+  if ! validate_repo_slug "$repo"; then
     echo "Error: invalid --repo format: $repo" >&2
     exit 2
   fi
@@ -209,9 +249,7 @@ main() {
     exit 2
   fi
 
-  local tmp_dir=""
-  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/gcmcp-online-install.XXXXXX")"
-  trap 'rm -rf "${tmp_dir:-}"' EXIT
+  _GCMCP_ONLINE_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gcmcp-online-install.XXXXXX")"
 
   local eff_bundle="$bundle_file"
   local eff_checksums="$checksums_file"
@@ -222,17 +260,17 @@ main() {
     fi
     local tar_name="gcmcp-runtime-${tag}.tar.gz"
     local base_url="https://github.com/${repo}/releases/download/${tag}"
-    eff_bundle="$tmp_dir/$tar_name"
-    eff_checksums="$tmp_dir/SHA256SUMS.txt"
+    eff_bundle="$_GCMCP_ONLINE_TMP_DIR/$tar_name"
+    eff_checksums="$_GCMCP_ONLINE_TMP_DIR/SHA256SUMS.txt"
     echo "==> Downloading GCmcp $tag ($tar_name + SHA256SUMS.txt)..."
     "$curl_bin" -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' -o "$eff_bundle" "${base_url}/${tar_name}"
     "$curl_bin" -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' -o "$eff_checksums" "${base_url}/SHA256SUMS.txt"
   fi
 
-  # Layer 1 + safe extraction of maintenance_gate.py using isolated base_python -I -S.
-  local staged_gate="$tmp_dir/maintenance_gate.py"
+  # Layer 1 + safe extraction of maintenance_gate.py on a single O_NOFOLLOW FD (zero TOCTOU).
+  local staged_gate="$_GCMCP_ONLINE_TMP_DIR/maintenance_gate.py"
   "$base_python" -I -S - "$eff_bundle" "$eff_checksums" "$tag" "$staged_gate" <<'PYEOF'
-import hashlib, json, os, re, sys, tarfile
+import hashlib, json, os, re, stat, sys, tarfile
 from pathlib import Path
 
 bundle_path = Path(sys.argv[1])
@@ -240,18 +278,24 @@ checksums_path = Path(sys.argv[2])
 expected_tag = sys.argv[3]
 out_gate = Path(sys.argv[4])
 
-def sha256_file(p: Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+MAX_MEMBER_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
+
+def read_checksums_regular(p: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(p), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+            raise SystemExit(f"Error: invalid checksums file: {p}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read().decode("utf-8", errors="strict")
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 matches = []
-for raw_line in checksums_path.read_text(encoding="utf-8", errors="strict").splitlines():
+for raw_line in read_checksums_regular(checksums_path).splitlines():
     line = raw_line.strip()
     if not line or line.startswith("#"):
         continue
@@ -262,45 +306,111 @@ for raw_line in checksums_path.read_text(encoding="utf-8", errors="strict").spli
         matches.append(m.group(1).lower())
 if len(matches) != 1:
     raise SystemExit(f"Error: expected exactly 1 SHA-256 entry for {bundle_path.name}, found {len(matches)}")
-actual = sha256_file(bundle_path)
-if actual != matches[0]:
-    raise SystemExit(f"Error: tarball SHA-256 mismatch for {bundle_path.name}: expected {matches[0]}, got {actual}")
 
-with tarfile.open(str(bundle_path), "r:gz") as tf:
-    members = tf.getmembers()
-    if not members:
-        raise SystemExit("Error: empty release bundle")
-    top_dirs = set()
-    for m in members:
-        if m.issym() or m.islnk() or m.ischr() or m.isblk() or m.isfifo() or m.isdev():
-            raise SystemExit(f"Error: forbidden non-regular/link tar member: {m.name!r}")
-        if not (m.isfile() or m.isdir()):
-            raise SystemExit(f"Error: unsupported tar member: {m.name!r}")
-        if not m.name or "\x00" in m.name or m.name.startswith("/") or m.name.startswith("\\"):
-            raise SystemExit(f"Error: unsafe tar member path: {m.name!r}")
-        parts = Path(m.name).parts
-        if any(p in ("", ".", "..") for p in parts):
-            raise SystemExit(f"Error: traversal segment in tar member: {m.name!r}")
-        top_dirs.add(parts[0])
-    if len(top_dirs) != 1:
-        raise SystemExit(f"Error: bundle must have one top-level directory, found {sorted(top_dirs)}")
-    top = next(iter(top_dirs))
+def validate_raw_tar_path(raw_name: str, *, is_dir: bool) -> list[str]:
+    if not raw_name or "\x00" in raw_name or "\\" in raw_name or raw_name.startswith("/"):
+        raise SystemExit(f"Error: unsafe tar member path: {raw_name!r}")
+    trimmed = raw_name[:-1] if (is_dir and raw_name.endswith("/")) else raw_name
+    if not trimmed or trimmed.endswith("/"):
+        raise SystemExit(f"Error: malformed tar member path: {raw_name!r}")
+    parts = trimmed.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise SystemExit(f"Error: traversal/dot segment in tar member: {raw_name!r}")
+    return parts
 
-    m_manifest = tf.getmember(f"{top}/RELEASE_MANIFEST.json")
-    manifest = json.loads(tf.extractfile(m_manifest).read().decode("utf-8", errors="strict"))
-    if manifest.get("tag") != expected_tag:
-        raise SystemExit(f"Error: manifest tag {manifest.get('tag')!r} != {expected_tag!r}")
-    gate_meta = (manifest.get("files") or {}).get("scripts/maintenance_gate.py")
-    if not isinstance(gate_meta, dict) or not isinstance(gate_meta.get("sha256"), str):
-        raise SystemExit("Error: RELEASE_MANIFEST.json missing scripts/maintenance_gate.py hash")
+# Open tarball ONCE with O_NOFOLLOW, verify regular file, hash FD, seek(0), and inspect same FD.
+b_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+b_fd = os.open(str(bundle_path), b_flags)
+try:
+    b_st = os.fstat(b_fd)
+    if not stat.S_ISREG(b_st.st_mode):
+        raise SystemExit(f"Error: bundle is not a regular file: {bundle_path}")
+    with os.fdopen(b_fd, "rb") as b_fh:
+        b_fd = -1
+        h = hashlib.sha256()
+        while True:
+            chunk = b_fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+        actual = h.hexdigest()
+        if actual != matches[0]:
+            raise SystemExit(f"Error: tarball SHA-256 mismatch for {bundle_path.name}: expected {matches[0]}, got {actual}")
+        b_fh.seek(0)
 
-    m_gate = tf.getmember(f"{top}/scripts/maintenance_gate.py")
-    gate_bytes = tf.extractfile(m_gate).read()
-    gate_sha = hashlib.sha256(gate_bytes).hexdigest()
-    if gate_sha != gate_meta["sha256"].lower():
-        raise SystemExit("Error: scripts/maintenance_gate.py SHA-256 mismatch against RELEASE_MANIFEST.json")
-    out_gate.write_bytes(gate_bytes)
-    os.chmod(str(out_gate), 0o700)
+        with tarfile.open(fileobj=b_fh, mode="r:gz") as tf:
+            members = tf.getmembers()
+            if not members:
+                raise SystemExit("Error: empty release bundle")
+            top_dirs = set()
+            seen_paths = set()
+            by_norm = {}
+            for m in members:
+                if m.issym() or m.islnk() or m.ischr() or m.isblk() or m.isfifo() or m.isdev():
+                    raise SystemExit(f"Error: forbidden non-regular/link tar member: {m.name!r}")
+                if not (m.isfile() or m.isdir()):
+                    raise SystemExit(f"Error: unsupported tar member: {m.name!r}")
+                if m.isfile() and (m.size < 0 or m.size > MAX_MEMBER_BYTES):
+                    raise SystemExit(f"Error: tar member exceeds size cap ({m.size} bytes): {m.name!r}")
+                parts = validate_raw_tar_path(m.name, is_dir=m.isdir())
+                if m.isfile() and len(parts) < 2:
+                    raise SystemExit(f"Error: top-level regular file forbidden in bundle: {m.name!r}")
+                norm = "/".join(parts)
+                cmp_key = norm.lower() if sys.platform == "darwin" else norm
+                if cmp_key in seen_paths:
+                    raise SystemExit(f"Error: duplicate tar member path: {m.name!r}")
+                seen_paths.add(cmp_key)
+                top_dirs.add(parts[0])
+                by_norm[norm] = m
+
+            if len(top_dirs) != 1:
+                raise SystemExit(f"Error: bundle must have one top-level directory, found {sorted(top_dirs)}")
+            top = next(iter(top_dirs))
+
+            m_manifest = by_norm.get(f"{top}/RELEASE_MANIFEST.json")
+            if m_manifest is None or not m_manifest.isfile():
+                raise SystemExit("Error: bundle missing regular RELEASE_MANIFEST.json")
+            mf_fh = tf.extractfile(m_manifest)
+            if mf_fh is None:
+                raise SystemExit("Error: unable to read RELEASE_MANIFEST.json")
+            manifest = json.loads(mf_fh.read(MAX_MEMBER_BYTES + 1).decode("utf-8", errors="strict"))
+            if not isinstance(manifest, dict):
+                raise SystemExit("Error: RELEASE_MANIFEST.json must be a JSON object")
+            if manifest.get("tag") != expected_tag:
+                raise SystemExit(f"Error: manifest tag {manifest.get('tag')!r} != {expected_tag!r}")
+            files_map = manifest.get("files")
+            if not isinstance(files_map, dict):
+                raise SystemExit("Error: RELEASE_MANIFEST.json missing 'files' map")
+            gate_meta = files_map.get("scripts/maintenance_gate.py")
+            if (
+                not isinstance(gate_meta, dict)
+                or not isinstance(gate_meta.get("sha256"), str)
+                or not re.match(r"^[0-9a-fA-F]{64}$", gate_meta["sha256"])
+                or not isinstance(gate_meta.get("size"), int)
+                or gate_meta["size"] < 0
+                or gate_meta["size"] > MAX_MEMBER_BYTES
+            ):
+                raise SystemExit("Error: RELEASE_MANIFEST.json missing valid scripts/maintenance_gate.py metadata")
+
+            m_gate = by_norm.get(f"{top}/scripts/maintenance_gate.py")
+            if m_gate is None or not m_gate.isfile():
+                raise SystemExit("Error: bundle missing regular scripts/maintenance_gate.py")
+            g_fh = tf.extractfile(m_gate)
+            if g_fh is None:
+                raise SystemExit("Error: unable to read scripts/maintenance_gate.py")
+            gate_bytes = g_fh.read(MAX_MEMBER_BYTES + 1)
+            if len(gate_bytes) != gate_meta["size"]:
+                raise SystemExit(
+                    f"Error: scripts/maintenance_gate.py size mismatch: expected {gate_meta['size']}, got {len(gate_bytes)}"
+                )
+            gate_sha = hashlib.sha256(gate_bytes).hexdigest()
+            if gate_sha != gate_meta["sha256"].lower():
+                raise SystemExit("Error: scripts/maintenance_gate.py SHA-256 mismatch against RELEASE_MANIFEST.json")
+            out_gate.write_bytes(gate_bytes)
+            os.chmod(str(out_gate), 0o700)
+finally:
+    if b_fd >= 0:
+        os.close(b_fd)
 PYEOF
 
   local gate_args=(

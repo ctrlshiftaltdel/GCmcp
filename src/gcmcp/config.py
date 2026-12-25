@@ -227,6 +227,18 @@ def get_adopted_maintenance_lock_fd() -> int | None:
     return _ADOPTED_MAINT_LOCK_FD
 
 
+def release_adopted_maintenance_lock_fd() -> None:
+    """Close and clear the adopted maintenance lock FD before exec'ing maintenance_gate.py."""
+    global _ADOPTED_MAINT_LOCK_FD
+    fd = _ADOPTED_MAINT_LOCK_FD
+    _ADOPTED_MAINT_LOCK_FD = None
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def parse_env_float(name: str, default: float, *, minimum: float | None = None, maximum: float | None = None) -> float:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():

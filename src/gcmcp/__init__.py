@@ -5,4 +5,4 @@ from importlib import metadata as _metadata
 try:
     __version__ = _metadata.version("gcmcp")
 except _metadata.PackageNotFoundError:
-    __version__ = "1.0.0"
+    __version__ = "1.1.0"
