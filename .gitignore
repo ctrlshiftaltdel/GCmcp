@@ -8,6 +8,7 @@ __pycache__/
 .gcmcp-maintenance.lock
 .gcmcp-maint-coord.lock
 .gcmcp-install-id
+.gcmcp-install-manifest.json
 wake
 *.egg-info/
 dist/

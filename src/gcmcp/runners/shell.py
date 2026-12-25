@@ -80,9 +80,6 @@ _SSH_CONTROLMASTER_HINT = (
     '请显式传入 -o ControlMaster=no -o ControlPath=none，或为 git 设置 '
     'GIT_SSH_COMMAND="ssh -o ControlMaster=no -o ControlPath=none"。'
 )
-_PROJECT_ROOT = Path(__file__).resolve().parents[3]
-
-
 def _is_trusted_wait_pr_ci_script(arg0: str) -> bool:
     """Verify arg0 points to the installed trusted wait_pr_ci.sh script (not arbitrary ./wait_pr_ci.sh)."""
     candidate = Path(os.path.expanduser(arg0))
@@ -96,7 +93,7 @@ def _is_trusted_wait_pr_ci_script(arg0: str) -> bool:
         return False
     trusted_locations = {
         Path(os.path.realpath(str(config.get_bus_dir() / "scripts" / "wait_pr_ci.sh"))),
-        Path(os.path.realpath(str(_PROJECT_ROOT / "scripts" / "wait_pr_ci.sh"))),
+        Path(os.path.realpath(str(config.get_runtime_root() / "scripts" / "wait_pr_ci.sh"))),
     }
     return real_cand in trusted_locations
 

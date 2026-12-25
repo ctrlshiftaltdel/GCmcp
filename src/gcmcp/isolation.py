@@ -100,12 +100,48 @@ def _broad_forbidden_roots() -> set[Path]:
     return roots
 
 
+def _broad_shared_install_roots() -> set[Path]:
+    home = os.path.expanduser("~")
+    candidates = [
+        "/opt",
+        "/opt/homebrew",
+        "/usr/local",
+        os.path.join(home, ".local"),
+        os.path.join(home, ".local", "share"),
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".config"),
+        os.path.join(home, ".cache"),
+        os.path.join(home, "Projects"),
+        os.path.join(home, "Documents"),
+        os.path.join(home, "Desktop"),
+        os.path.join(home, "Downloads"),
+    ]
+    roots = _broad_forbidden_roots()
+    for item in candidates:
+        if not item:
+            continue
+        try:
+            roots.add(cfg_mod.canonicalize_path(item))
+        except OSError:
+            continue
+    return roots
+
+
 def is_overly_broad_root(path: str | Path) -> bool:
     try:
         resolved = cfg_mod.canonicalize_path(path)
     except OSError:
         return True
     return resolved in _broad_forbidden_roots()
+
+
+def is_overly_broad_install_root(path: str | Path) -> bool:
+    """Reject overly broad system/home/shared parent dirs as a release install_root."""
+    try:
+        resolved = cfg_mod.canonicalize_path(path)
+    except OSError:
+        return True
+    return resolved in _broad_shared_install_roots()
 
 
 def _is_within_key(target_key: str, root_key: str) -> bool:
@@ -240,14 +276,19 @@ def _dedup_exact_paths_and_keys(paths: Iterable[Path]) -> tuple[tuple[Path, ...]
 def _audit_sys_path_and_pth(
     install_root: Path,
     allowed_roots: tuple[str, ...],
+    *,
+    runtime_root: Path | None = None,
 ) -> list[Path]:
     """Audit sys.path and .pth files in .venv for any runtime import dirs inside install_root or allowed_roots."""
     discovered: list[Path] = []
     scope_roots: list[str] = []
-    try:
-        scope_roots.append(cfg_mod.path_comparison_key(install_root))
-    except (OSError, RuntimeError):
-        pass
+    for base in (install_root, runtime_root):
+        if base is None:
+            continue
+        try:
+            scope_roots.append(cfg_mod.path_comparison_key(base))
+        except (OSError, RuntimeError):
+            pass
     for r in allowed_roots:
         try:
             if not is_overly_broad_root(r):
@@ -275,8 +316,24 @@ def _audit_sys_path_and_pth(
         if _in_scope(p):
             discovered.append(p)
 
-    venv_lib = install_root / ".venv" / "lib"
-    if venv_lib.is_dir() and not venv_lib.is_symlink():
+    venv_lib_candidates: list[Path] = []
+    if runtime_root is not None:
+        venv_lib_candidates.append(runtime_root / ".venv" / "lib")
+    if sys.prefix != sys.base_prefix:
+        venv_lib_candidates.append(Path(sys.prefix).resolve() / "lib")
+    venv_lib_candidates.append(install_root / ".venv" / "lib")
+
+    seen_libs: set[str] = set()
+    for venv_lib in venv_lib_candidates:
+        if not venv_lib.is_dir() or venv_lib.is_symlink():
+            continue
+        try:
+            lib_key = cfg_mod.path_comparison_key(venv_lib)
+        except (OSError, RuntimeError):
+            continue
+        if lib_key in seen_libs:
+            continue
+        seen_libs.add(lib_key)
         try:
             for pth_file in venv_lib.glob("python*/site-packages/*.pth"):
                 if pth_file.is_symlink() or not pth_file.is_file():
@@ -328,20 +385,60 @@ def _collect_runner_binaries(
     return _dedup_exact_paths_and_keys(cand_paths)
 
 
+def _is_release_install_root(inst_root: Path) -> bool:
+    """Check whether an explicitly supplied install_root carries a trusted release anchor."""
+    manifest = cfg_mod.read_install_manifest(inst_root)
+    if manifest is not None and manifest.get("install_mode") == "release":
+        return True
+    releases_dir = inst_root / "releases"
+    if (
+        releases_dir.is_dir()
+        and not releases_dir.is_symlink()
+        and not (inst_root / "src").exists()
+        and not (inst_root / ".git").exists()
+    ):
+        return True
+    return False
+
+
 def build_protected_paths(
     *,
     bus_dir: str | Path | None = None,
     runners: Mapping[str, Any] | Iterable[Any] | None = None,
     env: Mapping[str, str] | None = None,
     install_root: Path | None = None,
+    runtime_root: Path | None = None,
     allowed_project_roots: tuple[str, ...] = (),
 ) -> ProtectedPaths:
     """Build the immutable control-plane protection closure covering existing and not-yet-created paths."""
     active_env = os.environ if env is None else env
     resolved_bus = cfg_mod.canonicalize_path(cfg_mod.get_bus_dir(bus_dir))
     default_bus = cfg_mod.canonicalize_path(cfg_mod.DEFAULT_BUS_DIR)
-    inst_root = cfg_mod.canonicalize_path(install_root or cfg_mod.get_install_root())
     home = cfg_mod.canonicalize_path(Path.home())
+
+    if install_root is None:
+        layout = cfg_mod.resolve_install_layout()
+        inst_root = cfg_mod.canonicalize_path(layout.install_root)
+        eff_runtime_root = cfg_mod.canonicalize_path(runtime_root or layout.runtime_root)
+        is_release = layout.install_mode == "release"
+    else:
+        inst_root = cfg_mod.canonicalize_path(install_root)
+        is_release = _is_release_install_root(inst_root)
+        if runtime_root is not None:
+            eff_runtime_root = cfg_mod.canonicalize_path(runtime_root)
+        elif is_release:
+            cur_link = inst_root / "current"
+            if cur_link.exists():
+                eff_runtime_root = cfg_mod.canonicalize_path(cur_link)
+            else:
+                eff_runtime_root = inst_root
+        else:
+            eff_runtime_root = inst_root
+
+    if is_release and is_overly_broad_install_root(inst_root):
+        raise IsolationError(
+            f"Refusing overly broad release install_root for whole-directory protection: {inst_root}"
+        )
 
     # 1. bus_and_runner_roots
     bus_runner_raw: list[Path] = [resolved_bus, default_bus]
@@ -368,32 +465,60 @@ def build_protected_paths(
     bus_runner_paths, bus_runner_keys = _dedup_paths_and_keys(bus_runner_raw)
 
     # 2. protected_runtime_subtrees
-    runtime_subtrees_raw: list[Path] = [
-        inst_root / "src",
-        inst_root / ".venv",
-        inst_root / "scripts",
-        inst_root / ".git",
-    ]
-    runtime_subtrees_raw.extend(_audit_sys_path_and_pth(inst_root, allowed_project_roots))
+    if is_release:
+        runtime_subtrees_raw: list[Path] = [
+            inst_root,
+            eff_runtime_root / ".venv",
+            eff_runtime_root / "scripts",
+        ]
+    else:
+        runtime_subtrees_raw = [
+            inst_root / "src",
+            inst_root / ".venv",
+            inst_root / "scripts",
+            inst_root / ".git",
+        ]
+    runtime_subtrees_raw.extend(
+        _audit_sys_path_and_pth(inst_root, allowed_project_roots, runtime_root=eff_runtime_root)
+    )
     runtime_paths, runtime_keys = _dedup_paths_and_keys(runtime_subtrees_raw)
 
     # 3. protected_exact_files
-    exact_files_raw: list[Path] = [
-        inst_root / "pyproject.toml",
-        inst_root / "uv.lock",
-        inst_root / "install.sh",
-        inst_root / ".gcmcp-install-id",
-        inst_root / ".gcmcp-maintenance.lock",
-        inst_root / ".gcmcp-maint-coord.lock",
-        resolved_bus / "bin" / "gcmcp",
-        resolved_bus / "bin" / "gcmcp-worker",
-        resolved_bus / "bin" / "gcmcp-mcp",
-        resolved_bus / "scripts" / "wait_pr_ci.sh",
-        home / ".local" / "bin" / "gcmcp",
-        home / ".local" / "bin" / "gcmcp-worker",
-        home / ".local" / "bin" / "gcmcp-mcp",
-        home / "Library" / "LaunchAgents" / f"{cfg_mod.PLIST_LABEL}.plist",
-    ]
+    if is_release:
+        exact_files_raw: list[Path] = [
+            inst_root / cfg_mod.INSTALL_ID_FILENAME,
+            inst_root / cfg_mod.MAINT_LOCK_FILENAME,
+            inst_root / cfg_mod.MAINT_COORD_LOCK_FILENAME,
+            inst_root / cfg_mod.INSTALL_MANIFEST_FILENAME,
+            inst_root / "current",
+            eff_runtime_root / cfg_mod.RELEASE_META_FILENAME,
+            resolved_bus / "bin" / "gcmcp",
+            resolved_bus / "bin" / "gcmcp-worker",
+            resolved_bus / "bin" / "gcmcp-mcp",
+            resolved_bus / "scripts" / "wait_pr_ci.sh",
+            home / ".local" / "bin" / "gcmcp",
+            home / ".local" / "bin" / "gcmcp-worker",
+            home / ".local" / "bin" / "gcmcp-mcp",
+            home / "Library" / "LaunchAgents" / f"{cfg_mod.PLIST_LABEL}.plist",
+        ]
+    else:
+        exact_files_raw = [
+            inst_root / "pyproject.toml",
+            inst_root / "uv.lock",
+            inst_root / "install.sh",
+            inst_root / cfg_mod.INSTALL_ID_FILENAME,
+            inst_root / cfg_mod.MAINT_LOCK_FILENAME,
+            inst_root / cfg_mod.MAINT_COORD_LOCK_FILENAME,
+            inst_root / cfg_mod.INSTALL_MANIFEST_FILENAME,
+            resolved_bus / "bin" / "gcmcp",
+            resolved_bus / "bin" / "gcmcp-worker",
+            resolved_bus / "bin" / "gcmcp-mcp",
+            resolved_bus / "scripts" / "wait_pr_ci.sh",
+            home / ".local" / "bin" / "gcmcp",
+            home / ".local" / "bin" / "gcmcp-worker",
+            home / ".local" / "bin" / "gcmcp-mcp",
+            home / "Library" / "LaunchAgents" / f"{cfg_mod.PLIST_LABEL}.plist",
+        ]
     exact_paths, exact_keys = _dedup_exact_paths_and_keys(exact_files_raw)
 
     # 4. source_credential_files

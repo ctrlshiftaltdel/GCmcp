@@ -10,13 +10,15 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Literal
 
 DEFAULT_BUS_DIR = Path.home() / ".gcmcp"
 PLIST_LABEL = "com.local.gcmcp.worker"
 INSTALL_ID_FILENAME = ".gcmcp-install-id"
 MAINT_LOCK_FILENAME = ".gcmcp-maintenance.lock"
 MAINT_COORD_LOCK_FILENAME = ".gcmcp-maint-coord.lock"
+INSTALL_MANIFEST_FILENAME = ".gcmcp-install-manifest.json"
+RELEASE_META_FILENAME = ".gcmcp-release-meta.json"
 
 VALID_WAKE_MODES = ("auto", "kqueue", "poll")
 NETWORK_FS_TYPES = frozenset({"smbfs", "nfs", "afpfs", "webdav", "cifs", "fuse.sshfs", "nfs4"})
@@ -31,9 +33,148 @@ class SymlinkRejectedError(PermissionError):
     """Raised when a symlink component is encountered during strict O_NOFOLLOW traversal."""
 
 
+@dataclass(frozen=True)
+class InstallLayout:
+    """Deterministic self-discovered installation layout (never trusts external env overrides)."""
+
+    install_root: Path
+    runtime_root: Path
+    install_mode: Literal["release", "editable"]
+    release_tag: str | None = None
+
+
+_CACHED_INSTALL_LAYOUT: tuple[str, str, InstallLayout] | None = None
+
+
+def _read_trusted_json_marker(path: Path) -> dict[str, Any] | None:
+    """Read a small regular JSON marker file owned by the current euid without following symlinks."""
+    import json
+
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size > 65536:
+            return None
+        chunks: list[bytes] = []
+        remaining = 65536
+        while remaining > 0:
+            chunk = os.read(fd, min(8192, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = json.loads(b"".join(chunks).decode("utf-8", errors="strict"))
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def clear_install_layout_cache() -> None:
+    """Clear the cached InstallLayout (primarily for isolated tests)."""
+    global _CACHED_INSTALL_LAYOUT
+    _CACHED_INSTALL_LAYOUT = None
+
+
+def resolve_install_layout(*, force_refresh: bool = False) -> InstallLayout:
+    """Deterministically discover (install_root, runtime_root, install_mode, release_tag).
+
+    Never reads GCMCP_INSTALL_ROOT or any external env variable so runtime self-protection
+    cannot be redirected by environment injection.
+    """
+    global _CACHED_INSTALL_LAYOUT
+    cache_key_file = str(Path(__file__).resolve())
+    cache_key_prefix = str(sys.prefix)
+    if (
+        not force_refresh
+        and _CACHED_INSTALL_LAYOUT is not None
+        and _CACHED_INSTALL_LAYOUT[0] == cache_key_file
+        and _CACHED_INSTALL_LAYOUT[1] == cache_key_prefix
+    ):
+        return _CACHED_INSTALL_LAYOUT[2]
+
+    pkg_file = Path(cache_key_file)
+    venv_parent: Path | None = (
+        Path(sys.prefix).resolve().parent if sys.prefix != sys.base_prefix else None
+    )
+
+    layout: InstallLayout | None = None
+
+    # 1. Release mode (versioned immutable subdirectory): <install_root>/releases/<tag>/.venv
+    if venv_parent is not None:
+        meta = _read_trusted_json_marker(venv_parent / RELEASE_META_FILENAME)
+        if (
+            meta is not None
+            and meta.get("install_mode") == "release"
+            and venv_parent.parent.name == "releases"
+            and (venv_parent / "scripts" / "launcher.py").is_file()
+        ):
+            inst_root = venv_parent.parent.parent
+            raw_tag = meta.get("tag")
+            tag = raw_tag.strip() if isinstance(raw_tag, str) and raw_tag.strip() else None
+            layout = InstallLayout(
+                install_root=inst_root,
+                runtime_root=venv_parent,
+                install_mode="release",
+                release_tag=tag,
+            )
+
+    # 2. Editable / local source mode: <repo>/src/gcmcp/config.py
+    if (
+        layout is None
+        and len(pkg_file.parents) >= 3
+        and pkg_file.parents[1].name == "src"
+        and (pkg_file.parents[2] / "pyproject.toml").is_file()
+        and (pkg_file.parents[2] / "scripts" / "launcher.py").is_file()
+    ):
+        root = pkg_file.parents[2]
+        layout = InstallLayout(install_root=root, runtime_root=root, install_mode="editable")
+
+    # 3. Non-editable install inside a local source checkout (e.g. CI `uv sync --no-editable`)
+    if (
+        layout is None
+        and venv_parent is not None
+        and (venv_parent / "pyproject.toml").is_file()
+        and (venv_parent / "scripts" / "launcher.py").is_file()
+    ):
+        layout = InstallLayout(install_root=venv_parent, runtime_root=venv_parent, install_mode="editable")
+
+    # 4. Fallback (e.g. isolated unit-test venv)
+    if layout is None:
+        fallback = pkg_file.parents[2] if len(pkg_file.parents) >= 3 else pkg_file.parent
+        layout = InstallLayout(install_root=fallback, runtime_root=fallback, install_mode="editable")
+
+    _CACHED_INSTALL_LAYOUT = (cache_key_file, cache_key_prefix, layout)
+    return layout
+
+
 def get_install_root() -> Path:
-    """Return the canonical GCmcp installation repository root."""
-    return Path(__file__).resolve().parents[2]
+    """Return the canonical GCmcp installation root (stable control-plane anchor)."""
+    return resolve_install_layout().install_root
+
+
+def get_runtime_root() -> Path:
+    """Return the active GCmcp runtime root (`releases/<tag>` in release mode, repo root in editable mode)."""
+    return resolve_install_layout().runtime_root
+
+
+def get_install_mode() -> Literal["release", "editable"]:
+    """Return the active GCmcp installation mode ('release' or 'editable')."""
+    return resolve_install_layout().install_mode
+
+
+def read_install_manifest(install_root: Path | None = None) -> dict[str, Any] | None:
+    """Read `<install_root>/.gcmcp-install-manifest.json` if present as a trusted regular file."""
+    root = install_root or get_install_root()
+    return _read_trusted_json_marker(root / INSTALL_MANIFEST_FILENAME)
 
 
 def read_install_instance_id(install_root: Path | None = None) -> str | None:

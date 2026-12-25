@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   macos-test:
-    name: macOS pytest & Seatbelt isolation
+    name: macOS pytest, Seatbelt & Pure-Runtime Bundle Smoke
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -37,3 +37,43 @@ jobs:
 
       - name: Verify macOS Seatbelt isolation
         run: uv run python scripts/verify_isolation_macos.py
+
+      - name: Build & smoke-test pure-runtime release bundle
+        run: |
+          set -euo pipefail
+          DIST_DIR="$RUNNER_TEMP/gcmcp-dist"
+          FAKE_HOME="$RUNNER_TEMP/gcmcp-fake-home"
+          INSTALL_ROOT="$RUNNER_TEMP/gcmcp-runtime-install"
+          BUS_DIR="$RUNNER_TEMP/gcmcp-runtime-bus"
+          mkdir -p "$DIST_DIR" "$FAKE_HOME"
+
+          uv run python scripts/build_release_bundle.py --out-dir "$DIST_DIR"
+          BUNDLE_FILE="$(ls "$DIST_DIR"/gcmcp-runtime-v*.tar.gz | head -n 1)"
+
+          HOME="$FAKE_HOME" bash scripts/install-online.sh \
+            --bundle-file "$BUNDLE_FILE" \
+            --checksums-file "$DIST_DIR/SHA256SUMS.txt" \
+            --install-root "$INSTALL_ROOT" \
+            --bus-dir "$BUS_DIR" \
+            --no-launchagent
+
+          # Assert pure-runtime layout (no src/tests/docs/.git/pyproject.toml/pytest)
+          for forbidden in src tests docs .git pyproject.toml uv.lock install.sh; do
+            if [[ -e "$INSTALL_ROOT/$forbidden" || -e "$INSTALL_ROOT/current/$forbidden" ]]; then
+              echo "Forbidden dev artifact found: $forbidden" >&2
+              exit 1
+            fi
+          done
+          if "$INSTALL_ROOT/current/.venv/bin/python" -I -c "import pytest" 2>/dev/null; then
+            echo "Forbidden dev dependency pytest found in release venv" >&2
+            exit 1
+          fi
+
+          # Verify doctor --json reports release mode
+          HOME="$FAKE_HOME" GCMCP_BUS_DIR="$BUS_DIR" "$BUS_DIR/bin/gcmcp" doctor --json | \
+            uv run python -c "import json, sys; d = json.load(sys.stdin); assert d['install_mode'] == 'release', d; assert d['ok'] is True, d"
+
+          # Verify clean uninstall closed loop
+          HOME="$FAKE_HOME" GCMCP_BUS_DIR="$BUS_DIR" "$BUS_DIR/bin/gcmcp" uninstall --no-launchagent --purge-bus --yes
+          test ! -e "$INSTALL_ROOT"
+          test ! -e "$BUS_DIR"
