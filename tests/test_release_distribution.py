@@ -765,7 +765,7 @@ def test_round1_security_regressions_p0_and_p1(
     r1 = _install_offline_release(built_bundle_v1, fake_home=fake_home, install_root=install_root, bus_dir=bus_dir)
     assert r1.returncode == 0, r1.stderr
 
-    # Seed a plist pointing to a DIFFERENT bus_dir -> uninstall must refuse BEFORE deleting plist or install_root
+    # Seed a plist pointing to a DIFFERENT bus_dir (ProgramArguments-only, then EnvironmentVariables, then corrupt XML)
     la_dir = fake_home / "Library" / "LaunchAgents"
     la_dir.mkdir(parents=True, exist_ok=True)
     plist_file = la_dir / f"{config.PLIST_LABEL}.plist"
@@ -781,9 +781,128 @@ def test_round1_security_regressions_p0_and_p1(
         check=False,
     )
     assert r_plist_mismatch.returncode != 0
+    assert "LaunchAgent plist" in r_plist_mismatch.stderr
     assert plist_file.is_file()
     assert install_root.is_dir()
+
+    # Also test EnvironmentVariables.GCMCP_BUS_DIR mismatch AND corrupt plist XML fail-closed
+    plist_file.write_text(
+        "<plist><dict><key>EnvironmentVariables</key><dict><key>GCMCP_BUS_DIR</key><string>/other/env/bus</string></dict></dict></plist>",
+        encoding="utf-8",
+    )
+    r_plist_env_mismatch = subprocess.run(
+        [str(bus_dir / "bin" / "gcmcp"), "uninstall"],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_plist_env_mismatch.returncode != 0
+    assert "LaunchAgent plist" in r_plist_env_mismatch.stderr
+
+    # Also test restart refuses mismatched plist upfront
+    r_restart_mismatch = subprocess.run(
+        [str(bus_dir / "bin" / "gcmcp"), "restart"],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_restart_mismatch.returncode != 0
+    assert "LaunchAgent plist" in r_restart_mismatch.stderr
+
+    # Corrupt XML plist -> fail-closed
+    plist_file.write_text("<<<not-valid-xml>>>", encoding="utf-8")
+    r_plist_corrupt = subprocess.run(
+        [str(bus_dir / "bin" / "gcmcp"), "uninstall"],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_plist_corrupt.returncode != 0
+    assert "Failed parsing LaunchAgent plist" in r_plist_corrupt.stderr
     plist_file.unlink()
+
+    # Round 2 P0-2: Refuse --purge-bus on overly broad directory (~/Documents) or unrelated dir without markers
+    r_purge_docs = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(install_root / "current" / "scripts" / "maintenance_gate.py"),
+            "uninstall",
+            "--no-launchagent",
+            "--purge-bus",
+            "--yes",
+            "--bus-dir",
+            str(fake_home / "Documents"),
+        ],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_purge_docs.returncode != 0
+    assert "overly broad/sensitive" in r_purge_docs.stderr
+
+    unrelated_dir = tmp_path / "unrelated_user_data"
+    unrelated_dir.mkdir(parents=True, exist_ok=True)
+    (unrelated_dir / "important.txt").write_text("keep", encoding="utf-8")
+    r_purge_unrelated = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(install_root / "current" / "scripts" / "maintenance_gate.py"),
+            "uninstall",
+            "--no-launchagent",
+            "--purge-bus",
+            "--yes",
+            "--bus-dir",
+            str(unrelated_dir),
+        ],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_purge_unrelated.returncode != 0
+    assert (unrelated_dir / "important.txt").is_file()
+
+    # Round 2 P2-1: Offline update with --bundle-file + --checksums-file infers tag WITHOUT --version or network
+    r_offline_infer = subprocess.run(
+        [
+            str(bus_dir / "bin" / "gcmcp"),
+            "update",
+            "--check",
+            "--no-launchagent",
+            "--bundle-file",
+            str(built_bundle_v2["bundle_file"]),
+            "--checksums-file",
+            str(built_bundle_v2["checksums_file"]),
+        ],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_offline_infer.returncode == 0, r_offline_infer.stderr
+    assert f"target={built_bundle_v2['tag']}" in r_offline_infer.stdout
+
+    # Round 2 P2-2: install-online.sh --dry-run succeeds offline without writing install_root
+    dry_root = tmp_path / "dry_run_root"
+    dry_bus = tmp_path / "dry_run_bus"
+    r_dry = _install_offline_release(
+        built_bundle_v1,
+        fake_home=fake_home,
+        install_root=dry_root,
+        bus_dir=dry_bus,
+        extra_args=["--dry-run"],
+    )
+    assert r_dry.returncode == 0, f"stdout={r_dry.stdout}\nstderr={r_dry.stderr}"
+    assert not dry_root.exists()
+    assert not dry_bus.exists()
 
     # Delete release manifest -> uninstall must fail closed without deleting install_root
     manifest_path = install_root / config.INSTALL_MANIFEST_FILENAME

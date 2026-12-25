@@ -89,7 +89,7 @@ if [[ -z "$BASE_PYTHON" ]]; then
 fi
 if [[ -z "$BASE_PYTHON" ]]; then
   uv python install 3.12 >/dev/null
-  UV_PY="$(uv python find '>=3.11' 2>/dev/null || true)"
+  UV_PY="$(uv python find --managed-python '>=3.11' 2>/dev/null || true)"
   if validate_base_python "$UV_PY"; then
     BASE_PYTHON="$UV_PY"
   fi

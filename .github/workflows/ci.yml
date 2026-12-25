@@ -46,9 +46,9 @@ jobs:
           set -euo pipefail
           DIST_DIR="$RUNNER_TEMP/gcmcp-dist"
           FAKE_HOME="$RUNNER_TEMP/gcmcp-fake-home"
-          INSTALL_ROOT="$RUNNER_TEMP/gcmcp-runtime-install"
-          BUS_DIR="$RUNNER_TEMP/gcmcp-runtime-bus"
           WORKSPACE="$RUNNER_TEMP/gcmcp-sbpl-workspace"
+          INSTALL_ROOT="$WORKSPACE/gcmcp-runtime-install"
+          BUS_DIR="$RUNNER_TEMP/gcmcp-runtime-bus"
           mkdir -p "$DIST_DIR" "$FAKE_HOME" "$WORKSPACE"
 
           uv run python scripts/build_release_bundle.py --out-dir "$DIST_DIR"
@@ -77,7 +77,7 @@ jobs:
           HOME="$FAKE_HOME" GCMCP_BUS_DIR="$BUS_DIR" "$BUS_DIR/bin/gcmcp" doctor --json | \
             uv run python -c "import json, sys; d = json.load(sys.stdin); assert d['install_mode'] == 'release', d; assert d['ok'] is True, d; assert d['wrappers_ok'] is True, d; assert d['base_python_ok'] is True, d; assert d['release_tag'], d"
 
-          # Verify real macOS Seatbelt SBPL blocks writes to release install_root
+          # Verify real macOS Seatbelt SBPL blocks writes to release install_root (auto-discovered inside workspace)
           HOME="$FAKE_HOME" GCMCP_BUS_DIR="$BUS_DIR" "$INSTALL_ROOT/current/.venv/bin/python" -I - "$INSTALL_ROOT" "$BUS_DIR" "$WORKSPACE" <<'PY'
           from pathlib import Path
           import subprocess, sys
@@ -89,8 +89,6 @@ jobs:
           task_tmp.mkdir(parents=True, exist_ok=True)
           protected = isolation.build_protected_paths(
               bus_dir=bus_dir,
-              install_root=install_root,
-              runtime_root=(install_root / "current").resolve(),
               allowed_project_roots=(str(workspace),),
           )
           profile = isolation.build_sbpl_profile(
@@ -109,7 +107,7 @@ jobs:
               )
               assert proc.returncode != 0, f"SBPL failed to block write to {target}"
           assert not (install_root / "pwned.txt").exists()
-          print("Verified real Seatbelt SBPL write block on release install_root")
+          print("Verified real Seatbelt SBPL write block on auto-discovered release install_root inside workspace")
           PY
 
           # Verify clean uninstall closed loop

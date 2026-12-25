@@ -42,9 +42,7 @@ def _format_bytes(num_bytes: int) -> str:
 
 def _is_outside_root(candidate: Path, root: Path) -> bool:
     try:
-        cand_real = Path(os.path.realpath(str(candidate)))
-        root_real = Path(os.path.realpath(str(root)))
-        return cand_real != root_real and root_real not in cand_real.parents
+        return not config.paths_overlap(candidate, root)
     except OSError:
         return False
 

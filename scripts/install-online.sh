@@ -62,6 +62,7 @@ if py_k == root_k or py_k.startswith(root_k.rstrip("/") + "/"):
 
 resolve_base_python() {
   local install_root="$1"
+  local dry_run_mode="${2:-0}"
   local cand=""
 
   if [[ -f "$install_root/current/.venv/pyvenv.cfg" ]]; then
@@ -83,9 +84,14 @@ resolve_base_python() {
     return 0
   fi
 
+  if (( dry_run_mode )); then
+    echo "Error: --dry-run requires an existing external Python >= 3.11 outside install_root ($install_root) (refusing to install Python during --dry-run)." >&2
+    return 1
+  fi
+
   echo "==> Installing managed Python 3.12 via uv (avoids Xcode CLT prompt)..." >&2
   uv python install 3.12 >/dev/null
-  uv_py="$(uv python find '>=3.11' 2>/dev/null || true)"
+  uv_py="$(uv python find --managed-python '>=3.11' 2>/dev/null || true)"
   if validate_base_python_candidate "$uv_py" "$install_root"; then
     printf '%s\n' "$uv_py"
     return 0
@@ -226,7 +232,7 @@ main() {
   fi
 
   local base_python=""
-  base_python="$(resolve_base_python "$install_root")"
+  base_python="$(resolve_base_python "$install_root" "$dry_run")"
 
   local tag="$version"
   if [[ "$tag" == "latest" ]]; then
