@@ -872,3 +872,179 @@ def test_r2_p1_03_ambiguous_keep_tmp_persists_terminal_without_unlinking_tmp(
     assert ft_after["tmp_name"]
     assert (proj / str(ft_after["tmp_name"])).exists()
     assert target.read_bytes() == content
+
+
+def test_r3_p2_01_gate_w_closed_on_prelaunch_cancel_and_popen_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 3 P2-1: gate_r and gate_w are both closed on pre-launch cancel race and Popen exception."""
+    import errno as errno_mod
+
+    bus_dir = tmp_path / "bus"
+    db.init_db(bus_dir, enforce_local_fs=False)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".git").mkdir()
+
+    iso_cfg = isolation.IsolationConfig(
+        max_policy="host",
+        default_policy="host",
+        allowed_project_roots=(str(proj),),
+        host_allowed_roots=(str(proj),),
+        allow_host_policy=True,
+    )
+
+    def _assert_fd_closed(fd: int) -> None:
+        with pytest.raises(OSError) as ei:
+            os.fstat(fd)
+        assert ei.value.errno == errno_mod.EBADF
+
+    orig_pipe = os.pipe
+
+    # Case A: shutdown races right after os.pipe() and before Popen (hits `break` inside try).
+    w_a = worker.GCmcpWorker(
+        worker_config=cfg_mod.WorkerConfig(bus_dir=bus_dir, allow_network_fs=True),
+        isolation_config=iso_cfg,
+    )
+    row_a, _ = db.enqueue_task(
+        prompt="echo hi",
+        cwd=str(proj),
+        runner="shell",
+        mode="full",
+        write_policy="host",
+        bus_dir=bus_dir,
+    )
+    claimed_a = db.claim_next_task(
+        busy_read_cwds=set(),
+        busy_write_cwds=set(),
+        busy_sessions=set(),
+        allowed_runners=["shell"],
+        worker_pid=os.getpid(),
+        bus_dir=bus_dir,
+    )
+    assert claimed_a is not None and claimed_a["id"] == row_a["id"]
+
+    pipes_a: list[tuple[int, int]] = []
+
+    def _pipe_then_shutdown() -> tuple[int, int]:
+        r_fd, w_fd = orig_pipe()
+        pipes_a.append((r_fd, w_fd))
+        w_a._shutdown.set()
+        return r_fd, w_fd
+
+    monkeypatch.setattr(os, "pipe", _pipe_then_shutdown)
+    w_a.execute_task(claimed_a)
+    t_a = db.get_task(str(row_a["id"]), bus_dir=bus_dir)
+    assert len(pipes_a) == 1, f"task did not reach os.pipe(): {t_a}"
+    _assert_fd_closed(pipes_a[0][0])
+    _assert_fd_closed(pipes_a[0][1])
+    assert t_a is not None and t_a["status"] == "cancelled"
+
+    # Case B: subprocess.Popen raises OSError.
+    w_b = worker.GCmcpWorker(
+        worker_config=cfg_mod.WorkerConfig(bus_dir=bus_dir, allow_network_fs=True),
+        isolation_config=iso_cfg,
+    )
+    row_b, _ = db.enqueue_task(
+        prompt="echo hi2",
+        cwd=str(proj),
+        runner="shell",
+        mode="full",
+        write_policy="host",
+        bus_dir=bus_dir,
+    )
+    claimed_b = db.claim_next_task(
+        busy_read_cwds=set(),
+        busy_write_cwds=set(),
+        busy_sessions=set(),
+        allowed_runners=["shell"],
+        worker_pid=os.getpid(),
+        bus_dir=bus_dir,
+    )
+    assert claimed_b is not None and claimed_b["id"] == row_b["id"]
+
+    pipes_b: list[tuple[int, int]] = []
+
+    def _pipe_record() -> tuple[int, int]:
+        r_fd, w_fd = orig_pipe()
+        pipes_b.append((r_fd, w_fd))
+        return r_fd, w_fd
+
+    def _popen_boom(*_a: Any, **_kw: Any) -> Any:
+        raise OSError("simulated Popen failure")
+
+    monkeypatch.setattr(os, "pipe", _pipe_record)
+    monkeypatch.setattr(subprocess, "Popen", _popen_boom)
+    w_b.execute_task(claimed_b)
+    assert len(pipes_b) == 1
+    _assert_fd_closed(pipes_b[0][0])
+    _assert_fd_closed(pipes_b[0][1])
+    t_b = db.get_task(str(row_b["id"]), bus_dir=bus_dir)
+    assert t_b is not None and t_b["status"] == "failed"
+
+
+def test_r3_p2_02_version_change_pre_mutation_exception_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 3 P2-2: Unexpected exception after unload+blockers and before mutation_started rolls back cleanly."""
+    gate = _load_maintenance_gate()
+    fake_home = tmp_path / "home"
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    install_root = tmp_path / "install"
+    install_root.mkdir()
+    bus_dir = tmp_path / "bus"
+    bus_bin = bus_dir / "bin"
+    bus_bin.mkdir(parents=True)
+    plist_path = fake_home / "Library" / "LaunchAgents" / f"{gate.PLIST_LABEL}.plist"
+    plist_path.parent.mkdir(parents=True)
+
+    orig_script = "#!/bin/sh\necho original_v2\n"
+    (bus_bin / "gcmcp").write_text(orig_script, encoding="utf-8")
+    (bus_bin / "gcmcp").chmod(0o755)
+    (local_bin / "gcmcp").symlink_to(bus_bin / "gcmcp")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(gate, "_launchagent_state", lambda _p: ("loaded", 43210))
+    monkeypatch.setattr(gate, "_detect_legacy_venv_processes", lambda _r, _e: ("confirmed_none", []))
+
+    db_calls = 0
+
+    def _flaky_db_status(_b: Path) -> tuple[list[str], list[str], list[str]]:
+        nonlocal db_calls
+        db_calls += 1
+        if db_calls == 1:
+            return [], [], []
+        raise sqlite3.OperationalError("simulated pre-mutation DB error")
+
+    monkeypatch.setattr(gate, "_db_query_status", _flaky_db_status)
+
+    launchctl_calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], *_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        launchctl_calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    rc = gate._run_version_change(
+        install_root,
+        bus_dir,
+        plist_path,
+        is_update=False,
+        no_restart=False,
+    )
+    assert rc == 1
+    # Original launcher & symlink must be restored (no exit-75 blocker left behind).
+    assert (bus_bin / "gcmcp").read_text(encoding="utf-8") == orig_script
+    assert (local_bin / "gcmcp").is_symlink()
+    assert os.readlink(str(local_bin / "gcmcp")) == str(bus_bin / "gcmcp")
+    # LaunchAgent must have been unloaded and reloaded.
+    assert any(c[:2] == ["launchctl", "unload"] for c in launchctl_calls)
+    assert any(c[:2] == ["launchctl", "load"] for c in launchctl_calls)
+    # Dual locks must be released before returning.
+    m_fd = gate._open_flock_ex(install_root / gate.MAINT_LOCK_FILENAME, timeout=0.0)
+    w_fd = gate._open_flock_ex(bus_dir / "worker.lock", timeout=0.0)
+    assert m_fd is not None and w_fd is not None
+    gate._close_flock(m_fd)
+    gate._close_flock(w_fd)

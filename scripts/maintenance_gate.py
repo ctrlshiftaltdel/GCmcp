@@ -729,6 +729,7 @@ def _run_version_change(
             return 1
 
     drain_set = False
+    unloaded = False
     maint_lock_fd: int | None = None
     worker_lock_fd: int | None = None
     launcher_snapshot: dict[str, dict[str, Any]] | None = None
@@ -767,6 +768,7 @@ def _run_version_change(
         # Step 3: Unload LaunchAgent (if loaded), install blockers (on first_switch), and acquire exclusive dual locks.
         if was_loaded:
             subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True, text=True, check=False)
+            unloaded = True
 
         if first_switch:
             launcher_snapshot = _install_maintenance_blockers(bus_dir)
@@ -920,6 +922,17 @@ def _run_version_change(
                 "Service was NOT automatically reloaded to avoid running a partially updated installation. "
                 "Fix the issue and re-run `./install.sh`."
             )
+        else:
+            _close_flock(worker_lock_fd)
+            _close_flock(maint_lock_fd)
+            worker_lock_fd = None
+            maint_lock_fd = None
+            if drain_set:
+                _clear_maintenance_drain(bus_dir)
+                drain_set = False
+            _restore_launcher_snapshot(bus_dir, launcher_snapshot)
+            if unloaded:
+                subprocess.run(["launchctl", "load", "-w", str(plist_path)], check=False)
         return 1
     finally:
         if drain_set:

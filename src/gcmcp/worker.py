@@ -1689,13 +1689,12 @@ class GCmcpWorker:
                             os.close(gate_r)
                         except OSError:
                             pass
-
-                    if proc is None:
-                        try:
-                            os.close(gate_w)
-                        except OSError:
-                            pass
-                        break
+                        if proc is None:
+                            try:
+                                os.close(gate_w)
+                            except OSError:
+                                pass
+                    assert proc is not None
 
                     # Register child_pgid in SQLite BEFORE releasing gate_w!
                     gate_released = False
