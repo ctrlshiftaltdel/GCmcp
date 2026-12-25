@@ -1,18 +1,22 @@
-"""Event-driven concurrent host Worker for GCmcp."""
+"""Event-driven concurrent host Worker for GCmcp (Phase 3: controlled file engine, supervised launch, bounded shutdown)."""
 
 from __future__ import annotations
 
 from collections import deque
+import concurrent.futures
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 from dataclasses import dataclass, field
 from datetime import datetime
+import errno
 import fcntl
+import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import platform
+import select
 import shutil
 import signal
 import stat
@@ -22,7 +26,7 @@ import threading
 import time
 from typing import Any, IO, Iterator
 
-from gcmcp import config as cfg_mod, db, isolation, wake
+from gcmcp import config as cfg_mod, db, file_ops, isolation, wake
 from gcmcp.runners import RunnerRegistry, build_default_registry
 from gcmcp.runners.base import (
     FailureClassification,
@@ -45,7 +49,31 @@ MAX_STREAM_LINE_CHARS = MAX_STREAM_LINE_BYTES
 MAX_STDERR_TAIL_BYTES = 64 * 1024
 MAX_GIT_DIFF_CHARS = 600
 LIVE_ACTIVITY_THROTTLE_SECONDS = 0.4
+MAX_PRESOLVE_BATCH = 8
+PRESOLVE_SOFT_BUDGET_SECONDS = 0.05
+FILE_SWEEP_INTERVAL_SECONDS = 15.0
+MAIN_LOOP_BUSY_TIMEOUT_MS = 1000
 _SUMMARY_TRUNC_MARKER = "...[truncated; showing tail; see log_path for full output]\n"
+
+# Supervised launch wrapper: blocks on 1-byte gate_r BEFORE execvp (zero task side-effects on EOF/abort).
+_GATE_EXEC_SCRIPT = (
+    "import os, sys\n"
+    "fd = int(sys.argv[1])\n"
+    "try:\n"
+    "    b = os.read(fd, 1)\n"
+    "except OSError:\n"
+    "    os._exit(97)\n"
+    "if b != b'G':\n"
+    "    os._exit(98)\n"
+    "try:\n"
+    "    os.close(fd)\n"
+    "except OSError:\n"
+    "    pass\n"
+    "try:\n"
+    "    os.execvp(sys.argv[2], sys.argv[2:])\n"
+    "except OSError:\n"
+    "    os._exit(127)\n"
+)
 
 
 def _format_bounded_summary(prefix: str, body: str, max_chars: int = 4000) -> str:
@@ -78,6 +106,7 @@ def _format_bounded_summary(prefix: str, body: str, max_chars: int = 4000) -> st
         return f"{prefix}{head[-avail:]}{hint_suffix}"
 
     return combined[:max_chars]
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -159,6 +188,80 @@ class WorkerInstanceLock:
             fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
             pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+class LockLease:
+    """Single-release guard for in-memory project RW lock and session lock."""
+
+    def __init__(
+        self,
+        worker: "GCmcpWorker",
+        *,
+        mutex_key: str | None,
+        is_read_only: bool,
+        session_key: tuple[str, str] | None,
+    ) -> None:
+        self._worker = worker
+        self.mutex_key = mutex_key
+        self.is_read_only = is_read_only
+        self.session_key = session_key
+        self._released = False
+
+    def release_once(self) -> None:
+        with self._worker._lock:
+            if self._released:
+                return
+            self._released = True
+            if self.mutex_key is not None:
+                if self.is_read_only:
+                    remaining = self._worker._busy_read_counts.get(self.mutex_key, 0) - 1
+                    if remaining <= 0:
+                        self._worker._busy_read_counts.pop(self.mutex_key, None)
+                    else:
+                        self._worker._busy_read_counts[self.mutex_key] = remaining
+                else:
+                    self._worker._busy_write_cwds.discard(self.mutex_key)
+            if self.session_key is not None:
+                self._worker._busy_sessions.discard(self.session_key)
+
+
+def _make_nonblocking_pipe() -> tuple[int, int]:
+    r_fd, w_fd = os.pipe()
+    for fd in (r_fd, w_fd):
+        try:
+            os.set_inheritable(fd, False)
+        except OSError:
+            pass
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    return r_fd, w_fd
+
+
+def _is_maint_coord_lock_held(install_root: Path | None = None) -> bool:
+    """Return True if another process currently holds `<install_root>/.gcmcp-maint-coord.lock`."""
+    root = install_root or cfg_mod.get_install_root()
+    lock_path = root / cfg_mod.MAINT_COORD_LOCK_FILENAME
+    if not lock_path.exists():
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(lock_path), flags)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    except OSError:
+        return True
+    finally:
         try:
             os.close(fd)
         except OSError:
@@ -279,7 +382,6 @@ class _MacProcBsdInfo(ctypes.Structure):
 
 
 def _probe_pgid_processes_macos(pgid: int) -> list[tuple[int, float]] | None:
-    """Return [(uid, start_epoch), ...] for processes in `pgid` via macOS libproc (works inside Seatbelt)."""
     if sys.platform != "darwin":
         return None
     try:
@@ -303,7 +405,6 @@ def _probe_pgid_processes_macos(pgid: int) -> list[tuple[int, float]] | None:
 
 
 def _probe_pgid_processes_ps(pgid: int) -> list[tuple[int, float]] | None:
-    """Fallback POSIX probe via `/bin/ps` returning [(uid, start_epoch), ...] for `pgid`, or None on error."""
     try:
         proc = subprocess.run(
             ["/bin/ps", "-axo", "pgid=,uid=,etime="],
@@ -398,12 +499,14 @@ def _run_git_probe(
     task_tmp_dir: Path | None,
     bus_dir: Path,
     iso_config: isolation.IsolationConfig,
+    protected: isolation.ProtectedPaths | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     git_bin = shutil.which("git")
     if not git_bin or not Path(cwd).is_dir():
         return None
     cmd = [git_bin, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
-    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GCMCP_WORKER_CHILD": "1"}
+    git_env.pop("GCMCP_MAINT_LOCK_FD", None)
     if policy.effective_write_policy in ("readonly", "workspace"):
         if task_tmp_dir is None:
             return None
@@ -416,7 +519,7 @@ def _run_git_probe(
                 task_tmp_dir=task_tmp_dir,
                 bus_dir=bus_dir,
                 config=iso_config,
-                extra_deny_dirs=(Path(__file__).resolve().parents[2],),
+                protected=protected,
             )
         except isolation.IsolationError:
             return None
@@ -434,8 +537,16 @@ def _collect_git_diff_stat(
     task_tmp_dir: Path | None,
     bus_dir: Path,
     iso_config: isolation.IsolationConfig,
+    protected: isolation.ProtectedPaths | None = None,
 ) -> str | None:
-    kwargs = dict(cwd=cwd, policy=policy, task_tmp_dir=task_tmp_dir, bus_dir=bus_dir, iso_config=iso_config)
+    kwargs = dict(
+        cwd=cwd,
+        policy=policy,
+        task_tmp_dir=task_tmp_dir,
+        bus_dir=bus_dir,
+        iso_config=iso_config,
+        protected=protected,
+    )
     st_proc = _run_git_probe(["status", "--short"], **kwargs)
     if st_proc is None or st_proc.returncode != 0:
         return None
@@ -486,7 +597,6 @@ def _iter_bounded_lines_bytes_flagged(pipe: IO[bytes], max_bytes: int = MAX_STRE
 
 
 def _iter_bounded_lines_bytes(pipe: IO[bytes], max_bytes: int = MAX_STREAM_LINE_BYTES) -> Iterator[str]:
-    """Yield newline-delimited UTF-8 lines capped strictly at `max_bytes` raw bytes without EOF boundary false positives."""
     for line, _was_truncated in _iter_bounded_lines_bytes_flagged(pipe, max_bytes=max_bytes):
         yield line
 
@@ -495,7 +605,6 @@ _DEFAULT_ITER_BOUNDED_LINES_BYTES = _iter_bounded_lines_bytes
 
 
 def _iter_bounded_lines(pipe: IO[str], max_chars: int = MAX_STREAM_LINE_CHARS) -> Iterator[str]:
-    """Yield newline-delimited text lines capped at `max_chars`; drain oversized lines without buffering OOM."""
     while True:
         chunk = pipe.readline(max_chars)
         if not chunk:
@@ -529,7 +638,6 @@ class _AttemptContext:
 
 
 def _feed_stdin_all(pipe: IO[bytes] | None, payload: bytes, ctx: _AttemptContext) -> None:
-    """Write all bytes to child stdin handling partial writes, zero-byte writes, and I/O errors."""
     if pipe is None:
         return
     try:
@@ -566,7 +674,7 @@ def send_notification(title: str, message: str) -> None:
 
 
 class GCmcpWorker:
-    """Event-driven concurrent Worker with dual pools, least-privilege isolation, and 4-stage shutdown."""
+    """Event-driven concurrent Worker with agent/shell/file pools, 5-stage SBPL, supervised launch & bounded shutdown."""
 
     def __init__(
         self,
@@ -581,6 +689,8 @@ class GCmcpWorker:
         startup_retry_max: int = DEFAULT_STARTUP_RETRY_MAX,
         startup_retry_delay: float = DEFAULT_STARTUP_RETRY_DELAY,
         shutdown_grace_seconds: float = 3.0,
+        shutdown_total_budget_seconds: float = 5.0,
+        allow_force_os_exit: bool = False,
     ) -> None:
         self.config = worker_config or cfg_mod.WorkerConfig.from_env()
         self.iso_config = isolation_config or isolation.IsolationConfig.from_env()
@@ -588,6 +698,14 @@ class GCmcpWorker:
             allow_host_commands=cfg_mod.parse_env_bool("GCMCP_ALLOW_HOST_COMMANDS", True),
             bus_dir=self.config.bus_dir,
         )
+        self.protected = isolation.build_protected_paths(
+            bus_dir=self.config.bus_dir,
+            runners=self.registry.all(),
+            allowed_project_roots=self.iso_config.allowed_project_roots,
+        )
+        self._file_tools_status = isolation.validate_file_roots(self.iso_config, self.protected)
+        self._install_instance_id = cfg_mod.read_install_instance_id()
+
         self.register_signals = register_signals
         self.task_timeout = task_timeout
         self.idle_timeout = idle_timeout
@@ -595,6 +713,8 @@ class GCmcpWorker:
         self.startup_retry_max = startup_retry_max
         self.startup_retry_delay = startup_retry_delay
         self.shutdown_grace_seconds = shutdown_grace_seconds
+        self.shutdown_total_budget_seconds = shutdown_total_budget_seconds
+        self._allow_force_os_exit = allow_force_os_exit
 
         self._lock = threading.Lock()
         self._busy_read_counts: dict[str, int] = {}
@@ -602,11 +722,21 @@ class GCmcpWorker:
         self._busy_sessions: set[tuple[str, str]] = set()
         self._active_agent_futures: set[Future[None]] = set()
         self._active_shell_futures: set[Future[None]] = set()
+        self._active_file_futures: set[Future[None]] = set()
         self._active_cancel_events: dict[str, threading.Event] = {}
         self._active_procs: dict[str, subprocess.Popen[Any]] = {}
+        self._entering_committing: set[str] = set()
         self._terminal_retry_queue: list[dict[str, Any]] = []
+        self._file_terminal_retry_queue: list[dict[str, Any]] = []
+        self._retry_inflight_ids: set[str] = set()
+
+        self._presolve_future: Future[int] | None = None
+        self._presolve_dirty: bool = False
+        self._presolve_backoff: float = 0.0
+        self._draining: bool = False
 
         self._shutdown = threading.Event()
+        self._shutdown_deadline: float | None = None
         self._probe_wakeup = threading.Event()
         self._started_at = db.utc_now_iso()
         self._watcher: wake.WakeWatcher | None = None
@@ -615,9 +745,31 @@ class GCmcpWorker:
         self._cached_runners_caps: dict[str, Any] = {}
         self._capabilities_refreshed_at: str | None = None
         self._last_prune_mono = 0.0
+        self._last_file_sweep_mono = 0.0
+
+    def _shutdown_remaining_ms(self) -> int | None:
+        if not self._shutdown.is_set() or self._shutdown_deadline is None:
+            return None
+        return int((self._shutdown_deadline - time.monotonic()) * 1000.0)
+
+    def _current_busy_timeout_ms(self) -> int:
+        rem_ms = self._shutdown_remaining_ms()
+        if rem_ms is None:
+            return MAIN_LOOP_BUSY_TIMEOUT_MS
+        return max(1, min(500, rem_ms))
+
+    def _active_task_count(self) -> int:
+        with self._lock:
+            return (
+                len(self._active_agent_futures)
+                + len(self._active_shell_futures)
+                + len(self._active_file_futures)
+            )
 
     def stop(self) -> None:
         """Signal graceful shutdown and wake main loop + background threads immediately."""
+        if self._shutdown_deadline is None:
+            self._shutdown_deadline = time.monotonic() + self.shutdown_total_budget_seconds
         self._shutdown.set()
         self._probe_wakeup.set()
         watcher = self._watcher
@@ -625,7 +777,6 @@ class GCmcpWorker:
             watcher.notify_internal()
 
     def invalidate_capabilities(self) -> None:
-        """Trigger immediate background runner capability re-probe (e.g. after 429 quota error)."""
         self._probe_wakeup.set()
 
     def _build_capabilities_payload(self) -> dict[str, Any]:
@@ -636,19 +787,24 @@ class GCmcpWorker:
         return {
             "worker_pid": os.getpid(),
             "worker_started_at": self._started_at,
+            "install_instance_id": self._install_instance_id,
             "heartbeat_at": db.utc_now_iso(),
             "capabilities_refreshed_at": refreshed_at,
             "platform": platform.system(),
             "wake_mode": watcher.effective_mode if watcher else self.config.wake_mode,
             "wake_degraded_reason": watcher.degraded_reason if watcher else None,
+            "draining": self._draining,
+            "active_tasks": self._active_task_count(),
             "max_agent_workers": self.config.max_agent_workers,
             "max_shell_workers": self.config.max_shell_workers,
+            "max_file_workers": self.config.max_file_workers,
             "isolation": isolation.probe_isolation_backend(self.iso_config),
+            "file_tools": dict(self._file_tools_status),
             "runners": runners_snapshot,
         }
 
-    def _write_capabilities_atomic(self) -> None:
-        if self._shutdown.is_set():
+    def _write_capabilities_atomic(self, *, force: bool = False) -> None:
+        if not force and self._shutdown.is_set():
             return
         try:
             db.write_capabilities(self._build_capabilities_payload(), bus_dir=self.config.bus_dir)
@@ -656,13 +812,11 @@ class GCmcpWorker:
             logger.debug("Failed writing capabilities.json: %s", exc)
 
     def _heartbeat_loop(self) -> None:
-        """Dedicated lightweight heartbeat thread — never blocked by slow CLI capability probes."""
         while not self._shutdown.is_set():
             self._write_capabilities_atomic()
             self._shutdown.wait(timeout=self.config.heartbeat_interval)
 
     def _probe_and_prune_loop(self) -> None:
-        """Dedicated slow background thread for runner capability probing (with backoff) & DB pruning."""
         backoff = 5.0
         while not self._shutdown.is_set():
             all_ok = True
@@ -713,6 +867,47 @@ class GCmcpWorker:
                     break
                 self._probe_wakeup.wait(timeout=min(1.0, rem))
 
+    def _check_maintenance_drain(self) -> bool:
+        """Check structured `schema_meta['maintenance_drain']` and auto-clean expired/stale flags."""
+        raw = db.get_schema_meta(
+            "maintenance_drain",
+            bus_dir=self.config.bus_dir,
+            busy_timeout_ms=self._current_busy_timeout_ms(),
+        )
+        if not raw:
+            self._draining = False
+            return False
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            db.delete_schema_meta("maintenance_drain", bus_dir=self.config.bus_dir, busy_timeout_ms=self._current_busy_timeout_ms())
+            self._draining = False
+            return False
+
+        target_started = data.get("target_worker_started_at")
+        expires_at_ms = data.get("expires_at_ms")
+        now_m = db.now_ms()
+        stale = (
+            target_started != self._started_at
+            or not isinstance(expires_at_ms, int)
+            or now_m >= expires_at_ms
+            or not _is_maint_coord_lock_held()
+        )
+        if stale:
+            logger.info("Clearing stale/expired maintenance_drain flag (target=%s, current=%s)", target_started, self._started_at)
+            try:
+                db.delete_schema_meta("maintenance_drain", bus_dir=self.config.bus_dir, busy_timeout_ms=self._current_busy_timeout_ms())
+            except Exception:
+                pass
+            self._draining = False
+            return False
+
+        if not self._draining:
+            self._draining = True
+            # Immediately flush heartbeat so maintenance_gate sees draining=True without waiting 20s!
+            self._write_capabilities_atomic(force=True)
+        return True
+
     def _build_session_binding_fallback_payload(
         self, payload: dict[str, Any], exc: Exception
     ) -> dict[str, Any]:
@@ -731,68 +926,157 @@ class GCmcpWorker:
     def _commit_terminal_with_retry(self, payload: dict[str, Any]) -> bool:
         delays = (0.05, 0.1, 0.2, 0.4, 0.8)
         active_payload = payload
+        tid = str(active_payload["task_id"])
         for attempt in range(len(delays) + 1):
+            rem_ms = self._shutdown_remaining_ms()
+            if rem_ms is not None and rem_ms <= 0:
+                with self._lock:
+                    if tid not in self._retry_inflight_ids:
+                        self._retry_inflight_ids.add(tid)
+                        self._terminal_retry_queue.append(active_payload)
+                return False
             try:
-                return db.complete_task(bus_dir=self.config.bus_dir, **active_payload)
+                return db.complete_task(
+                    bus_dir=self.config.bus_dir,
+                    busy_timeout_ms=self._current_busy_timeout_ms(),
+                    **active_payload,
+                )
             except (db.SessionBindingConflictError, db.SessionBindingVerificationError) as exc:
                 logger.error(
                     "Session binding error committing terminal state for %s; recording failed terminal state without session_id: %s",
-                    active_payload["task_id"],
+                    tid,
                     exc,
                 )
                 active_payload = self._build_session_binding_fallback_payload(active_payload, exc)
-                try:
-                    return db.complete_task(bus_dir=self.config.bus_dir, **active_payload)
-                except Exception as fb_exc:
-                    logger.error(
-                        "Failed immediate fallback commit for %s; queueing fallback retry: %s",
-                        active_payload["task_id"],
-                        fb_exc,
-                    )
+                fb_rem = self._shutdown_remaining_ms()
+                if fb_rem is not None and fb_rem <= 0:
                     with self._lock:
-                        self._terminal_retry_queue.append(active_payload)
+                        if tid not in self._retry_inflight_ids:
+                            self._retry_inflight_ids.add(tid)
+                            self._terminal_retry_queue.append(active_payload)
+                    return False
+                try:
+                    return db.complete_task(
+                        bus_dir=self.config.bus_dir,
+                        busy_timeout_ms=self._current_busy_timeout_ms(),
+                        **active_payload,
+                    )
+                except Exception as fb_exc:
+                    logger.error("Failed immediate fallback commit for %s; queueing retry: %s", tid, fb_exc)
+                    with self._lock:
+                        if tid not in self._retry_inflight_ids:
+                            self._retry_inflight_ids.add(tid)
+                            self._terminal_retry_queue.append(active_payload)
                     return False
             except Exception as exc:
-                if attempt < len(delays):
-                    logger.warning(
-                        "Transient DB error committing terminal state for %s (attempt %d): %s",
-                        active_payload["task_id"],
-                        attempt + 1,
-                        exc,
-                    )
-                    time.sleep(delays[attempt])
+                rem_ms = self._shutdown_remaining_ms()
+                if attempt < len(delays) and (rem_ms is None or rem_ms > 0):
+                    sleep_s = delays[attempt] if rem_ms is None else min(delays[attempt], rem_ms / 1000.0)
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
                 else:
-                    logger.error(
-                        "Exhausted retries committing terminal state for %s; queueing fallback retry: %s",
-                        active_payload["task_id"],
-                        exc,
-                    )
+                    logger.error("Exhausted retries committing terminal state for %s; queueing retry: %s", tid, exc)
                     with self._lock:
-                        self._terminal_retry_queue.append(active_payload)
+                        if tid not in self._retry_inflight_ids:
+                            self._retry_inflight_ids.add(tid)
+                            self._terminal_retry_queue.append(active_payload)
+                    return False
+        return False
+
+    def _commit_file_terminal_with_retry(self, payload: dict[str, Any]) -> bool:
+        delays = (0.05, 0.1, 0.2, 0.4)
+        tid = str(payload["task_id"])
+        for attempt in range(len(delays) + 1):
+            rem_ms = self._shutdown_remaining_ms()
+            if rem_ms is not None and rem_ms <= 0:
+                with self._lock:
+                    if tid not in self._retry_inflight_ids:
+                        self._retry_inflight_ids.add(tid)
+                        self._file_terminal_retry_queue.append(payload)
+                return False
+            try:
+                return db.complete_file_task(
+                    bus_dir=self.config.bus_dir,
+                    busy_timeout_ms=self._current_busy_timeout_ms(),
+                    **payload,
+                )
+            except Exception as exc:
+                rem_ms = self._shutdown_remaining_ms()
+                if attempt < len(delays) and (rem_ms is None or rem_ms > 0):
+                    sleep_s = delays[attempt] if rem_ms is None else min(delays[attempt], rem_ms / 1000.0)
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
+                else:
+                    logger.error("Exhausted retries committing file terminal state for %s; queueing retry: %s", tid, exc)
+                    with self._lock:
+                        if tid not in self._retry_inflight_ids:
+                            self._retry_inflight_ids.add(tid)
+                            self._file_terminal_retry_queue.append(payload)
                     return False
         return False
 
     def _flush_terminal_retry_queue(self) -> None:
         with self._lock:
-            if not self._terminal_retry_queue:
-                return
-            pending = list(self._terminal_retry_queue)
+            pending_std = list(self._terminal_retry_queue)
             self._terminal_retry_queue.clear()
-        still_failed: list[dict[str, Any]] = []
-        for item in pending:
+            pending_file = list(self._file_terminal_retry_queue)
+            self._file_terminal_retry_queue.clear()
+
+        still_std: list[dict[str, Any]] = []
+        done_ids: set[str] = set()
+        for item in pending_std:
+            rem_ms = self._shutdown_remaining_ms()
+            if rem_ms is not None and rem_ms <= 0:
+                still_std.append(item)
+                continue
+            tid = str(item["task_id"])
             try:
-                db.complete_task(bus_dir=self.config.bus_dir, **item)
+                db.complete_task(
+                    bus_dir=self.config.bus_dir,
+                    busy_timeout_ms=self._current_busy_timeout_ms(),
+                    **item,
+                )
+                done_ids.add(tid)
             except (db.SessionBindingConflictError, db.SessionBindingVerificationError) as exc:
                 fallback = self._build_session_binding_fallback_payload(item, exc)
+                fb_rem = self._shutdown_remaining_ms()
+                if fb_rem is not None and fb_rem <= 0:
+                    still_std.append(fallback)
+                    continue
                 try:
-                    db.complete_task(bus_dir=self.config.bus_dir, **fallback)
+                    db.complete_task(
+                        bus_dir=self.config.bus_dir,
+                        busy_timeout_ms=self._current_busy_timeout_ms(),
+                        **fallback,
+                    )
+                    done_ids.add(tid)
                 except Exception:
-                    still_failed.append(fallback)
+                    still_std.append(fallback)
             except Exception:
-                still_failed.append(item)
-        if still_failed:
-            with self._lock:
-                self._terminal_retry_queue.extend(still_failed)
+                still_std.append(item)
+
+        still_file: list[dict[str, Any]] = []
+        for item in pending_file:
+            rem_ms = self._shutdown_remaining_ms()
+            if rem_ms is not None and rem_ms <= 0:
+                still_file.append(item)
+                continue
+            tid = str(item["task_id"])
+            try:
+                db.complete_file_task(
+                    bus_dir=self.config.bus_dir,
+                    busy_timeout_ms=self._current_busy_timeout_ms(),
+                    **item,
+                )
+                done_ids.add(tid)
+            except Exception:
+                still_file.append(item)
+
+        with self._lock:
+            for tid in done_ids:
+                self._retry_inflight_ids.discard(tid)
+            self._terminal_retry_queue.extend(still_std)
+            self._file_terminal_retry_queue.extend(still_file)
 
     def _propagate_fast_cancellations(self) -> None:
         with self._lock:
@@ -800,7 +1084,10 @@ class GCmcpWorker:
                 return
             active_map = dict(self._active_cancel_events)
         try:
-            cancel_ids = db.list_cancel_requested_running_ids(bus_dir=self.config.bus_dir)
+            cancel_ids = db.list_cancel_requested_running_ids(
+                bus_dir=self.config.bus_dir,
+                busy_timeout_ms=self._current_busy_timeout_ms(),
+            )
         except Exception:
             return
         for tid in cancel_ids:
@@ -809,9 +1096,10 @@ class GCmcpWorker:
                 ev.set()
 
     def _signal_all_active_tasks_for_shutdown(self) -> None:
-        """Stage 2 of 4-stage shutdown (<200ms): wake all task threads & SIGTERM active process groups."""
+        """Wake all non-committing task threads & SIGTERM active process groups."""
         with self._lock:
-            events = list(self._active_cancel_events.values())
+            committing_ids = set(self._entering_committing)
+            events = [ev for tid, ev in self._active_cancel_events.items() if tid not in committing_ids]
             procs = list(self._active_procs.values())
         for ev in events:
             ev.set()
@@ -822,6 +1110,19 @@ class GCmcpWorker:
                 except (ProcessLookupError, OSError):
                     try:
                         proc.terminate()
+                    except OSError:
+                        pass
+
+    def _kill_all_active_procs(self) -> None:
+        with self._lock:
+            procs = list(self._active_procs.values())
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    try:
+                        proc.kill()
                     except OSError:
                         pass
 
@@ -848,11 +1149,256 @@ class GCmcpWorker:
             logger.error("Failed opening trusted log for %s: %s", task.task_id, exc)
             return None
 
-    def execute_task(self, row: dict[str, Any]) -> None:
+    def _reverify_runner_cwd_identity(
+        self,
+        task: TaskSpec,
+        claimed_mutex_key: str,
+        policy: ResolvedExecutionPolicy,
+    ) -> None:
+        """Strict O_NOFOLLOW + F_GETPATH pre-exec re-verification for Shell/Agy/Codex (§3.2)."""
+        try:
+            cwd_fd, cwd_real, cwd_cs = cfg_mod.open_strict_dir_fd(task.cwd)
+        except cfg_mod.SymlinkRejectedError as exc:
+            raise PermissionError(f"symlink_rejected: {exc}") from exc
+        except OSError as exc:
+            raise PermissionError(f"path_rebound: unable to open cwd strictly: {exc}") from exc
+        os.close(cwd_fd)
+
+        live_project_root = cfg_mod.find_git_project_root(cwd_real, canonicalized=True)
+        try:
+            pr_fd, pr_real, pr_cs = cfg_mod.open_strict_dir_fd(live_project_root)
+        except (cfg_mod.SymlinkRejectedError, OSError) as exc:
+            raise PermissionError(f"path_rebound: unable to verify project_root strictly: {exc}") from exc
+        os.close(pr_fd)
+
+        cwd_key = cfg_mod.normalize_key_for_case_sensitivity(str(cwd_real), case_sensitive=pr_cs)
+        pr_key = cfg_mod.normalize_key_for_case_sensitivity(str(pr_real), case_sensitive=pr_cs)
+        if not (cwd_key == pr_key or cwd_key.startswith(pr_key.rstrip("/") + "/")):
+            raise PermissionError(f"path_rebound: cwd {cwd_real} is no longer inside project_root {pr_real}")
+        if pr_key != claimed_mutex_key:
+            raise PermissionError(
+                f"path_rebound: project_root mutex_key changed while queued ({claimed_mutex_key} != {pr_key})"
+            )
+
+        if policy.effective_write_policy in ("readonly", "workspace") and self.iso_config.allowed_project_roots:
+            in_allowed = False
+            for raw_root in self.iso_config.allowed_project_roots:
+                try:
+                    r_real = cfg_mod.canonicalize_path(raw_root)
+                    r_cs = cfg_mod.is_path_case_sensitive(r_real)
+                    r_key = cfg_mod.normalize_key_for_case_sensitivity(str(r_real), case_sensitive=r_cs)
+                    cand_key = cfg_mod.normalize_key_for_case_sensitivity(str(pr_real), case_sensitive=r_cs)
+                    if cand_key == r_key or cand_key.startswith(r_key.rstrip("/") + "/"):
+                        in_allowed = True
+                        break
+                except OSError:
+                    continue
+            if not in_allowed:
+                raise isolation.IsolationError(f"project_root {pr_real} is no longer within allowed_project_roots")
+
+    def _execute_file_task(self, row: dict[str, Any], lease: LockLease) -> None:
+        task_id = str(row["id"])
+        expected_mutex_key = str(row.get("_mutex_key") or row.get("mutex_key") or "")
+        cancel_evt = threading.Event()
+        with self._lock:
+            self._active_cancel_events[task_id] = cancel_evt
+
+        already_finalized = False
+        status = "failed"
+        fstate = "failed"
+        exit_code = 1
+        failure_class = "runtime_error"
+        res_dict: dict[str, Any] = {}
+        eff_wp: str | None = None
+        pending_cleanup_status: str | None = None
+        override_summary: str | None = None
+
+        try:
+            ft_row = db.get_file_task_row(
+                task_id,
+                bus_dir=self.config.bus_dir,
+                busy_timeout_ms=self._current_busy_timeout_ms(),
+            )
+            if ft_row is None:
+                res_dict = db.build_default_file_result(
+                    op="read",
+                    path="",
+                    dry_run=False,
+                    file_state="failed",
+                    error_detail="Missing file_tasks row.",
+                    ok=False,
+                    applied=False,
+                )
+                return
+
+            op = str(ft_row["op"])
+            dry_run = bool(ft_row["dry_run"])
+            target_path = str(ft_row["target_path"])
+            eff_wp = "readonly" if (op == "read" or dry_run) else "workspace"
+            try:
+                req_payload = json.loads(str(ft_row["request_json"]))
+            except json.JSONDecodeError as exc:
+                res_dict = db.build_default_file_result(
+                    op=op,
+                    path=target_path,
+                    dry_run=dry_run,
+                    file_state="failed",
+                    error_detail=f"Corrupt request_json: {exc}",
+                    ok=False,
+                    applied=False,
+                )
+                return
+
+            def _cancel_check() -> bool:
+                return cancel_evt.is_set() or self._shutdown.is_set() or db.is_cancel_requested(
+                    task_id,
+                    bus_dir=self.config.bus_dir,
+                    busy_timeout_ms=self._current_busy_timeout_ms(),
+                )
+
+            def _timeout_check() -> bool:
+                return db.is_file_timeout_requested(
+                    task_id,
+                    bus_dir=self.config.bus_dir,
+                    busy_timeout_ms=self._current_busy_timeout_ms(),
+                )
+
+            if op == "read":
+                status, fstate, exit_code, failure_class, res_dict = file_ops.execute_read_file_slice(
+                    task_id=task_id,
+                    target_path=target_path,
+                    request_payload=req_payload,
+                    expected_mutex_key=expected_mutex_key,
+                    iso_config=self.iso_config,
+                    protected=self.protected,
+                    cancel_check=_cancel_check,
+                    timeout_check=_timeout_check,
+                )
+            else:
+                def _enter_committing_cb(
+                    target_dev: int,
+                    target_ino: int,
+                    old_sha256: str,
+                    new_sha256: str,
+                    prepared_result_json: str,
+                ) -> tuple[str, str]:
+                    # §4.3.4 Unique arbitration table for `_entering_committing`.
+                    with self._lock:
+                        if self._shutdown.is_set():
+                            return "cancelled", "Worker shutting down before commit."
+                        self._entering_committing.add(task_id)
+                    try:
+                        ok, reason = db.transition_file_to_committing(
+                            task_id,
+                            target_dev=target_dev,
+                            target_ino=target_ino,
+                            old_sha256=old_sha256,
+                            new_sha256=new_sha256,
+                            prepared_result_json=prepared_result_json,
+                            bus_dir=self.config.bus_dir,
+                            busy_timeout_ms=self._current_busy_timeout_ms(),
+                        )
+                        if ok:
+                            return "committed", "ok"
+                        if reason == "cancelled":
+                            return "cancelled", "Task cancelled before commit."
+                        if reason == "timeout":
+                            return "timeout", "Task timed out before commit."
+                        return "io_error", f"Failed entering committing state: {reason}"
+                    except Exception as exc:
+                        try:
+                            check_row = db.get_file_task_row(
+                                task_id,
+                                bus_dir=self.config.bus_dir,
+                                busy_timeout_ms=self._current_busy_timeout_ms(),
+                            )
+                        except Exception as re_exc:
+                            # Re-read DB failed: NEVER unlink tmp, leave for crash recovery!
+                            return "ambiguous_keep_tmp", f"Commit CAS and re-read failed: {exc}; {re_exc}"
+                        if check_row is not None and str(check_row.get("file_state")) == "committing":
+                            return "committed", "ok"
+                        if self._shutdown.is_set():
+                            return "cancelled", f"Worker shutting down after CAS error: {exc}"
+                        return "io_error", f"Commit CAS error while still preparing: {exc}"
+                    finally:
+                        with self._lock:
+                            self._entering_committing.discard(task_id)
+
+                status, fstate, exit_code, failure_class, res_dict, already_finalized = (
+                    file_ops.execute_patch_file_atomic(
+                        task_id=task_id,
+                        target_path=target_path,
+                        request_payload=req_payload,
+                        expected_mutex_key=expected_mutex_key,
+                        iso_config=self.iso_config,
+                        protected=self.protected,
+                        bus_dir=self.config.bus_dir,
+                        cancel_check=_cancel_check,
+                        timeout_check=_timeout_check,
+                        enter_committing=_enter_committing_cb,
+                        busy_timeout_ms=self._current_busy_timeout_ms(),
+                    )
+                )
+        except file_ops.TwoStepAbortPersistError as exc:
+            status = exc.task_status
+            fstate = exc.file_state
+            exit_code = exc.exit_code
+            failure_class = exc.failure_class
+            res_dict = exc.result_dict
+            override_summary = exc.summary
+            pending_cleanup_status = exc.cleanup_status
+            already_finalized = False
+        except Exception as exc:
+            failure_class = "runtime_error"
+            res_dict = db.build_default_file_result(
+                op="read",
+                path=str(row.get("prompt") or ""),
+                dry_run=False,
+                file_state="failed",
+                error_detail=f"Unhandled file worker error: {exc}",
+                ok=False,
+                applied=False,
+            )
+        finally:
+            if not already_finalized:
+                summary_text = override_summary or res_dict.get("error_detail") or f"{res_dict.get('op', 'file')}:{fstate}"
+                retry_payload: dict[str, Any] = {
+                    "task_id": task_id,
+                    "status": status,
+                    "file_state": fstate,
+                    "exit_code": exit_code,
+                    "failure_class": failure_class,
+                    "summary": str(summary_text)[:4000],
+                    "result_dict": res_dict,
+                    "effective_write_policy": eff_wp,
+                }
+                if pending_cleanup_status is not None:
+                    retry_payload["cleanup_status"] = pending_cleanup_status
+                self._commit_file_terminal_with_retry(retry_payload)
+            lease.release_once()
+            with self._lock:
+                self._active_cancel_events.pop(task_id, None)
+                self._entering_committing.discard(task_id)
+            watcher = self._watcher
+            if watcher is not None:
+                watcher.notify_internal()
+
+    def execute_task(self, row: dict[str, Any], lease: LockLease | None = None) -> None:
+        if str(row.get("runner")) == "file":
+            assert lease is not None
+            self._execute_file_task(row, lease)
+            return
+
         task = TaskSpec.from_row(row, default_timeout=self.task_timeout)
         mutex_key: str | None = row.get("_mutex_key") if isinstance(row.get("_mutex_key"), str) else None
         is_read_only = db.is_read_only_task(row)
         locked_session_key = (task.runner, task.session_id) if task.session_id else None
+        active_lease = lease or LockLease(
+            self,
+            mutex_key=mutex_key,
+            is_read_only=is_read_only,
+            session_key=locked_session_key,
+        )
 
         cancel_evt = threading.Event()
         with self._lock:
@@ -905,13 +1451,19 @@ class GCmcpWorker:
         try:
             if mutex_key is None:
                 mutex_key = db.resolve_mutex_key(task.cwd, task.project_root)
+                active_lease.mutex_key = mutex_key
             runner = self.registry.get(task.runner)
             if runner is None:
                 raise ValueError(f"Unknown runner: {task.runner!r}")
 
-            policy = isolation.resolve_execution_policy(task, self.iso_config)
+            policy = isolation.resolve_execution_policy(task, self.iso_config, protected=self.protected)
             effective_wp = policy.effective_write_policy
             policy_domain = policy.policy_domain
+
+            # Pre-exec identity re-verification for ALL restricted runners (§3.2).
+            if policy.effective_write_policy in ("readonly", "workspace"):
+                self._reverify_runner_cwd_identity(task, mutex_key, policy)
+
             if task.session_id:
                 db.validate_session_binding(
                     task.session_id,
@@ -922,7 +1474,15 @@ class GCmcpWorker:
                 )
             runner.validate_task(task, policy)
 
-            if self._shutdown.is_set() or cancel_evt.is_set() or db.is_cancel_requested(task.task_id, bus_dir=self.config.bus_dir):
+            if (
+                self._shutdown.is_set()
+                or cancel_evt.is_set()
+                or db.is_cancel_requested(
+                    task.task_id,
+                    bus_dir=self.config.bus_dir,
+                    busy_timeout_ms=self._current_busy_timeout_ms(),
+                )
+            ):
                 status = "cancelled"
                 exit_code = -15
                 failure_class = "cancelled"
@@ -935,14 +1495,23 @@ class GCmcpWorker:
                     self.config.bus_dir,
                     task.task_id,
                 )
-                built = runner.build_command(task, policy, task_tmp_dir)
-                task_env = {**os.environ, **built.env_overrides, "TMPDIR": str(task_tmp_dir), "GOTMPDIR": str(task_tmp_dir)}
+                base_env = dict(os.environ)
+                plan = runner.plan_preparation(task, policy, task_tmp_dir, base_env)
+                runner.prepare_runtime_state(plan)
+                built = runner.build_command(task, policy, task_tmp_dir, plan)
+
+                task_env = {
+                    **dict(plan.child_env),
+                    **built.env_overrides,
+                    "TMPDIR": str(task_tmp_dir),
+                    "GOTMPDIR": str(task_tmp_dir),
+                    "GCMCP_WORKER_CHILD": "1",
+                }
                 if policy.effective_write_policy == "readonly":
                     task_env["GIT_OPTIONAL_LOCKS"] = "0"
 
                 launch_argv = list(built.argv)
                 if policy.effective_write_policy in ("readonly", "workspace"):
-                    rw_spec = runner.sandbox_write_spec(task_env, policy)
                     launch_argv, _sbpl = isolation.wrap_command_with_isolation(
                         built.argv,
                         policy=policy.effective_write_policy,
@@ -950,8 +1519,8 @@ class GCmcpWorker:
                         task_tmp_dir=task_tmp_dir,
                         bus_dir=self.config.bus_dir,
                         config=self.iso_config,
-                        runner_write_spec=rw_spec,
-                        extra_deny_dirs=(Path(__file__).resolve().parents[2],),
+                        runner_write_spec=plan.sandbox_write_spec,
+                        protected=self.protected,
                     )
 
                 log_fh = self._open_log(task, built.redacted_argv or built.argv)
@@ -969,6 +1538,7 @@ class GCmcpWorker:
                         task_tmp_dir=task_tmp_dir,
                         bus_dir=self.config.bus_dir,
                         iso_config=self.iso_config,
+                        protected=self.protected,
                     )
                     if hp and hp.returncode == 0:
                         start_head = hp.stdout.strip() or None
@@ -994,7 +1564,6 @@ class GCmcpWorker:
                     if pipe is None:
                         return
                     try:
-                        # Preserve compatibility when tests monkeypatch `_iter_bounded_lines_bytes` directly.
                         if _iter_bounded_lines_bytes is _DEFAULT_ITER_BOUNDED_LINES_BYTES:
                             line_iter: Iterator[tuple[str, bool]] = _iter_bounded_lines_bytes_flagged(pipe)
                         else:
@@ -1061,6 +1630,7 @@ class GCmcpWorker:
                                         project_root=str(policy.project_root),
                                         policy_domain=policy_domain,
                                         bus_dir=self.config.bus_dir,
+                                        busy_timeout_ms=self._current_busy_timeout_ms(),
                                     )
                                 except Exception:
                                     pass
@@ -1085,23 +1655,76 @@ class GCmcpWorker:
                     stdin_error_detail = None
                     use_stdin = built.stdin_data is not None
 
-                    # Atomic pre-launch shutdown/cancel check + active proc registration (P0-7).
-                    with self._lock:
+                    # Supervised launch gate (gate_r/gate_w) for ALL tasks (readonly, workspace, host).
+                    gate_r, gate_w = os.pipe()
+                    try:
+                        os.set_inheritable(gate_r, True)
+                        os.set_inheritable(gate_w, False)
+                    except OSError:
+                        pass
+
+                    gated_argv = [sys.executable, "-I", "-S", "-c", _GATE_EXEC_SCRIPT, str(gate_r), *launch_argv]
+
+                    proc: subprocess.Popen[Any] | None = None
+                    try:
+                        with self._lock:
+                            if self._shutdown.is_set() or cancel_evt.is_set():
+                                cancelled = True
+                                break
+                            proc = subprocess.Popen(
+                                gated_argv,
+                                cwd=str(policy.cwd),
+                                env=task_env,
+                                stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                text=False,
+                                bufsize=-1,
+                                start_new_session=True,
+                                pass_fds=(gate_r,),
+                            )
+                            self._active_procs[task.task_id] = proc
+                    finally:
+                        try:
+                            os.close(gate_r)
+                        except OSError:
+                            pass
+                        if proc is None:
+                            try:
+                                os.close(gate_w)
+                            except OSError:
+                                pass
+                    assert proc is not None
+
+                    # Register child_pgid in SQLite BEFORE releasing gate_w!
+                    gate_released = False
+                    try:
+                        db.set_task_runtime_meta(
+                            task.task_id,
+                            child_pgid=proc.pid,
+                            effective_write_policy=effective_wp,
+                            policy_domain=policy_domain,
+                            bus_dir=self.config.bus_dir,
+                            busy_timeout_ms=self._current_busy_timeout_ms(),
+                        )
                         if self._shutdown.is_set() or cancel_evt.is_set():
                             cancelled = True
-                            break
-                        proc = subprocess.Popen(
-                            launch_argv,
-                            cwd=str(policy.cwd),
-                            env=task_env,
-                            stdin=subprocess.PIPE if use_stdin else subprocess.DEVNULL,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            text=False,
-                            bufsize=-1,
-                            start_new_session=True,
-                        )
-                        self._active_procs[task.task_id] = proc
+                        else:
+                            os.write(gate_w, b"G")
+                            gate_released = True
+                    except Exception as exc:
+                        logger.error("Failed persisting child_pgid before releasing launch gate for %s: %s", task.task_id, exc)
+                        raise
+                    finally:
+                        try:
+                            os.close(gate_w)
+                        except OSError:
+                            pass
+                        if not gate_released:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except (ProcessLookupError, OSError):
+                                pass
 
                     t_in: threading.Thread | None = None
                     t_out: threading.Thread | None = None
@@ -1111,16 +1734,13 @@ class GCmcpWorker:
                     t_err_started = False
                     normal_exit = False
                     try:
-                        try:
-                            db.set_task_runtime_meta(
-                                task.task_id,
-                                child_pgid=proc.pid,
-                                effective_write_policy=effective_wp,
-                                policy_domain=policy_domain,
-                                bus_dir=self.config.bus_dir,
-                            )
-                        except Exception:
-                            pass
+                        if not gate_released:
+                            try:
+                                proc.wait(timeout=0.5)
+                            except subprocess.TimeoutExpired:
+                                pass
+                            normal_exit = True
+                            break
 
                         if use_stdin and built.stdin_data is not None:
                             t_in = threading.Thread(
@@ -1203,16 +1823,18 @@ class GCmcpWorker:
                     join_timeout = 0.5 if (cancelled or self._shutdown.is_set()) else 2.0
                     if t_in is not None:
                         t_in.join(timeout=join_timeout)
-                    t_out.join(timeout=join_timeout)
-                    t_err.join(timeout=join_timeout)
+                    if t_out is not None:
+                        t_out.join(timeout=join_timeout)
+                    if t_err is not None:
+                        t_err.join(timeout=join_timeout)
                     with ctx.state_lock:
                         io_error_detail = ctx.io_error
                         stdin_error_detail = ctx.stdin_error
                         stderr_tail_text = "".join(ctx.stderr_tail_chunks)
                         observed_session_mismatch = ctx.observed_session_mismatch
                     stream_io_incomplete = (
-                        t_out.is_alive()
-                        or t_err.is_alive()
+                        (t_out is not None and t_out.is_alive())
+                        or (t_err is not None and t_err.is_alive())
                         or (io_error_detail is not None)
                     )
                     stdin_io_incomplete = (
@@ -1365,7 +1987,6 @@ class GCmcpWorker:
                     if classification.invalidate_capabilities:
                         self.invalidate_capabilities()
 
-                # P0-7: Never run slow git probes during cancellation or graceful shutdown.
                 if (
                     runner.pool_type == "agent"
                     and policy.mode != "read_only"
@@ -1379,6 +2000,7 @@ class GCmcpWorker:
                         task_tmp_dir=task_tmp_dir,
                         bus_dir=self.config.bus_dir,
                         iso_config=self.iso_config,
+                        protected=self.protected,
                     )
 
         except isolation.IsolationError as exc:
@@ -1387,9 +2009,15 @@ class GCmcpWorker:
             note = f"Execution policy / write isolation rejected (fail-closed): {exc}"
             summary = note
         except PermissionError as exc:
+            msg = str(exc)
             exit_code = -3
-            failure_class = "policy_denied"
-            note = str(exc)
+            if msg.startswith("path_rebound:"):
+                failure_class = "path_rebound"
+            elif msg.startswith("symlink_rejected:"):
+                failure_class = "symlink_rejected"
+            else:
+                failure_class = "policy_denied"
+            note = msg
             summary = note
         except ValueError as exc:
             exit_code = -2
@@ -1402,22 +2030,18 @@ class GCmcpWorker:
             note = f"Unhandled worker error: {exc}"
             summary = note
         finally:
-            # 1. Clean up private task_tmp first.
             if task_tmp_identity is not None:
                 isolation.cleanup_private_task_tmp(self.config.bus_dir, task.task_id, task_tmp_identity)
 
-            # 2. P0-3 STRICT ORDER: Commit terminal DB state BEFORE releasing mutex & waking main loop.
-            # Never leave an unverified mid-stream session_id on a newly created task that exited abnormally.
             if task.session_id is None and not new_session_confirmed:
                 session_id = None
                 clear_session_id = True
-            # Only write a new session_bindings row for newly established sessions (resumed sessions are already bound).
             should_record_binding = bool(
                 task.session_id is None
                 and new_session_confirmed
                 and session_id
                 and not clear_session_id
-                and failure_class not in ("protocol_error", "io_error", "policy_denied", "validation_error", "crash_recovery", "runtime_error")
+                and failure_class not in ("protocol_error", "io_error", "policy_denied", "validation_error", "crash_recovery", "runtime_error", "path_rebound", "symlink_rejected")
             )
             self._commit_terminal_with_retry(
                 {
@@ -1437,28 +2061,15 @@ class GCmcpWorker:
                 }
             )
 
-            # 3. Release in-memory project RW lock, session lock & active tracking inside innermost guard.
+            active_lease.release_once()
             with self._lock:
-                if mutex_key is not None:
-                    if is_read_only:
-                        remaining = self._busy_read_counts.get(mutex_key, 0) - 1
-                        if remaining <= 0:
-                            self._busy_read_counts.pop(mutex_key, None)
-                        else:
-                            self._busy_read_counts[mutex_key] = remaining
-                    else:
-                        self._busy_write_cwds.discard(mutex_key)
-                if locked_session_key is not None:
-                    self._busy_sessions.discard(locked_session_key)
                 self._active_cancel_events.pop(task.task_id, None)
                 self._active_procs.pop(task.task_id, None)
 
-            # 4. FIRST internal wakeup (outside lock): DB is already terminal, same-project tasks claim now.
             watcher = self._watcher
             if watcher is not None:
                 watcher.notify_internal()
 
-            # 5. Non-critical post-steps (log footer & optional desktop notification).
             try:
                 if log_fh is not None:
                     footer = [
@@ -1485,15 +2096,81 @@ class GCmcpWorker:
             if self.config.enable_notifications and task.runner != "shell" and not self._shutdown.is_set():
                 send_notification(f"GCmcp: {status}", f"{task.task_id} ({Path(task.cwd).name}) exit={exit_code}")
 
+    def _run_presolve_batch(self) -> int:
+        """Resolve up to MAX_PRESOLVE_BATCH queued file tasks within a 50ms soft budget."""
+        rows = db.list_queued_file_tasks(
+            limit=MAX_PRESOLVE_BATCH,
+            bus_dir=self.config.bus_dir,
+            busy_timeout_ms=self._current_busy_timeout_ms(),
+        )
+        if not rows:
+            return 0
+        resolved = 0
+        deadline = time.monotonic() + PRESOLVE_SOFT_BUDGET_SECONDS
+        for row in rows:
+            if self._shutdown.is_set():
+                break
+            if file_ops.presolve_file_task(
+                row,
+                self.iso_config,
+                self.protected,
+                bus_dir=self.config.bus_dir,
+                busy_timeout_ms=self._current_busy_timeout_ms(),
+            ):
+                resolved += 1
+            if time.monotonic() >= deadline:
+                break
+        return resolved
+
+    def _maybe_schedule_presolve(self, presolve_executor: ThreadPoolExecutor) -> None:
+        if self._shutdown.is_set() or self._draining:
+            return
+        if not db.has_queued_file_tasks(
+            bus_dir=self.config.bus_dir,
+            busy_timeout_ms=self._current_busy_timeout_ms(),
+        ):
+            return
+        with self._lock:
+            if self._presolve_future is not None:
+                self._presolve_dirty = True
+                return
+            try:
+                fut = presolve_executor.submit(self._run_presolve_batch)
+            except RuntimeError:
+                return
+            self._presolve_future = fut
+
+        def _on_presolve_done(done_fut: Future[int]) -> None:
+            # STRICT ORDER (§5.1): clear _presolve_future & read/clear _presolve_dirty FIRST under _lock.
+            with self._lock:
+                self._presolve_future = None
+                dirty = self._presolve_dirty
+                self._presolve_dirty = False
+            exc = done_fut.exception()
+            if exc is not None:
+                logger.warning("Background presolve batch error: %s", exc)
+                self._presolve_backoff = 0.2 if self._presolve_backoff == 0.0 else min(5.0, self._presolve_backoff * 2.0)
+                return
+            self._presolve_backoff = 0.0
+            resolved_count = done_fut.result()
+            if resolved_count > 0 or dirty:
+                watcher = self._watcher
+                if watcher is not None:
+                    watcher.notify_internal()
+
+        fut.add_done_callback(_on_presolve_done)
+
     def _poll_and_dispatch(self, executor: ThreadPoolExecutor) -> int:
         dispatched = 0
-        while not self._shutdown.is_set():
+        while not self._shutdown.is_set() and not self._draining:
             with self._lock:
                 allowed_runners: list[str] = []
                 if len(self._active_agent_futures) < self.config.max_agent_workers:
                     allowed_runners.extend(self.registry.names(pool_type="agent"))
                 if len(self._active_shell_futures) < self.config.max_shell_workers:
                     allowed_runners.extend(self.registry.names(pool_type="shell"))
+                if len(self._active_file_futures) < self.config.max_file_workers:
+                    allowed_runners.append("file")
                 if not allowed_runners:
                     break
                 read_snapshot = set(self._busy_read_counts.keys())
@@ -1507,24 +2184,26 @@ class GCmcpWorker:
                 allowed_runners=allowed_runners,
                 worker_pid=os.getpid(),
                 bus_dir=self.config.bus_dir,
+                busy_timeout_ms=self._current_busy_timeout_ms(),
             )
             if row is None:
                 break
 
-            mutex_key: str | None = None
-            lock_acquired = False
-            is_ro = False
+            runner_name = str(row["runner"])
+            is_file = runner_name == "file"
+            runner_obj = None if is_file else self.registry.get(runner_name)
+            is_shell_pool = runner_obj is not None and runner_obj.pool_type == "shell"
+            is_ro = db.is_read_only_task(row)
+            claimed_mk = row.get("_mutex_key")
+            mutex_key = claimed_mk if isinstance(claimed_mk, str) else db.resolve_mutex_key(row["cwd"], row["project_root"])
+            row["_mutex_key"] = mutex_key
             row_sid = row.get("session_id")
-            session_key = (str(row["runner"]), str(row_sid)) if row_sid else None
+            session_key = (runner_name, str(row_sid)) if row_sid else None
+
+            lease = LockLease(self, mutex_key=mutex_key, is_read_only=is_ro, session_key=session_key)
             dispatch_ready = threading.Event()
             dispatch_aborted = threading.Event()
             try:
-                runner_obj = self.registry.get(str(row["runner"]))
-                is_shell_pool = runner_obj is not None and runner_obj.pool_type == "shell"
-                is_ro = db.is_read_only_task(row)
-                claimed_mk = row.get("_mutex_key")
-                mutex_key = claimed_mk if isinstance(claimed_mk, str) else db.resolve_mutex_key(row["cwd"], row["project_root"])
-                row["_mutex_key"] = mutex_key
                 with self._lock:
                     if is_ro:
                         self._busy_read_counts[mutex_key] = self._busy_read_counts.get(mutex_key, 0) + 1
@@ -1532,20 +2211,25 @@ class GCmcpWorker:
                         self._busy_write_cwds.add(mutex_key)
                     if session_key is not None:
                         self._busy_sessions.add(session_key)
-                    lock_acquired = True
 
                 def _run_if_dispatched(
                     task_row: dict[str, Any] = row,
+                    task_lease: LockLease = lease,
                     ready_evt: threading.Event = dispatch_ready,
                     aborted_evt: threading.Event = dispatch_aborted,
                 ) -> None:
                     ready_evt.wait()
                     if aborted_evt.is_set():
+                        task_lease.release_once()
                         return
-                    self.execute_task(task_row)
+                    self.execute_task(task_row, task_lease)
 
                 fut = executor.submit(_run_if_dispatched)
-                target_pool = self._active_shell_futures if is_shell_pool else self._active_agent_futures
+                target_pool = (
+                    self._active_file_futures
+                    if is_file
+                    else (self._active_shell_futures if is_shell_pool else self._active_agent_futures)
+                )
                 with self._lock:
                     target_pool.add(fut)
                 dispatch_ready.set()
@@ -1553,29 +2237,16 @@ class GCmcpWorker:
                 dispatch_aborted.set()
                 dispatch_ready.set()
                 logger.error("Failed dispatching claimed task %s: %s", row.get("id"), exc)
-                self._commit_terminal_with_retry(
-                    {
-                        "task_id": str(row["id"]),
-                        "status": "failed",
-                        "exit_code": -1,
-                        "summary": f"Worker dispatch error: {exc}"[:4000],
-                        "failure_class": "runtime_error",
-                        "record_session_binding": False,
-                    }
-                )
-                if lock_acquired:
-                    with self._lock:
-                        if mutex_key is not None:
-                            if is_ro:
-                                rem = self._busy_read_counts.get(mutex_key, 0) - 1
-                                if rem <= 0:
-                                    self._busy_read_counts.pop(mutex_key, None)
-                                else:
-                                    self._busy_read_counts[mutex_key] = rem
-                            else:
-                                self._busy_write_cwds.discard(mutex_key)
-                        if session_key is not None:
-                            self._busy_sessions.discard(session_key)
+                try:
+                    db.abort_dispatched_task(
+                        str(row["id"]),
+                        reason=f"Worker dispatch error: {exc}",
+                        bus_dir=self.config.bus_dir,
+                        busy_timeout_ms=self._current_busy_timeout_ms(),
+                    )
+                except Exception:
+                    pass
+                lease.release_once()
                 watcher = self._watcher
                 if watcher is not None:
                     watcher.notify_internal()
@@ -1584,7 +2255,14 @@ class GCmcpWorker:
             def _on_done(done_fut: Future[None], pool: set[Future[None]] = target_pool) -> None:
                 with self._lock:
                     pool.discard(done_fut)
-                # SECOND internal wakeup (outside lock): pool slot freed for other projects.
+                    now_active = (
+                        len(self._active_agent_futures)
+                        + len(self._active_shell_futures)
+                        + len(self._active_file_futures)
+                    )
+                if self._draining and now_active == 0:
+                    # Immediate heartbeat flush when active_tasks drops to 0 during drain (§5.2).
+                    self._write_capabilities_atomic(force=True)
                 watcher = self._watcher
                 if watcher is not None:
                     watcher.notify_internal()
@@ -1597,7 +2275,7 @@ class GCmcpWorker:
         return dispatched
 
     def _recover_orphans_on_startup(self) -> None:
-        """P0-4: Terminate surviving orphan child_pgids BEFORE marking DB failed and cleaning task_tmp safely."""
+        """Terminate surviving orphan child_pgids for non-file tasks and clean task_tmp safely."""
         stale_running = db.list_running_tasks(bus_dir=self.config.bus_dir)
         if not stale_running:
             return
@@ -1610,9 +2288,8 @@ class GCmcpWorker:
         recovered = db.recover_orphaned_tasks(bus_dir=self.config.bus_dir)
         if not recovered:
             return
-        logger.warning("Recovered %d orphaned 'running' task(s) on startup.", len(recovered))
+        logger.warning("Recovered %d orphaned non-file 'running' task(s) on startup.", len(recovered))
 
-        # A5 symlink-hardened task_tmp cleanup.
         try:
             parent_fd, parent_dir = isolation.open_trusted_task_tmp_parent_fd(self.config.bus_dir, create=False)
         except (isolation.IsolationError, OSError):
@@ -1637,7 +2314,6 @@ class GCmcpWorker:
     def run_forever(self) -> None:
         isolation.validate_config(self.iso_config)
 
-        # P1-8: Enforce local filesystem BEFORE creating worker.lock or wake files.
         if not self.config.allow_network_fs:
             is_net, fstype = cfg_mod.is_network_filesystem(self.config.bus_dir)
             if is_net:
@@ -1649,89 +2325,250 @@ class GCmcpWorker:
         instance_lock = WorkerInstanceLock(self.config.bus_dir)
         instance_lock.acquire()
 
+        # Worker is the SOLE owner of signal.set_wakeup_fd; WakeWatcher always uses register_signals=False.
         watcher = wake.WakeWatcher(
             self.config.bus_dir,
             mode=self.config.wake_mode,
-            register_signals=self.register_signals,
+            register_signals=False,
         )
         self._watcher = watcher
 
+        # Install sole signal coordinator thread when register_signals=True on main thread (§4.3.1).
+        sig_pipes: tuple[int, int, int, int] | None = None
+        coord_thread: threading.Thread | None = None
+        prev_wakeup_fd: int | None = None
+        prev_sigint: Any = None
+        prev_sigterm: Any = None
+        signals_installed = False
+
+        if self.register_signals and threading.current_thread() is threading.main_thread():
+            sig_r, sig_w = _make_nonblocking_pipe()
+            stop_r, stop_w = _make_nonblocking_pipe()
+            sig_pipes = (sig_r, sig_w, stop_r, stop_w)
+            target_sigs = {signal.SIGINT}
+            if hasattr(signal, "SIGTERM"):
+                target_sigs.add(signal.SIGTERM)
+
+            def _noop_handler(_signum: int, _frame: Any) -> None:
+                pass
+
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, _noop_handler)
+            if hasattr(signal, "SIGTERM"):
+                prev_sigterm = signal.getsignal(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, _noop_handler)
+            prev_wakeup_fd = signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
+            signals_installed = True
+
+            def _signal_coordinator_loop() -> None:
+                poller = select.poll()
+                poller.register(sig_r, select.POLLIN)
+                poller.register(stop_r, select.POLLIN)
+                while True:
+                    try:
+                        events = poller.poll()
+                    except InterruptedError:
+                        continue
+                    except OSError:
+                        return
+                    for fd, _ev in events:
+                        if fd == stop_r:
+                            return
+                        if fd == sig_r:
+                            try:
+                                data = os.read(sig_r, 64)
+                            except OSError:
+                                data = b""
+                            for b in data:
+                                if b in target_sigs:
+                                    if self._shutdown_deadline is None:
+                                        self._shutdown_deadline = time.monotonic() + self.shutdown_total_budget_seconds
+                                    self._shutdown.set()
+                                    self._probe_wakeup.set()
+                                    self._signal_all_active_tasks_for_shutdown()
+                                    watcher.mark_signal_received(b)
+                                    return
+
+            coord_thread = threading.Thread(
+                target=_signal_coordinator_loop,
+                name="gcmcp-sig-coord",
+                daemon=True,
+            )
+            coord_thread.start()
+
         hb_thread: threading.Thread | None = None
         probe_thread: threading.Thread | None = None
+        executor: ThreadPoolExecutor | None = None
+        presolve_executor: ThreadPoolExecutor | None = None
+        force_exit_needed = False
 
         try:
             db.init_db(self.config.bus_dir, enforce_local_fs=not self.config.allow_network_fs)
+            # Clear any stale maintenance_drain targeting a previous Worker instance.
+            self._check_maintenance_drain()
             self._recover_orphans_on_startup()
+            file_ops.recover_file_tasks(self.iso_config, self.protected, bus_dir=self.config.bus_dir)
 
             hb_thread = threading.Thread(target=self._heartbeat_loop, name="gcmcp-heartbeat", daemon=True)
             probe_thread = threading.Thread(target=self._probe_and_prune_loop, name="gcmcp-probe", daemon=True)
             hb_thread.start()
             probe_thread.start()
 
-            total_workers = self.config.max_agent_workers + self.config.max_shell_workers
+            total_workers = (
+                self.config.max_agent_workers + self.config.max_shell_workers + self.config.max_file_workers
+            )
+            executor = ThreadPoolExecutor(max_workers=total_workers, thread_name_prefix="gcmcp-exec")
+            presolve_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gcmcp-presolve")
+
             logger.info(
-                "GCmcp Worker started (bus_dir=%s, wake=%s, fallback=%.2fs, agent_pool=%d, shell_pool=%d)",
+                "GCmcp Worker started (bus_dir=%s, wake=%s, fallback=%.2fs, agent=%d, shell=%d, file=%d)",
                 self.config.bus_dir,
                 watcher.effective_mode,
                 self.config.fallback_scan_seconds,
                 self.config.max_agent_workers,
                 self.config.max_shell_workers,
+                self.config.max_file_workers,
             )
 
             db_error_backoff = 0.0
-            with ThreadPoolExecutor(max_workers=total_workers, thread_name_prefix="gcmcp-exec") as executor:
-                while not self._shutdown.is_set():
-                    if watcher.signal_received:
-                        logger.info("Received signal %s; initiating 4-stage graceful shutdown...", watcher.last_signal)
-                        self._shutdown.set()
-                        break
+            while not self._shutdown.is_set():
+                if watcher.signal_received:
+                    logger.info("Received signal %s; initiating bounded graceful shutdown...", watcher.last_signal)
+                    if self._shutdown_deadline is None:
+                        self._shutdown_deadline = time.monotonic() + self.shutdown_total_budget_seconds
+                    self._shutdown.set()
+                    break
 
-                    # 1. Drain pending events BEFORE querying DB (Zero Lost Wakeup invariant).
-                    watcher.drain()
-                    self._flush_terminal_retry_queue()
-                    self._propagate_fast_cancellations()
+                # 1. Drain pending events BEFORE querying DB (Zero Lost Wakeup invariant).
+                watcher.drain()
+                self._flush_terminal_retry_queue()
+                self._propagate_fast_cancellations()
 
-                    # 2. Claim & dispatch all available work.
+                # 2. Periodic 15s file timeout sweep.
+                now_mono = time.monotonic()
+                if now_mono - self._last_file_sweep_mono >= FILE_SWEEP_INTERVAL_SECONDS:
+                    self._last_file_sweep_mono = now_mono
                     try:
+                        db.sweep_expired_file_tasks(
+                            bus_dir=self.config.bus_dir,
+                            busy_timeout_ms=self._current_busy_timeout_ms(),
+                        )
+                    except Exception as exc:
+                        logger.debug("File timeout sweep error: %s", exc)
+
+                # 3. Check structured maintenance_drain & schedule presolve / claim+dispatch.
+                try:
+                    draining = self._check_maintenance_drain()
+                    if not draining:
+                        self._maybe_schedule_presolve(presolve_executor)
                         self._poll_and_dispatch(executor)
-                        db_error_backoff = 0.0
-                    except Exception:
-                        logger.exception("Error in worker dispatch loop")
-                        db_error_backoff = 0.2 if db_error_backoff == 0.0 else min(5.0, db_error_backoff * 2.0)
+                    db_error_backoff = 0.0
+                except Exception:
+                    logger.exception("Error in worker dispatch loop")
+                    db_error_backoff = 0.2 if db_error_backoff == 0.0 else min(5.0, db_error_backoff * 2.0)
 
-                    if self._shutdown.is_set() or watcher.signal_received:
-                        self._shutdown.set()
-                        break
+                if self._shutdown.is_set() or watcher.signal_received:
+                    if self._shutdown_deadline is None:
+                        self._shutdown_deadline = time.monotonic() + self.shutdown_total_budget_seconds
+                    self._shutdown.set()
+                    break
 
-                    # 3. Wait until external wake, internal release, signal, or clamped fallback timeout.
-                    raw_wait = db_error_backoff if db_error_backoff > 0.0 else self.config.fallback_scan_seconds
-                    wait_timeout = max(0.05, min(raw_wait, self.config.fallback_scan_seconds))
-                    watcher.wait(timeout=wait_timeout)
+                # 4. Wait until external wake, internal release, signal, or clamped fallback timeout.
+                eff_backoff = max(db_error_backoff, self._presolve_backoff)
+                raw_wait = eff_backoff if eff_backoff > 0.0 else self.config.fallback_scan_seconds
+                wait_timeout = max(0.05, min(raw_wait, self.config.fallback_scan_seconds))
+                watcher.wait(timeout=wait_timeout)
 
-                # Stage 2 & 3: Signal all active tasks & wait for ThreadPoolExecutor to join every thread.
-                self._signal_all_active_tasks_for_shutdown()
-                logger.info("Waiting for in-flight tasks to finish graceful cleanup...")
+            # --- Bounded Shutdown (3s grace / 5s total budget, NO implicit blocking join) ---
+            if self._shutdown_deadline is None:
+                self._shutdown_deadline = time.monotonic() + self.shutdown_total_budget_seconds
+            self._signal_all_active_tasks_for_shutdown()
+            logger.info("Waiting for in-flight tasks within bounded shutdown budget...")
 
-            # P1-8: Final flush of any pending terminal state commits after all task threads joined.
-            self._flush_terminal_retry_queue()
+            with self._lock:
+                all_futs: set[Future[Any]] = set()
+                all_futs.update(self._active_agent_futures)
+                all_futs.update(self._active_shell_futures)
+                all_futs.update(self._active_file_futures)
+                if self._presolve_future is not None:
+                    all_futs.add(self._presolve_future)
 
-            # Stage 4: Stop maintenance threads and close watcher FDs strictly after thread join.
+            if all_futs:
+                rem = max(0.0, self._shutdown_deadline - time.monotonic())
+                _done, not_done = concurrent.futures.wait(all_futs, timeout=rem)
+                if not_done:
+                    logger.warning(
+                        "%d worker future(s) did not finish within %.1fs shutdown budget; forcing SIGKILL.",
+                        len(not_done),
+                        self.shutdown_total_budget_seconds,
+                    )
+                    self._kill_all_active_procs()
+                    force_exit_needed = True
+
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
+            if presolve_executor is not None:
+                presolve_executor.shutdown(wait=False, cancel_futures=True)
+
+            if time.monotonic() < self._shutdown_deadline:
+                self._flush_terminal_retry_queue()
+            if time.monotonic() >= self._shutdown_deadline:
+                force_exit_needed = True
+
             self._probe_wakeup.set()
-            if hb_thread is not None:
-                hb_thread.join(timeout=0.2)
-            if probe_thread is not None:
-                # probe_thread is daemon=True and checks self._shutdown before writing caps/pruning;
-                # keep join brief so idle SIGTERM isn't stalled by an in-flight CLI capability probe.
-                probe_thread.join(timeout=0.05)
-            logger.info("GCmcp Worker stopped cleanly.")
+            if not force_exit_needed:
+                if hb_thread is not None:
+                    rem_s = max(0.0, self._shutdown_deadline - time.monotonic())
+                    if rem_s > 0:
+                        hb_thread.join(timeout=min(0.2, rem_s))
+                if probe_thread is not None:
+                    rem_s = max(0.0, self._shutdown_deadline - time.monotonic())
+                    if rem_s > 0:
+                        probe_thread.join(timeout=min(0.05, rem_s))
+                if time.monotonic() >= self._shutdown_deadline:
+                    force_exit_needed = True
+                else:
+                    logger.info("GCmcp Worker stopped cleanly.")
+            if force_exit_needed and self._allow_force_os_exit:
+                # Preserve worker.lock and .gcmcp-maintenance.lock until kernel terminates process!
+                os._exit(0)
         finally:
+            # Strict teardown order (§4.3.1): restore signal handlers/wakeup_fd -> write _stop_w -> join -> close FDs.
+            if signals_installed and threading.current_thread() is threading.main_thread():
+                try:
+                    signal.set_wakeup_fd(prev_wakeup_fd if prev_wakeup_fd is not None else -1)
+                except Exception:
+                    pass
+                try:
+                    if prev_sigint is not None:
+                        signal.signal(signal.SIGINT, prev_sigint)
+                    if hasattr(signal, "SIGTERM") and prev_sigterm is not None:
+                        signal.signal(signal.SIGTERM, prev_sigterm)
+                except Exception:
+                    pass
+            if sig_pipes is not None:
+                sig_r, sig_w, stop_r, stop_w = sig_pipes
+                try:
+                    os.write(stop_w, b"1")
+                except OSError:
+                    pass
+                if coord_thread is not None:
+                    coord_thread.join(timeout=1.0)
+                for fd in (sig_r, sig_w, stop_r, stop_w):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
             self._watcher = None
             watcher.close()
-            instance_lock.release()
+            if not (force_exit_needed and self._allow_force_os_exit):
+                instance_lock.release()
 
 
 def main() -> None:
-    worker = GCmcpWorker(register_signals=True)
+    cfg_mod.adopt_maintenance_lock_fd()
+    worker = GCmcpWorker(register_signals=True, allow_force_os_exit=True)
     configure_worker_logging(worker.config.bus_dir, attach_file=True)
     try:
         worker.run_forever()

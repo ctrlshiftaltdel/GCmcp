@@ -1,8 +1,9 @@
-"""Centralized configuration and environment parsing for GCmcp."""
+"""Centralized configuration, strict path identity, pure-Python git root detection, and lock FD adoption."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import math
 import os
 from pathlib import Path
@@ -13,9 +14,76 @@ from typing import Any
 
 DEFAULT_BUS_DIR = Path.home() / ".gcmcp"
 PLIST_LABEL = "com.local.gcmcp.worker"
+INSTALL_ID_FILENAME = ".gcmcp-install-id"
+MAINT_LOCK_FILENAME = ".gcmcp-maintenance.lock"
+MAINT_COORD_LOCK_FILENAME = ".gcmcp-maint-coord.lock"
 
 VALID_WAKE_MODES = ("auto", "kqueue", "poll")
 NETWORK_FS_TYPES = frozenset({"smbfs", "nfs", "afpfs", "webdav", "cifs", "fuse.sshfs", "nfs4"})
+
+_DARWIN_F_GETPATH = 50
+_DARWIN_PC_CASE_SENSITIVE = 11
+
+_ADOPTED_MAINT_LOCK_FD: int | None = None
+
+
+class SymlinkRejectedError(PermissionError):
+    """Raised when a symlink component is encountered during strict O_NOFOLLOW traversal."""
+
+
+def get_install_root() -> Path:
+    """Return the canonical GCmcp installation repository root."""
+    return Path(__file__).resolve().parents[2]
+
+
+def read_install_instance_id(install_root: Path | None = None) -> str | None:
+    """Read `<install_root>/.gcmcp-install-id` if present as a regular non-symlink file."""
+    root = install_root or get_install_root()
+    id_file = root / INSTALL_ID_FILENAME
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(str(id_file), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
+            return None
+        raw = os.read(fd, 256).decode("utf-8", errors="strict").strip()
+        return raw or None
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def adopt_maintenance_lock_fd() -> int | None:
+    """Adopt inherited GCMCP_MAINT_LOCK_FD from launcher.py, clear env, and mark FD_CLOEXEC."""
+    global _ADOPTED_MAINT_LOCK_FD
+    raw = os.environ.pop("GCMCP_MAINT_LOCK_FD", None)
+    if raw is None or not raw.strip():
+        return _ADOPTED_MAINT_LOCK_FD
+    try:
+        fd = int(raw.strip())
+    except ValueError:
+        return _ADOPTED_MAINT_LOCK_FD
+    if fd < 3:
+        return _ADOPTED_MAINT_LOCK_FD
+    try:
+        os.fstat(fd)
+        os.set_inheritable(fd, False)
+    except OSError:
+        return _ADOPTED_MAINT_LOCK_FD
+    _ADOPTED_MAINT_LOCK_FD = fd
+    return fd
+
+
+def get_adopted_maintenance_lock_fd() -> int | None:
+    """Return the currently adopted maintenance lock FD, if any."""
+    return _ADOPTED_MAINT_LOCK_FD
 
 
 def parse_env_float(name: str, default: float, *, minimum: float | None = None, maximum: float | None = None) -> float:
@@ -93,7 +161,6 @@ def detect_filesystem_type(path: str | Path) -> str | None:
                 best_fstype: str | None = None
                 target_str = str(target)
                 for line in proc.stdout.splitlines():
-                    # Format: <dev> on <mountpoint> (<fstype>, ...)
                     if " on " not in line or "(" not in line:
                         continue
                     _, rest = line.split(" on ", 1)
@@ -120,21 +187,72 @@ def is_network_filesystem(path: str | Path) -> tuple[bool, str | None]:
     return fstype in NETWORK_FS_TYPES, fstype
 
 
-_DARWIN_F_GETPATH = 50
-_DARWIN_PC_CASE_SENSITIVE = 11
-_DARWIN_LIBC: Any = None
+def validate_lexical_path(raw: str | Path) -> str:
+    """Lexical pre-check for absolute paths before any filesystem traversal.
+
+    Rejects:
+    - empty or non-absolute paths
+    - NUL bytes or lone UTF-16 surrogates
+    - '.' or '..' path segments
+    - '/System' (case-insensitive first segment)
+    """
+    text = str(raw)
+    if not text:
+        raise ValueError("Path must not be empty")
+    if "\x00" in text:
+        raise ValueError("Path must not contain NUL byte")
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Path contains invalid Unicode surrogate characters") from exc
+    if not text.startswith("/"):
+        raise ValueError(f"Path must be absolute: {text!r}")
+
+    segments = [seg for seg in text.split("/") if seg != ""]
+    for seg in segments:
+        if seg in (".", ".."):
+            raise ValueError(f"Path must not contain relative segment {seg!r}: {text!r}")
+    if segments and segments[0].lower() == "system":
+        raise ValueError(f"Refusing /System path: {text!r}")
+    return "/" + "/".join(segments)
 
 
-def _get_darwin_libc() -> Any:
-    global _DARWIN_LIBC
-    if _DARWIN_LIBC is None:
-        import ctypes
+def get_fd_kernel_path(fd: int) -> Path:
+    """Recover exact kernel on-disk path for an open FD on macOS via F_GETPATH."""
+    if sys.platform != "darwin":
+        raise RuntimeError("get_fd_kernel_path requires macOS F_GETPATH")
+    import fcntl
 
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-        libc.pathconf.argtypes = [ctypes.c_char_p, ctypes.c_int]
-        libc.pathconf.restype = ctypes.c_long
-        _DARWIN_LIBC = libc
-    return _DARWIN_LIBC
+    raw = fcntl.fcntl(fd, _DARWIN_F_GETPATH, b"\x00" * 1024)
+    kernel_path = raw.split(b"\x00", 1)[0].decode("utf-8", errors="surrogateescape")
+    if not kernel_path:
+        raise OSError("F_GETPATH returned empty path")
+    return Path(kernel_path)
+
+
+def detect_fd_case_sensitivity(fd: int) -> bool | None:
+    """Detect volume case-sensitivity from an open FD using POSIX fpathconf."""
+    if sys.platform == "win32":
+        return False
+    if sys.platform != "darwin":
+        return True
+    try:
+        val = int(os.fpathconf(fd, _DARWIN_PC_CASE_SENSITIVE))
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+    except Exception:
+        return None
+    return None
+
+
+def is_fd_case_sensitive(fd: int) -> bool:
+    """Return case-sensitivity for an open FD; fail-closed with RuntimeError if indeterminate."""
+    detected = detect_fd_case_sensitivity(fd)
+    if detected is None:
+        raise RuntimeError("Unable to determine filesystem case sensitivity from FD (fail-closed)")
+    return detected
 
 
 def detect_path_case_sensitivity(path: str | Path) -> bool | None:
@@ -144,18 +262,28 @@ def detect_path_case_sensitivity(path: str | Path) -> bool | None:
     if sys.platform != "darwin":
         return True
     cur = Path(os.path.realpath(os.path.expanduser(str(path))))
-    while not cur.exists() and cur.parent != cur:
+    while cur.parent != cur:
+        try:
+            st = os.lstat(str(cur))
+        except OSError:
+            cur = cur.parent
+            continue
+        if stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode):
+            break
         cur = cur.parent
+    fd: int | None = None
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        libc = _get_darwin_libc()
-        val = int(libc.pathconf(os.fsencode(str(cur)), _DARWIN_PC_CASE_SENSITIVE))
-        if val == 1:
-            return True
-        if val == 0:
-            return False
+        fd = os.open(str(cur), open_flags)
+        return detect_fd_case_sensitivity(fd)
     except Exception:
         return None
-    return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def is_path_case_sensitive(path: str | Path) -> bool:
@@ -186,7 +314,6 @@ def canonicalize_path(path: str | Path) -> Path:
             continue
         if stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode):
             break
-        # Never open FIFOs, sockets, or device nodes (would block or have side effects).
         tail_parts.append(cur.name)
         cur = cur.parent
     try:
@@ -215,13 +342,139 @@ def canonicalize_path(path: str | Path) -> Path:
     return cur
 
 
+def normalize_key_for_case_sensitivity(path_str: str, *, case_sensitive: bool) -> str:
+    """Normalize a canonical path string preserving Unicode ß (using .lower(), never .casefold())."""
+    cleaned = path_str.rstrip("/") or "/"
+    return cleaned if case_sensitive else cleaned.lower()
+
+
 def path_comparison_key(path: str | Path) -> str:
     """Canonical path string normalized strictly according to the target volume's case sensitivity."""
     canon_path = canonicalize_path(path)
     canon = str(canon_path)
-    if not is_path_case_sensitive(canon_path):
-        return canon.lower()
-    return canon
+    case_sensitive = is_path_case_sensitive(canon_path)
+    return normalize_key_for_case_sensitivity(canon, case_sensitive=case_sensitive)
+
+
+def open_strict_dir_fd(path: str | Path) -> tuple[int, Path, bool]:
+    """Traverse every component of `path` with O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC.
+
+    Returns (dir_fd, kernel_path, case_sensitive). Caller owns `dir_fd` and MUST close it.
+    Raises ValueError on lexical violation, SymlinkRejectedError on any symlink component,
+    FileNotFoundError / NotADirectoryError / OSError otherwise.
+    """
+    normalized = validate_lexical_path(path)
+    segments = [seg for seg in normalized.split("/") if seg]
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+    cur_fd = os.open("/", dir_flags)
+    try:
+        for seg in segments:
+            try:
+                nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                    raise SymlinkRejectedError(f"Refusing symlink component {seg!r} in {normalized}") from exc
+                if exc.errno == errno.ENOTDIR:
+                    is_lnk = False
+                    try:
+                        st = os.lstat(seg, dir_fd=cur_fd)
+                        is_lnk = stat.S_ISLNK(st.st_mode)
+                    except OSError:
+                        pass
+                    if is_lnk:
+                        raise SymlinkRejectedError(f"Refusing symlink component {seg!r} in {normalized}") from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+
+        if sys.platform == "darwin":
+            kernel_path = get_fd_kernel_path(cur_fd)
+        else:
+            kernel_path = Path(normalized)
+        case_sensitive = is_fd_case_sensitive(cur_fd)
+        return cur_fd, kernel_path, case_sensitive
+    except Exception:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
+
+
+def resolve_strict_path_identity(
+    path: str | Path,
+    *,
+    allow_missing_tail: bool = False,
+) -> tuple[Path, str]:
+    """Strictly traverse `path` with O_NOFOLLOW + F_GETPATH + fpathconf to produce (canonical_path, comparison_key).
+
+    When `allow_missing_tail=True`, stops at the deepest existing ancestor directory FD and appends
+    lexically validated remaining tail segments.
+    """
+    normalized = validate_lexical_path(path)
+    segments = [seg for seg in normalized.split("/") if seg]
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+    cur_fd = os.open("/", dir_flags)
+    tail: list[str] = []
+    try:
+        for idx, seg in enumerate(segments):
+            try:
+                nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                    raise SymlinkRejectedError(f"Refusing symlink component {seg!r} in {normalized}") from exc
+                if exc.errno == errno.ENOTDIR:
+                    is_lnk = False
+                    try:
+                        st = os.lstat(seg, dir_fd=cur_fd)
+                        is_lnk = stat.S_ISLNK(st.st_mode)
+                    except OSError:
+                        pass
+                    if is_lnk:
+                        raise SymlinkRejectedError(f"Refusing symlink component {seg!r} in {normalized}") from exc
+                    # Final component may be a regular file; open without O_DIRECTORY to verify no symlink.
+                    if idx == len(segments) - 1:
+                        file_flags = (
+                            os.O_RDONLY
+                            | getattr(os, "O_NOFOLLOW", 0)
+                            | getattr(os, "O_NONBLOCK", 0)
+                            | getattr(os, "O_CLOEXEC", 0)
+                        )
+                        f_fd = os.open(seg, file_flags, dir_fd=cur_fd)
+                        try:
+                            f_path = get_fd_kernel_path(f_fd) if sys.platform == "darwin" else Path(normalized)
+                            cs = is_fd_case_sensitive(f_fd)
+                            return f_path, normalize_key_for_case_sensitivity(str(f_path), case_sensitive=cs)
+                        finally:
+                            os.close(f_fd)
+                    raise
+                if exc.errno == errno.ENOENT and allow_missing_tail:
+                    tail = segments[idx:]
+                    break
+                raise
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+
+        base_path = get_fd_kernel_path(cur_fd) if sys.platform == "darwin" else Path("/" + "/".join(segments[: len(segments) - len(tail)]))
+        cs = is_fd_case_sensitive(cur_fd)
+        full_path = base_path.joinpath(*tail) if tail else base_path
+        return full_path, normalize_key_for_case_sensitivity(str(full_path), case_sensitive=cs)
+    finally:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+
+
+def paths_overlap_keys(key_a: str, key_b: str) -> bool:
+    """Pure in-memory overlap check (equal or ancestor/descendant) on precomputed comparison keys."""
+    ka = key_a.rstrip("/") or "/"
+    kb = key_b.rstrip("/") or "/"
+    if ka == kb or ka == "/" or kb == "/":
+        return True
+    return kb.startswith(ka + "/") or ka.startswith(kb + "/")
 
 
 def paths_overlap(a: str | Path, b: str | Path) -> bool:
@@ -234,9 +487,60 @@ def paths_overlap(a: str | Path, b: str | Path) -> bool:
                 return True
         except OSError:
             pass
-    pa = Path(path_comparison_key(ca))
-    pb = Path(path_comparison_key(cb))
-    return pa == pb or pa in pb.parents or pb in pa.parents
+    ka = path_comparison_key(ca)
+    kb = path_comparison_key(cb)
+    return paths_overlap_keys(ka, kb)
+
+
+def _is_git_root_dir(candidate: Path) -> bool:
+    """Pure-Python check whether `candidate/.git` is a git repo dir or worktree/submodule gitdir file."""
+    git_entry = candidate / ".git"
+    try:
+        st = os.lstat(str(git_entry))
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    if stat.S_ISDIR(st.st_mode):
+        return True
+    if stat.S_ISREG(st.st_mode):
+        fd: int | None = None
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(str(git_entry), flags)
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return False
+            head = os.read(fd, 4096)
+            first_line = head.splitlines()[0].decode("utf-8", errors="replace").strip() if head else ""
+            return first_line.lower().startswith("gitdir:")
+        except OSError:
+            return False
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return False
+
+
+def find_git_project_root(directory: str | Path, *, canonicalized: bool = False) -> Path:
+    """Shared pure-Python `.git` upward scanner (supports `.git` dir and worktree/submodule `.git` file).
+
+    Never spawns an external `git` subprocess so enqueue-time and pre-exec verification agree identically.
+    """
+    start = Path(directory) if canonicalized else canonicalize_path(directory)
+    if not start.is_dir():
+        return start
+    cur = start
+    while True:
+        if _is_git_root_dir(cur):
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return start
 
 
 @dataclass(frozen=True)
@@ -251,6 +555,7 @@ class WorkerConfig:
     prune_keep_min: int = 50
     max_agent_workers: int = 3
     max_shell_workers: int = 4
+    max_file_workers: int = 4
     enable_notifications: bool = False
     allow_network_fs: bool = False
 
@@ -270,6 +575,7 @@ class WorkerConfig:
             prune_keep_min=parse_env_int("GCMCP_PRUNE_KEEP_MIN", 50, minimum=10, maximum=10000),
             max_agent_workers=parse_env_int("GCMCP_MAX_AGENT_WORKERS", 3, minimum=1, maximum=16),
             max_shell_workers=parse_env_int("GCMCP_MAX_SHELL_WORKERS", 4, minimum=1, maximum=16),
+            max_file_workers=parse_env_int("GCMCP_MAX_FILE_WORKERS", 4, minimum=1, maximum=16),
             enable_notifications=parse_env_bool("GCMCP_ENABLE_NOTIFICATIONS", False),
             allow_network_fs=parse_env_bool("GCMCP_ALLOW_NETWORK_FS", False),
         )

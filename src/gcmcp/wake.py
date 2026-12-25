@@ -329,6 +329,13 @@ class WakeWatcher:
     def last_signal(self) -> int | None:
         return self._last_signal
 
+    def mark_signal_received(self, signum: int | None = None) -> None:
+        """Mark external shutdown signal received (used by Worker's sole signal coordinator thread)."""
+        self._signal_flag = True
+        if signum is not None:
+            self._last_signal = int(signum)
+        self.notify_internal()
+
     def _drain_pipe(self) -> bool:
         drained = False
         while True:

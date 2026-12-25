@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from types import MappingProxyType
+from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 
 PoolType = Literal["shell", "agent"]
 ExecutionMode = Literal["read_only", "workspace", "full"]
@@ -12,6 +13,18 @@ ApprovalMode = Literal["default", "auto"]
 WritePolicy = Literal["readonly", "workspace", "host"]
 PolicyDomain = Literal["restricted", "host"]
 TerminalState = Literal["completed", "failed", "incomplete"]
+
+_STRIPPED_CHILD_ENV_KEYS = frozenset({"GCMCP_MAINT_LOCK_FD"})
+
+
+def build_sanitized_child_env(
+    base_env: Mapping[str, str],
+    overrides: Mapping[str, str],
+) -> dict[str, str]:
+    """Copy trusted base environment while stripping internal control-plane vars, then apply overrides."""
+    merged = {k: v for k, v in base_env.items() if k not in _STRIPPED_CHILD_ENV_KEYS}
+    merged.update(overrides)
+    return merged
 
 
 @dataclass(frozen=True)
@@ -26,6 +39,37 @@ class SandboxWriteSpec:
     subpaths: tuple[Path, ...] = ()
     literals: tuple[Path, ...] = ()
     deny_literals: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True)
+class SymlinkOp:
+    """Declarative symlink creation/re-verification operation inside runner state preparation."""
+
+    link_path: Path
+    target_path: Path
+    source_dev: int | None = None
+    source_ino: int | None = None
+
+
+@dataclass(frozen=True)
+class RunnerPreparationPlan:
+    """Immutable two-phase preparation plan computed before any filesystem writes."""
+
+    prep_mkdir_dirs: tuple[Path, ...] = ()
+    prep_chmod_dirs: tuple[tuple[Path, int], ...] = ()
+    prep_lock_files: tuple[Path, ...] = ()
+    prep_write_files: tuple[Path, ...] = ()
+    prep_symlinks: tuple[SymlinkOp, ...] = ()
+    prep_stale_unlink_entries: tuple[Path, ...] = ()
+    sandbox_write_spec: SandboxWriteSpec = field(default_factory=SandboxWriteSpec)
+    sensitive_paths: tuple[Path, ...] = ()
+    child_env: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    bucket_path: Path | None = None
+    codex_source_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.child_env, MappingProxyType):
+            object.__setattr__(self, "child_env", MappingProxyType(dict(self.child_env)))
 
 
 @dataclass(frozen=True)
@@ -168,30 +212,13 @@ class StreamEventParser(Protocol):
         """Produce final structured summary, usage, session_id, and denied_actions."""
 
 
+@runtime_checkable
 class RunnerAdapter(Protocol):
     name: str
     pool_type: PoolType
 
-    def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
-        """Validate runner-specific parameters before launch."""
-
     def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
         """Probe binary availability, version, and models (must not raise)."""
-
-    def sandbox_write_spec(
-        self,
-        env: dict[str, str],
-        policy: ResolvedExecutionPolicy,
-    ) -> SandboxWriteSpec:
-        """Return minimal runtime state paths needed under restricted Seatbelt policies."""
-
-    def build_command(
-        self,
-        task: TaskSpec,
-        policy: ResolvedExecutionPolicy,
-        task_tmp_dir: Path,
-    ) -> BuiltCommand:
-        """Build subprocess argv, env overrides, and auxiliary output files."""
 
     def create_stream_parser(self) -> StreamEventParser:
         """Create an isolated per-task incremental stream parser."""
@@ -204,3 +231,30 @@ class RunnerAdapter(Protocol):
         stderr_tail: str,
     ) -> FailureClassification:
         """Classify failure type for retryability and capability invalidation."""
+
+    def sensitive_paths(self, env: Mapping[str, str]) -> tuple[Path, ...]:
+        """Return runner-owned control/state/credential roots that must be protected."""
+
+    def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
+        """Validate runner-specific parameters before launch."""
+
+    def plan_preparation(
+        self,
+        task: TaskSpec,
+        policy: ResolvedExecutionPolicy,
+        task_tmp_dir: Path,
+        env: Mapping[str, str],
+    ) -> RunnerPreparationPlan:
+        """Compute immutable preparation plan, sandbox write spec, and child env without side effects."""
+
+    def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+        """Materialize runtime state directories/symlinks described by `plan` (fail-closed)."""
+
+    def build_command(
+        self,
+        task: TaskSpec,
+        policy: ResolvedExecutionPolicy,
+        task_tmp_dir: Path,
+        plan: RunnerPreparationPlan,
+    ) -> BuiltCommand:
+        """Build subprocess argv, env overrides, and auxiliary output files."""

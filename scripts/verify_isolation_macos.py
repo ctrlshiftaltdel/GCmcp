@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Live macOS Seatbelt verification for GCmcp least-privilege isolation."""
+"""Live macOS Seatbelt verification for GCmcp least-privilege isolation (Phase 3 5-stage SBPL)."""
 
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
 import subprocess
@@ -14,12 +15,22 @@ from gcmcp.runners.agy import AgyRunner
 from gcmcp.runners.base import TaskSpec
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     if sys.platform != "darwin":
         print("macOS only; skipping.")
         return 0
 
-    with tempfile.TemporaryDirectory(prefix="gcmcp-iso-verify-") as raw_tmp:
+    parser = argparse.ArgumentParser(description="Verify macOS Seatbelt 5-stage SBPL isolation.")
+    parser.add_argument(
+        "--base-dir",
+        default=os.environ.get("GCMCP_VERIFY_BASE_DIR") or None,
+        help="Optional parent directory for the temporary verification workspace.",
+    )
+    args = parser.parse_args(argv)
+    if args.base_dir:
+        Path(args.base_dir).mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="gcmcp-iso-verify-", dir=args.base_dir) as raw_tmp:
         root = Path(os.path.realpath(raw_tmp))
         proj_a = root / "proj_a"
         proj_b = root / "proj_b"
@@ -37,6 +48,11 @@ def main() -> int:
             allowed_project_roots=(str(root),),
         )
         runner = AgyRunner(agy_state_root=agy_state)
+        protected = isolation.build_protected_paths(
+            bus_dir=bus_dir,
+            runners=[runner],
+            allowed_project_roots=iso_cfg.allowed_project_roots,
+        )
         task = TaskSpec(
             task_id="task_1700000000_aabbccdd",
             runner="agy",
@@ -45,10 +61,12 @@ def main() -> int:
             project_root=str(proj_a),
             mode="workspace",
         )
-        policy = isolation.resolve_execution_policy(task, iso_cfg)
+        policy = isolation.resolve_execution_policy(task, iso_cfg, protected=protected)
         task_tmp, identity = isolation.create_private_task_tmp(bus_dir, task.task_id)
         try:
-            rw_spec = runner.sandbox_write_spec(dict(os.environ), policy)
+            plan = runner.plan_preparation(task, policy, task_tmp, dict(os.environ))
+            runner.prepare_runtime_state(plan)
+            _built = runner.build_command(task, policy, task_tmp, plan)
 
             def _run_probe(script: str) -> subprocess.CompletedProcess[str]:
                 cmd, _ = isolation.wrap_command_with_isolation(
@@ -58,7 +76,8 @@ def main() -> int:
                     task_tmp_dir=task_tmp,
                     bus_dir=bus_dir,
                     config=iso_cfg,
-                    runner_write_spec=rw_spec,
+                    runner_write_spec=plan.sandbox_write_spec,
+                    protected=protected,
                 )
                 return subprocess.run(cmd, cwd=str(proj_a), capture_output=True, text=True, timeout=10, check=False)
 

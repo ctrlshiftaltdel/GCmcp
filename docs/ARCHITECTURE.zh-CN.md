@@ -14,7 +14,7 @@
 ### 1.2 显式非目标
 - **不做通用全盘文件读写器**：Gemini Desktop 原生已提供 Connected Folders 读写；GCmcp 的文件工具（Phase 3）仅覆盖原生工具盲区（`allowed_roots` 白名单内的跨项目只读、大文件分页切片、受控原子补丁）。
 - **不在守护进程内写重型多 Agent 工作流引擎**：编排与裁决大脑留在 Gemini APP 侧；GCmcp 保持纯粹、可观测的异步并行总线，仅提供轻量的 `group_id` / `parent_task_id` 关联字段。
-- **严控 MCP 工具数量**：保持 **6 个正交核心工具**（Phase 3 最多扩至 8 个），通过 `runner` 参数多态分发。
+- **严控 MCP 工具数量**：共 **8 个正交核心工具**（6 个任务/能力工具 + 2 个受控文件工具），通过 `runner` 参数与独立 `file_tasks` 引擎分发。
 
 ## 2. 总体分层架构
 
@@ -27,7 +27,7 @@
                                 ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                      Layer 1: MCP Facade (gcmcp-mcp)                    │
-│   6 正交工具 · 参数校验 · 可选幂等去重 · 日志切片分页 · wait_seconds<=15 │
+│   8 正交工具 · 严格 Pydantic 校验 · 幂等去重 · 日志/文件切片 · wait<=15 │
 └───────────────┬───────────────────────────────────┬─────────────────────┘
                 │ SQLite WAL (本地 FS bus.db)        │ pwrite 1B (wake)
                 ▼                                   ▼
@@ -91,7 +91,7 @@
   - **明确禁写**：`~/.gemini/antigravity-cli/settings.json`、`bin/`、`builtin/`、`plugin_cli_shims/`、`daemon/`、`updater/`、`history.jsonl`、`installation_id`、`jetski_state.pbtxt`。
 - **Phase 2 `codex-cli 0.180.0` 分桶隔离（已实现）**：通过 `CODEX_HOME` 指向按 `(policy_domain, project_root_hash)` 分桶的独立状态目录（默认 `~/.cache/gcmcp/codex-home/<policy_domain>/<project_hash>`，其中 `project_hash` 为规范化项目路径比较键的 SHA-256 前 16 位十六进制字符），**绝不放行整个 `~/.codex/`**；在受限策略（`readonly` / `workspace`）下以 SBPL `deny_literals` 始终锁定桶内 `auth.json` 与 `config.toml` 只读（且当源目录 `~/.codex` 存在且非符号链接时同步锁定源目录对应文件；`host` 策略仍使用独立分桶，但不启用外层 SBPL）。
 - **跨项目 / 跨权限域续聊防护**：`session_bindings` 以 `session_id` 为主键，强绑定 `(runner, project_root, policy_domain)`（`readonly` / `workspace` 共享 `restricted` 域，`host` 为独立 `host` 域）；允许对无歧义历史任务记录回填绑定，未知或冲突绑定默认拒绝续聊（fail-closed）。
-- **SBPL 安全校验**：`SandboxWriteSpec` 仅由 Worker 本地注册的 `RunnerAdapter` 提供（绝不接受 MCP 传参），生成 SBPL 前逐级校验无符号链接、非过宽根目录、不在 `<bus_dir>` 内。
+- **5 段 SBPL 编译器与 `ProtectedPaths` 执行闭包（Phase 3）**：SBPL 编译严格按 5 段确定性顺序输出：Stage 1 基础默认拒绝与设备节点放行 → Stage 2 `project_root` 工作区写放行（仅 `workspace` 策略） → Stage 3 `bus_and_runner_roots` 拒绝（位于 `project_root` 之后） → Stage 4 任务级最小写例外（`task_tmp`、`SandboxWriteSpec`、必要缓存，附双重断言） → Stage 5 Layer 3 控制面与凭据无条件终极拒绝（无 `project_root` 豁免）。`project_root` 与 `bus_and_runner_roots` 或 Runner 二进制重叠时硬拒绝；安装仓本身允许作为 `project_root`，但其中控制面路径（`src/`、`scripts/`、`.venv/`、`.gcmcp-*`、`~/.local/bin/gcmcp*` 等）由 Stage 5 强制只读；所有子进程统一经 `gate_r`/`gate_w` + `os.execvp` 启动并注入 `GCMCP_WORKER_CHILD=1`。
 
 #### 3.1.3 沙盒已知限制与排错（SSH `ControlMaster`）
 - **冲突原因**：在 `readonly` / `workspace` 写隔离下，Seatbelt 严守安全边界，**绝不放宽** `~/.ssh/`（含私钥与配置）及共享 `/tmp/` 的写入与 Unix socket 绑定权限。若宿主机 `~/.ssh/config` 启用了 `ControlMaster auto` 且 `ControlPath` 指向 `~/.ssh/` 或 `/tmp/`，`ssh`（常见 exit 255）或 `git` over SSH（常见 exit 128）会因 `unix_listener: cannot bind ... Operation not permitted` 失败。此外，OpenSSH `ControlPath` 不展开裸 `$TMPDIR`（现代版本需 `${TMPDIR}` 语法），且 `ControlPersist` 常驻后台 mux 进程与单任务进程组回收模型冲突。
@@ -179,42 +179,90 @@ Worker 启动并获取单实例 `worker.lock` 后、进入主循环前执行一�
 ```python
 @dataclass(frozen=True)
 class SandboxWriteSpec:
-    subpaths: tuple[Path, ...] = ()   # 允许写入的最小子目录
-    literals: tuple[Path, ...] = ()   # 允许写入的精确文件（如 SQLite DB + wal/shm/journal）
+    subpaths: tuple[Path, ...] = ()       # 允许写入的最小子目录
+    literals: tuple[Path, ...] = ()       # 允许写入的精确文件（如 SQLite DB + wal/shm/journal）
+    deny_literals: tuple[Path, ...] = ()  # 位于 subpaths 之后的显式拒绝文件（如分桶 auth.json / config.toml）
+
+@dataclass(frozen=True)
+class SymlinkOp:
+    link_path: Path
+    target_path: Path
+    source_dev: int | None = None
+    source_ino: int | None = None
+
+@dataclass(frozen=True)
+class RunnerPreparationPlan:
+    prep_mkdir_dirs: tuple[Path, ...] = ()
+    prep_chmod_dirs: tuple[tuple[Path, int], ...] = ()
+    prep_lock_files: tuple[Path, ...] = ()
+    prep_write_files: tuple[Path, ...] = ()
+    prep_symlinks: tuple[SymlinkOp, ...] = ()
+    prep_stale_unlink_entries: tuple[Path, ...] = ()
+    sandbox_write_spec: SandboxWriteSpec = field(default_factory=SandboxWriteSpec)
+    sensitive_paths: tuple[Path, ...] = ()
+    child_env: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    bucket_path: Path | None = None
+    codex_source_dir: Path | None = None
 
 class StreamEventParser(Protocol):
-    def feed_line(self, line: str, *, stream: Literal["stdout", "stderr"]) -> StreamUpdate | None:
+    def feed_line(self, line: str, *, stream: Literal["stdout", "stderr"]) -> StreamUpdate:
         """增量解析单行输出，实时提取 live_activity、session_id、denied_actions、quota/error 信号。"""
 
-    def finalize(self, *, exit_code: int, aux_files: dict[str, Path]) -> ParsedRunResult:
+    def finalize(
+        self,
+        *,
+        exit_code: int | None,
+        aux_files: dict[str, Path],
+        prefer_error: bool = False,
+    ) -> ParsedRunResult:
         """汇总最终 summary、token_usage、session_id、denied_actions。"""
 
+@runtime_checkable
 class RunnerAdapter(Protocol):
     name: str
-    pool_type: Literal["shell", "agent"]
-
-    def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
-        """执行前参数与能力校验（不合法直接抛出 ValueError / IsolationError）。"""
+    pool_type: PoolType
 
     def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
         """探测 CLI 可用性、版本、支持的模型与特性（绝不抛未捕获异常）。"""
 
-    def sandbox_write_spec(self, env: dict[str, str], policy: ResolvedExecutionPolicy) -> SandboxWriteSpec:
-        """声明最小必要写入路径（严禁包含全局配置与认证文件）。"""
+    def create_stream_parser(self) -> StreamEventParser:
+        """为每次任务执行创建独立的增量流解析器，供 Worker 实时更新 live_activity 与空闲检测。"""
+
+    def classify_failure(
+        self,
+        *,
+        exit_code: int | None,
+        parsed: ParsedRunResult,
+        stderr_tail: str,
+    ) -> FailureClassification:
+        """统一分类失败原因（quota_exhausted / auth_error / startup_error / timeout / policy_denied / runtime_error）。"""
+
+    def sensitive_paths(self, env: Mapping[str, str]) -> tuple[Path, ...]:
+        """声明 Runner 自身控制面、状态与凭据敏感路径，纳入 ProtectedPaths 保护。"""
+
+    def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
+        """执行前参数与能力校验（不合法直接抛出 ValueError / IsolationError）。"""
+
+    def plan_preparation(
+        self,
+        task: TaskSpec,
+        policy: ResolvedExecutionPolicy,
+        task_tmp_dir: Path,
+        env: Mapping[str, str],
+    ) -> RunnerPreparationPlan:
+        """无副作用计算两阶段准备计划、最小 SandboxWriteSpec 与脱敏 child_env。"""
+
+    def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+        """按 plan 落地运行态目录与符号链接（桶锁内重验，fail-closed）。"""
 
     def build_command(
         self,
         task: TaskSpec,
         policy: ResolvedExecutionPolicy,
         task_tmp_dir: Path,
+        plan: RunnerPreparationPlan,
     ) -> BuiltCommand:
-        """映射为精确的 argv、env 与辅助输出文件路径。"""
-
-    def create_stream_parser(self) -> StreamEventParser:
-        """为每次任务执行创建独立的增量流解析器，供 Worker 实时更新 live_activity 与空闲检测。"""
-
-    def classify_failure(self, *, exit_code: int, parsed: ParsedRunResult, stderr_tail: str) -> FailureClassification:
-        """统一分类失败原因（quota_exhausted / auth_error / startup_error / timeout / policy_denied / runtime_error）。"""
+        """结合 plan 映射为精确的 argv、env_overrides 与辅助输出文件路径。"""
 ```
 
 #### 实测校准后的 CLI 参数映射表（解决 P1-7）
@@ -232,14 +280,22 @@ class RunnerAdapter(Protocol):
 
 ### 3.5 GCmcp v1 MCP 工具面（`mcp_server.py`）
 
-严控 **6 个正交核心工具**，默认 `wait_seconds=10`、硬上限 `15`（避开 Gemini Desktop `CLIENT_TIMEOUT`）：
+严控 **8 个正交核心工具**，默认 `wait_seconds=10`、硬上限 `15`（避开 Gemini Desktop `CLIENT_TIMEOUT`）：
 
 1. **`run_host_command`**：宿主机确定性 Shell 执行（0 token），支持 `command`, `cwd`, `read_only`（调度免互斥提示，校验通过时同步强制 OS `readonly`）, `write_policy`, `timeout_seconds`, `wait_seconds`, `client_request_id`。
 2. **`enqueue_task`**：投递异步 Agent 任务，支持 `runner`（默认 `agy`）, `prompt`, `cwd`, `mode`（`read_only` / `workspace` / `full`）, `write_policy`, `approval_mode`（`default` / `auto`）, `model`, `effort`, `session_id`, `group_id`, `parent_task_id`, `timeout_seconds`, `client_request_id`。
-3. **`get_task_status`**：查询状态、实时 `live_activity`、结构化结果与日志切片，支持 `task_id`, `wait_seconds`, `include_log_tail`, `tail_lines`, `log_start_line`, `log_limit_lines`。
+3. **`get_task_status`**：查询状态、实时 `live_activity`、结构化结果（含 `file_result` 与独立 `cleanup_status` 投影）与日志切片，支持 `task_id`, `wait_seconds`, `include_log_tail`, `tail_lines`, `log_start_line`, `log_limit_lines`。
 4. **`list_tasks`**：按 `status`、`runner`、`group_id` 列出近期任务。
-5. **`cancel_task`**：取消 `pending` 或 `running` 任务（运行中任务经 `wake` + `cancel_event` 快速终止）。
-6. **`get_capabilities`**：查询 Worker 心跳存活、`wake_mode`、隔离策略及全部已注册 Runner 的可用性、版本与模型列表。
+5. **`cancel_task`**：取消 `pending` 或 `running` 任务（运行中任务经 `wake` + `cancel_event` 快速终止；`committing` 阶段的原子替换补丁拒绝取消）。
+6. **`get_capabilities`**：查询 Worker 心跳存活、`wake_mode`、隔离策略、`file_tools` 就绪状态、`install_instance_id` 及全部已注册 Runner 的可用性、版本与模型列表。
+7. **`read_file_slice`**：受控大文件分页切片读，支持 `path`、`start_line`、`max_lines`、`max_bytes`、`cursor`、`timeout_seconds`、`wait_seconds`、`client_request_id`，返回严格 UTF-8 切片、分页游标与整文件 SHA-256。
+8. **`patch_file_atomic`**：受控原子替换补丁，要求 `expected_sha256` 乐观锁与严格结构化 `edits`（`old_text`/`new_text`/`expected_occurrences`），支持 `dry_run` diff 预览、`timeout_seconds`、`wait_seconds`、`client_request_id`。
+
+### 3.6 受控文件引擎与离线维护体系（Phase 3）
+
+- **零 I/O 事务与后台 Presolve**：`read_file_slice` / `patch_file_atomic` 入队时写入 `tasks` + `file_tasks`（`file_state='queued'`、`mutex_key=NULL`）并做 `request_digest` 严格幂等校验；Worker 单实例 `presolve_executor` 在事务外完成 A5 逐级 `O_NOFOLLOW` 打开、白名单根目录校验与 `mutex_key` 冻结后双表 CAS 推进至 `ready`，未冻结的写任务在 `claim_next_task()` 中触发保守 FIFO 水位屏障。
+- **原子替换与崩溃恢复**：`patch_file_atomic` 逐级验证目录与普通文件、拒绝 BSD `UF_IMMUTABLE`/`SF_IMMUTABLE` 标志、写入同目录临时文件并持久化 8 元组指纹后通过双表 CAS 进入 `committing`（`_entering_committing` 仲裁表保障停机/提交无竞态），随后 `os.replace` + `fsync` 目录并执行两步清理。Worker 启动时由 `recover_file_tasks()` 独立恢复 `reading`/`dry_running`/`preparing`/`committing` 残留任务并校验 8 元组后清理或标记 `skipped_unverified` / `outcome_unknown`。
+- **离线维护启动器（`launcher.py` + `maintenance_gate.py`）**：`install.sh` 写入 `.gcmcp-install-id`、2 行 POSIX 启动器与 `~/.local/bin/gcmcp*` 软链；升级/重启经 `maintenance_gate.py` 持有维护锁、下发结构化 `maintenance_drain` 并由启动器传递锁 FD（子进程入口调用 `adopt_maintenance_lock_fd()` 设 `FD_CLOEXEC`），严禁在 `GCMCP_WORKER_CHILD=1` 环境内自举维护。版本变更与 `uv sync` 前需先关闭/断开驻留 MCP 客户端，区分全新安装（`./install.sh`）、Phase 2→3 首次切换（外部终端 `./install.sh`）、日常升级（`gcmcp update`）与故障恢复重启（`gcmcp restart`）。
 
 ---
 
@@ -249,4 +305,4 @@ class RunnerAdapter(Protocol):
 | :--- | :--- | :--- |
 | **Phase 1（底座 + 100% 功能等价）** | `gcmcp` 核心 + `ShellRunner` + `AgyRunner` + `kqueue`/`poll` 双模式信号唤醒 + 最小权限隔离 + 崩溃恢复 + 幂等去重 + 18 项专项测试 + LaunchAgent | 全量单测与故障注入测试通过；`agy` 在 `readonly`/`workspace` 下可续聊、无 35s 重试且全局配置不可写；按安全切换流程接管 |
 | **Phase 2（多 Agent 扩展）** | 接入 `CodexRunner`（实测 `codex-cli 0.180.0` 最小状态目录与 `exec resume` 组合），预留 `OpenCodeRunner` 骨架 | 支持 Gemini 并行派发 `agy` + `codex` 交叉论证，无 PATH alias 报错且 `config.toml`/凭据不可写 |
-| **Phase 3（受控文件盲区补齐）** | 在 `allowed_roots` 边界内按痛点补充轻量文件切片 / 原子 patch 工具 | 不与 Connected Folders 冲突，严格遵守 `allowed_roots` 与 A5 防符号链接规范 |
+| **Phase 3（受控文件盲区补齐）** | `file_ops.py`（`read_file_slice` / `patch_file_atomic`）+ 5 段 SBPL 与 `ProtectedPaths` 执行闭包 + 3 阶段零 I/O 迁移 + 唯一 `set_wakeup_fd` 停机协调 + 离线维护启动器 | 全量 114+ 项单测/E2E/迁移测试通过；A5 防符号链接、8 元组指纹恢复、双表 CAS 与离线切换全链路验收闭环 |

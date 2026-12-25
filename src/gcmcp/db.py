@@ -1,17 +1,18 @@
-"""SQLite WAL task queue, permanent session binding, trusted log I/O, and crash recovery for GCmcp."""
+"""SQLite WAL task queue, file_tasks state machine, zero-I/O transactions, and crash recovery for GCmcp."""
 
 from __future__ import annotations
 
 from collections import deque
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
 import stat
-import subprocess
 import threading
 import time
 import uuid
@@ -19,6 +20,7 @@ from typing import Any, Iterator
 
 from gcmcp import config, wake
 
+MIN_SQLITE_VERSION = (3, 35, 0)
 TASK_ID_RE = re.compile(r"^task_\d+_[0-9a-f]{8}$")
 VALID_STATUSES = ("pending", "running", "done", "failed", "cancelled")
 TERMINAL_STATUSES = ("done", "failed", "cancelled")
@@ -26,6 +28,19 @@ VALID_MODES = ("read_only", "workspace", "full")
 VALID_APPROVAL_MODES = ("default", "auto")
 MAX_LOG_SLICE_BYTES = 65536
 PRUNE_DELETE_BATCH_SIZE = 500
+
+FILE_TERMINAL_STATES = frozenset(
+    {
+        "read_ok",
+        "dry_run_ok",
+        "noop",
+        "applied",
+        "applied_durability_unknown",
+        "outcome_unknown",
+        "failed",
+        "cancelled",
+    }
+)
 
 
 class SessionBindingConflictError(ValueError):
@@ -35,16 +50,32 @@ class SessionBindingConflictError(ValueError):
 class SessionBindingVerificationError(RuntimeError):
     """Raised when a session binding cannot be safely verified or normalized (e.g. path probe failure)."""
 
+
+class IdempotencyConflictError(ValueError):
+    """Raised when a reused client_request_id conflicts on runner or request_digest."""
+
+
+class _BindingSnapshotStale(Exception):
+    """Internal signal to retry precomputed binding validation when DB changed concurrently."""
+
+
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_BUS_DIRS: set[str] = set()
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     runner TEXT NOT NULL,
     group_id TEXT,
     parent_task_id TEXT,
     client_request_id TEXT,
+    request_digest TEXT,
+    mutex_key TEXT,
     cwd TEXT NOT NULL,
     project_root TEXT NOT NULL,
     prompt TEXT NOT NULL,
@@ -98,11 +129,70 @@ CREATE TABLE IF NOT EXISTS session_bindings (
     policy_domain TEXT NOT NULL DEFAULT 'restricted',
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS file_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    op TEXT NOT NULL CHECK (op IN ('read', 'patch')),
+    target_path TEXT NOT NULL,
+    canonical_root TEXT,
+    root_dev INTEGER,
+    root_ino INTEGER,
+    parent_dev INTEGER,
+    parent_ino INTEGER,
+    rel_dir_path TEXT,
+    dry_run INTEGER NOT NULL DEFAULT 0 CHECK (dry_run IN (0, 1)),
+    request_json TEXT NOT NULL,
+    file_state TEXT NOT NULL CHECK (
+        file_state IN (
+            'queued', 'ready', 'reading', 'dry_running', 'preparing', 'committing',
+            'read_ok', 'dry_run_ok', 'noop', 'applied',
+            'applied_durability_unknown', 'outcome_unknown', 'failed', 'cancelled'
+        )
+    ),
+    cleanup_status TEXT NOT NULL DEFAULT 'none' CHECK (
+        cleanup_status IN ('none', 'pending', 'cleaned', 'skipped_unverified', 'failed')
+    ),
+    timeout_requested INTEGER NOT NULL DEFAULT 0 CHECK (timeout_requested IN (0, 1)),
+    expected_sha256 TEXT,
+    old_sha256 TEXT,
+    new_sha256 TEXT,
+    tmp_name TEXT,
+    tmp_dev INTEGER,
+    tmp_ino INTEGER,
+    tmp_ctime_ns INTEGER,
+    tmp_size INTEGER,
+    target_dev INTEGER,
+    target_ino INTEGER,
+    prepared_result_json TEXT,
+    result_json TEXT,
+    deadline_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_file_tasks_state_deadline
+    ON file_tasks(file_state, deadline_ms)
+    WHERE file_state IN ('queued', 'ready', 'reading', 'dry_running', 'preparing', 'committing');
+
+CREATE INDEX IF NOT EXISTS idx_file_tasks_cleanup_pending
+    ON file_tasks(cleanup_status)
+    WHERE cleanup_status = 'pending';
 """
+
+
+def check_sqlite_version() -> None:
+    if sqlite3.sqlite_version_info < MIN_SQLITE_VERSION:
+        raise RuntimeError(
+            f"SQLite >= {'.'.join(map(str, MIN_SQLITE_VERSION))} is required, "
+            f"found {sqlite3.sqlite_version}"
+        )
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
 
 
 def generate_task_id() -> str:
@@ -137,50 +227,125 @@ def _sanitize_utf8_text(val: str | None) -> str | None:
 
 
 def resolve_project_root(cwd: str | Path) -> str:
-    """Resolve canonical project root (git toplevel if inside a repo, else canonical on-disk path)."""
-    canonical = str(config.canonicalize_path(cwd))
-    if not os.path.isdir(canonical):
-        return canonical
-    try:
-        proc = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "rev-parse", "--show-toplevel"],
-            cwd=canonical,
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return str(config.canonicalize_path(proc.stdout.strip()))
-    except Exception:
-        pass
-    return canonical
+    """Resolve canonical project root using shared pure-Python `.git` upward scan (no git subprocess)."""
+    return str(config.find_git_project_root(cwd))
 
 
 def resolve_mutex_key(cwd: str | Path, project_root: str | Path | None = None) -> str:
-    """Per-project mutual exclusion key (case-normalized on macOS/Windows)."""
+    """Per-project mutual exclusion key (case-normalized according to volume case sensitivity)."""
     if project_root:
         return config.path_comparison_key(project_root)
     return config.path_comparison_key(resolve_project_root(cwd))
 
 
+def compute_request_digest(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def build_default_file_result(
+    *,
+    op: str,
+    path: str,
+    dry_run: bool,
+    file_state: str,
+    cleanup_status: str = "none",
+    error_detail: str | None = None,
+    ok: bool | None = None,
+    applied: bool | None = None,
+) -> dict[str, Any]:
+    """Build a schema-complete `file_result` payload with fixed keys for read or patch."""
+    base: dict[str, Any] = {
+        "op": op,
+        "ok": ok,
+        "applied": applied,
+        "file_state": file_state,
+        "path": path,
+        "dry_run": bool(dry_run),
+        "cleanup_status": cleanup_status,
+        "error_detail": error_detail,
+    }
+    if op == "read":
+        base.update(
+            {
+                "content": None,
+                "start_line": None,
+                "end_line": None,
+                "bytes_returned": None,
+                "line_truncated": None,
+                "eof": None,
+                "next_cursor": None,
+                "sha256": None,
+                "file_size": None,
+            }
+        )
+    else:
+        base.update(
+            {
+                "old_sha256": None,
+                "new_sha256": None,
+                "replacements_count": None,
+                "bytes_before": None,
+                "bytes_after": None,
+                "diff_preview": None,
+                "diff_truncated": None,
+            }
+        )
+    return base
+
+
 @contextmanager
-def _db_conn(bus_dir: str | Path | None = None, *, timeout: float = 15.0) -> Iterator[sqlite3.Connection]:
+def _db_conn(
+    bus_dir: str | Path | None = None,
+    *,
+    timeout: float = 15.0,
+    busy_timeout_ms: int = 15000,
+) -> Iterator[sqlite3.Connection]:
     resolved_bus = get_bus_dir(bus_dir)
     resolved_bus.mkdir(parents=True, exist_ok=True)
     db_path = resolved_bus / "bus.db"
-    conn = sqlite3.connect(str(db_path), timeout=timeout, isolation_level=None)
+    eff_timeout = max(0.05, min(float(timeout), max(0.05, float(busy_timeout_ms) / 1000.0 + 1.0)))
+    conn = sqlite3.connect(str(db_path), timeout=eff_timeout, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
-        # P1-2: Do NOT run PRAGMA journal_mode=WAL on every connection (WAL is persisted in DB header by init_db).
+        conn.execute(f"PRAGMA busy_timeout={max(1, int(busy_timeout_ms))};")
+        conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=15000;")
         yield conn
     finally:
         conn.close()
 
 
+def _infer_legacy_policy_domain(
+    b_runner: str,
+    b_proj_key: str,
+    task_rows: list[tuple[str, str, str | None]],
+) -> str:
+    if not task_rows:
+        return "unknown"
+    domains: set[str] = set()
+    for tr_runner, tr_proj_root, eff_raw in task_rows:
+        try:
+            tr_proj_key = config.path_comparison_key(tr_proj_root)
+        except (OSError, RuntimeError):
+            return "unknown"
+        if tr_runner != b_runner or tr_proj_key != b_proj_key:
+            return "unknown"
+        eff = (eff_raw or "").strip().lower()
+        if eff == "host":
+            domains.add("host")
+        elif eff in ("readonly", "workspace"):
+            domains.add("restricted")
+        else:
+            domains.add("unknown")
+    if len(domains) == 1 and "unknown" not in domains:
+        return next(iter(domains))
+    return "unknown"
+
+
 def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False) -> Path:
+    """Concurrency-safe 3-stage schema initialization and zero-I/O-in-tx backfill convergence."""
+    check_sqlite_version()
     resolved_bus = get_bus_dir(bus_dir)
     if enforce_local_fs:
         is_net, fstype = config.is_network_filesystem(resolved_bus)
@@ -195,65 +360,168 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
     except OSError:
         pass
     get_logs_dir(resolved_bus).mkdir(parents=True, exist_ok=True)
+
+    # Stage 1: WAL + idempotent table creation (retry on concurrent init_db lock contention).
     with _db_conn(resolved_bus) as conn:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.executescript(SCHEMA_SQL)
+        for attempt in range(20):
+            try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.executescript(SCHEMA_SQL)
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if attempt < 19 and ("locked" in msg or "busy" in msg):
+                    time.sleep(0.05)
+                    continue
+                raise
+
+        # Stage 2: Under BEGIN IMMEDIATE, inspect PRAGMA table_info and add any missing columns.
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(session_bindings);").fetchall()}
-            if "policy_domain" not in cols:
-                conn.execute(
-                    "ALTER TABLE session_bindings ADD COLUMN policy_domain TEXT NOT NULL DEFAULT 'unknown';"
-                )
-                existing_bindings = conn.execute(
-                    "SELECT session_id, runner, project_root FROM session_bindings;"
-                ).fetchall()
-                for b in existing_bindings:
-                    sid = str(b["session_id"])
-                    b_runner = str(b["runner"])
-                    b_proj_key = config.path_comparison_key(str(b["project_root"]))
-                    task_rows = conn.execute(
-                        """
-                        SELECT runner, project_root, effective_write_policy
-                        FROM tasks
-                        WHERE session_id = ?
-                          AND started_at IS NOT NULL
-                          AND status IN ('done', 'failed', 'cancelled')
-                          AND COALESCE(failure_class, '') NOT IN ('protocol_error', 'crash_recovery', 'io_error', 'runtime_error', 'policy_denied', 'validation_error');
-                        """,
-                        (sid,),
-                    ).fetchall()
-                    if not task_rows:
-                        inferred = "unknown"
-                    else:
-                        domains: set[str] = set()
-                        consistent = True
-                        for tr in task_rows:
-                            tr_runner = str(tr["runner"])
-                            tr_proj_key = config.path_comparison_key(str(tr["project_root"]))
-                            if tr_runner != b_runner or tr_proj_key != b_proj_key:
-                                consistent = False
-                                break
-                            eff = (tr["effective_write_policy"] or "").strip().lower()
-                            if eff == "host":
-                                domains.add("host")
-                            elif eff in ("readonly", "workspace"):
-                                domains.add("restricted")
-                            else:
-                                domains.add("unknown")
-                        inferred = (
-                            next(iter(domains))
-                            if (consistent and len(domains) == 1 and "unknown" not in domains)
-                            else "unknown"
-                        )
-                    conn.execute(
-                        "UPDATE session_bindings SET policy_domain = ? WHERE session_id = ?;",
-                        (inferred, sid),
-                    )
+            sb_info = conn.execute("PRAGMA table_info(session_bindings);").fetchall()
+            sb_cols = {str(r["name"]): r for r in sb_info}
+            if "policy_domain" not in sb_cols:
+                # Pre-Phase-2 legacy DB: add nullable transition column to distinguish
+                # unbackfilled rows (IS NULL) from already fail-closed rows (= 'unknown').
+                conn.execute("ALTER TABLE session_bindings ADD COLUMN policy_domain TEXT;")
+
+            task_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks);").fetchall()}
+            if "request_digest" not in task_cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN request_digest TEXT;")
+            if "mutex_key" not in task_cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN mutex_key TEXT;")
+
             conn.execute("COMMIT;")
         except Exception:
             conn.execute("ROLLBACK;")
             raise
+
+    # Stage 3: Outside write transactions, snapshot and compute backfills, then conditionally write back.
+    with _db_conn(resolved_bus) as conn:
+        meta_row = conn.execute("SELECT value FROM schema_meta WHERE key = 'backfill_v3_done';").fetchone()
+        backfill_done = bool(meta_row and str(meta_row["value"]) == "1")
+        sb_info = conn.execute("PRAGMA table_info(session_bindings);").fetchall()
+        pd_col = next((r for r in sb_info if str(r["name"]) == "policy_domain"), None)
+        pd_is_nullable = bool(pd_col is not None and int(pd_col["notnull"]) == 0)
+
+        if not backfill_done or pd_is_nullable:
+            # Snapshot 1: session_bindings WHERE policy_domain IS NULL (never re-evaluate 'unknown').
+            null_bindings = conn.execute(
+                "SELECT session_id, runner, project_root FROM session_bindings WHERE policy_domain IS NULL;"
+            ).fetchall()
+            sb_updates: list[tuple[str, str]] = []
+            for b in null_bindings:
+                sid = str(b["session_id"])
+                b_runner = str(b["runner"])
+                try:
+                    b_proj_key = config.path_comparison_key(str(b["project_root"]))
+                except (OSError, RuntimeError):
+                    sb_updates.append(("unknown", sid))
+                    continue
+                t_rows = conn.execute(
+                    """
+                    SELECT runner, project_root, effective_write_policy
+                    FROM tasks
+                    WHERE session_id = ?
+                      AND started_at IS NOT NULL
+                      AND status IN ('done', 'failed', 'cancelled')
+                      AND COALESCE(failure_class, '') NOT IN (
+                          'protocol_error', 'crash_recovery', 'io_error', 'runtime_error', 'policy_denied', 'validation_error'
+                      );
+                    """,
+                    (sid,),
+                ).fetchall()
+                inferred = _infer_legacy_policy_domain(
+                    b_runner,
+                    b_proj_key,
+                    [(str(r["runner"]), str(r["project_root"]), r["effective_write_policy"]) for r in t_rows],
+                )
+                sb_updates.append((inferred, sid))
+
+            # Snapshot 2: non-queued tasks WHERE mutex_key IS NULL (exclude runner='file' AND file_state='queued').
+            null_mutex_rows = conn.execute(
+                """
+                SELECT t.id, t.project_root, t.status
+                FROM tasks t
+                LEFT JOIN file_tasks f ON f.task_id = t.id
+                WHERE t.mutex_key IS NULL
+                  AND NOT (t.runner = 'file' AND COALESCE(f.file_state, 'queued') = 'queued');
+                """
+            ).fetchall()
+            mutex_updates: list[tuple[str, str]] = []
+            for r in null_mutex_rows:
+                tid = str(r["id"])
+                proot = str(r["project_root"] or "")
+                if not proot:
+                    continue
+                try:
+                    mkey = config.path_comparison_key(proot)
+                    mutex_updates.append((mkey, tid))
+                except (OSError, RuntimeError):
+                    if str(r["status"]) in TERMINAL_STATUSES:
+                        mutex_updates.append((proot.rstrip("/").lower() or "/", tid))
+
+            # Conditional write-back + table rebuild convergence under BEGIN IMMEDIATE.
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                for inferred, sid in sb_updates:
+                    conn.execute(
+                        "UPDATE session_bindings SET policy_domain = ? WHERE session_id = ? AND policy_domain IS NULL;",
+                        (inferred, sid),
+                    )
+                for mkey, tid in mutex_updates:
+                    conn.execute(
+                        "UPDATE tasks SET mutex_key = ? WHERE id = ? AND mutex_key IS NULL;",
+                        (mkey, tid),
+                    )
+
+                rem_null_sb = int(
+                    conn.execute("SELECT COUNT(*) FROM session_bindings WHERE policy_domain IS NULL;").fetchone()[0]
+                )
+                sb_info_now = conn.execute("PRAGMA table_info(session_bindings);").fetchall()
+                pd_col_now = next((r for r in sb_info_now if str(r["name"]) == "policy_domain"), None)
+                if rem_null_sb == 0 and pd_col_now is not None and int(pd_col_now["notnull"]) == 0:
+                    conn.execute(
+                        """
+                        CREATE TABLE session_bindings__new (
+                            session_id TEXT PRIMARY KEY,
+                            runner TEXT NOT NULL,
+                            project_root TEXT NOT NULL,
+                            policy_domain TEXT NOT NULL DEFAULT 'restricted',
+                            created_at TEXT NOT NULL
+                        );
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO session_bindings__new (session_id, runner, project_root, policy_domain, created_at)
+                        SELECT session_id, runner, project_root, policy_domain, created_at
+                        FROM session_bindings;
+                        """
+                    )
+                    conn.execute("DROP TABLE session_bindings;")
+                    conn.execute("ALTER TABLE session_bindings__new RENAME TO session_bindings;")
+
+                rem_null_tasks = int(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM tasks t
+                        LEFT JOIN file_tasks f ON f.task_id = t.id
+                        WHERE t.mutex_key IS NULL
+                          AND NOT (t.runner = 'file' AND COALESCE(f.file_state, 'queued') = 'queued');
+                        """
+                    ).fetchone()[0]
+                )
+                if rem_null_sb == 0 and rem_null_tasks == 0:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('backfill_v3_done', '1');"
+                    )
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
     with _INIT_LOCK:
         _INITIALIZED_BUS_DIRS.add(str(resolved_bus))
     return resolved_bus / "bus.db"
@@ -307,50 +575,279 @@ def derive_policy_domain(
     return "restricted"
 
 
-def _record_session_binding_conn(
-    conn: sqlite3.Connection,
-    session_id: str | None,
-    runner: str,
+# --- Zero-I/O-in-TX BindingPrecomputation ---
+
+@dataclass(frozen=True)
+class ExistingBindingSnapshot:
+    runner: str
+    raw_project_root: str
+    canonical_root: str
+    comparison_key: str
+    policy_domain: str | None
+
+
+@dataclass(frozen=True)
+class LegacyBindingSnapshot:
+    task_count: int
+    ambiguous: bool
+    runner: str | None
+    canonical_root: str | None
+    comparison_key: str | None
+    policy_domain: str | None
+
+
+@dataclass(frozen=True)
+class BindingPrecomputation:
+    session_id: str
+    requested_canonical_root: str
+    requested_key: str
+    existing: ExistingBindingSnapshot | None
+    legacy: LegacyBindingSnapshot | None
+
+
+def _precompute_binding(
+    resolved_bus: Path,
+    session_id: str,
     project_root: str,
-    policy_domain: str = "restricted",
-) -> None:
-    if not session_id:
-        return
+    *,
+    busy_timeout_ms: int = 15000,
+) -> BindingPrecomputation:
+    """Compute all filesystem path canonicalization & keys OUTSIDE any write transaction."""
     try:
-        canonical_root = str(config.canonicalize_path(project_root))
-        canonical_key = config.path_comparison_key(canonical_root)
+        req_canon = str(config.canonicalize_path(project_root))
+        req_key = config.path_comparison_key(req_canon)
     except (RuntimeError, OSError) as exc:
         raise SessionBindingVerificationError(
             f"Unable to verify project_root for session {session_id!r}: {exc}"
         ) from exc
-    clean_domain = "host" if policy_domain == "host" else "restricted"
-    existing = conn.execute(
-        "SELECT runner, project_root, policy_domain FROM session_bindings WHERE session_id = ? LIMIT 1;",
-        (session_id,),
-    ).fetchone()
-    if existing is not None:
-        prev_runner = str(existing["runner"])
+
+    existing_snap: ExistingBindingSnapshot | None = None
+    legacy_snap: LegacyBindingSnapshot | None = None
+
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        row = conn.execute(
+            "SELECT runner, project_root, policy_domain FROM session_bindings WHERE session_id = ? LIMIT 1;",
+            (session_id,),
+        ).fetchone()
+        need_legacy = row is None or row["policy_domain"] is None
+        legacy_rows: list[sqlite3.Row] = []
+        if need_legacy:
+            legacy_rows = conn.execute(
+                """
+                SELECT runner, project_root, effective_write_policy
+                FROM tasks
+                WHERE session_id = ?
+                  AND started_at IS NOT NULL
+                  AND status IN ('done', 'failed', 'cancelled')
+                  AND COALESCE(failure_class, '') NOT IN (
+                      'protocol_error', 'crash_recovery', 'io_error', 'runtime_error', 'policy_denied', 'validation_error'
+                  );
+                """,
+                (session_id,),
+            ).fetchall()
+
+    if row is not None:
+        raw_prev_root = str(row["project_root"])
         try:
-            prev_root = str(config.canonicalize_path(str(existing["project_root"])))
-            prev_key = config.path_comparison_key(prev_root)
+            prev_canon = str(config.canonicalize_path(raw_prev_root))
+            prev_key = config.path_comparison_key(prev_canon)
         except (RuntimeError, OSError) as exc:
             raise SessionBindingVerificationError(
                 f"Unable to verify existing binding project_root for session {session_id!r}: {exc}"
             ) from exc
-        prev_domain = str(existing["policy_domain"] or "unknown")
-        if prev_runner != runner or prev_key != canonical_key or prev_domain != clean_domain:
+        existing_snap = ExistingBindingSnapshot(
+            runner=str(row["runner"]),
+            raw_project_root=raw_prev_root,
+            canonical_root=prev_canon,
+            comparison_key=prev_key,
+            policy_domain=None if row["policy_domain"] is None else str(row["policy_domain"]),
+        )
+
+    if need_legacy:
+        if not legacy_rows:
+            legacy_snap = LegacyBindingSnapshot(
+                task_count=0,
+                ambiguous=False,
+                runner=None,
+                canonical_root=None,
+                comparison_key=None,
+                policy_domain=None,
+            )
+        else:
+            triples: set[tuple[str, str, str]] = set()
+            rep_root = ""
+            rep_key = ""
+            for tr in legacy_rows:
+                eff = (tr["effective_write_policy"] or "").strip().lower()
+                dom = "host" if eff == "host" else ("restricted" if eff in ("readonly", "workspace") else "unknown")
+                r_canon = str(config.canonicalize_path(str(tr["project_root"])))
+                r_key = config.path_comparison_key(r_canon)
+                rep_root = r_canon
+                rep_key = r_key
+                triples.add((str(tr["runner"]), r_key, dom))
+            if len(triples) == 1:
+                t_runner, t_key, t_dom = next(iter(triples))
+                legacy_snap = LegacyBindingSnapshot(
+                    task_count=len(legacy_rows),
+                    ambiguous=False,
+                    runner=t_runner,
+                    canonical_root=rep_root,
+                    comparison_key=t_key,
+                    policy_domain=t_dom,
+                )
+            else:
+                legacy_snap = LegacyBindingSnapshot(
+                    task_count=len(legacy_rows),
+                    ambiguous=True,
+                    runner=None,
+                    canonical_root=None,
+                    comparison_key=None,
+                    policy_domain="unknown",
+                )
+
+    return BindingPrecomputation(
+        session_id=session_id,
+        requested_canonical_root=req_canon,
+        requested_key=req_key,
+        existing=existing_snap,
+        legacy=legacy_snap,
+    )
+
+
+def _record_session_binding_conn(
+    conn: sqlite3.Connection,
+    pre: BindingPrecomputation,
+    runner: str,
+    policy_domain: str = "restricted",
+) -> None:
+    """Pure in-memory session binding write using precomputed keys (ZERO filesystem I/O inside TX)."""
+    clean_domain = "host" if policy_domain == "host" else "restricted"
+    existing = conn.execute(
+        "SELECT runner, project_root, policy_domain FROM session_bindings WHERE session_id = ? LIMIT 1;",
+        (pre.session_id,),
+    ).fetchone()
+    if existing is not None:
+        if pre.existing is None:
+            raise _BindingSnapshotStale()
+        if (
+            str(existing["runner"]) != pre.existing.runner
+            or str(existing["project_root"]) != pre.existing.raw_project_root
+            or existing["policy_domain"] != pre.existing.policy_domain
+        ):
+            raise _BindingSnapshotStale()
+        prev_domain = pre.existing.policy_domain or "unknown"
+        if (
+            pre.existing.runner != runner
+            or pre.existing.comparison_key != pre.requested_key
+            or prev_domain != clean_domain
+        ):
             raise SessionBindingConflictError(
-                f"Session binding conflict for {session_id!r}: existing=({prev_runner}, {prev_root}, {prev_domain}), "
-                f"attempted=({runner}, {canonical_root}, {clean_domain})"
+                f"Session binding conflict for {pre.session_id!r}: "
+                f"existing=({pre.existing.runner}, {pre.existing.canonical_root}, {prev_domain}), "
+                f"attempted=({runner}, {pre.requested_canonical_root}, {clean_domain})"
             )
         return
+    if pre.existing is not None:
+        raise _BindingSnapshotStale()
     conn.execute(
         """
         INSERT INTO session_bindings (session_id, runner, project_root, policy_domain, created_at)
         VALUES (?, ?, ?, ?, ?);
         """,
-        (session_id, runner, canonical_root, clean_domain, utc_now_iso()),
+        (pre.session_id, runner, pre.requested_canonical_root, clean_domain, utc_now_iso()),
     )
+
+
+def _validate_session_binding_conn(
+    conn: sqlite3.Connection,
+    pre: BindingPrecomputation,
+    runner: str,
+    policy_domain: str | None = None,
+    *,
+    allow_write_backfill: bool = True,
+) -> None:
+    """Pure in-memory session binding validation inside TX (ZERO filesystem I/O)."""
+    binding = conn.execute(
+        "SELECT runner, project_root, policy_domain FROM session_bindings WHERE session_id = ? LIMIT 1;",
+        (pre.session_id,),
+    ).fetchone()
+
+    if binding is None:
+        if pre.existing is not None:
+            raise _BindingSnapshotStale()
+        if pre.legacy is None or pre.legacy.task_count == 0:
+            raise ValueError(
+                f"Unknown or unbound session_id {pre.session_id!r}; resuming external or unregistered sessions is refused (fail-closed)."
+            )
+        if pre.legacy.ambiguous:
+            raise ValueError(
+                f"Legacy session {pre.session_id!r} has ambiguous historical bindings; re-binding required (fail-closed)."
+            )
+        if pre.legacy.policy_domain not in ("restricted", "host"):
+            raise ValueError(
+                f"Legacy session {pre.session_id!r} has unknown/ambiguous policy_domain='unknown'; "
+                "re-binding required (fail-closed)."
+            )
+        assert pre.legacy.runner is not None and pre.legacy.canonical_root is not None and pre.legacy.comparison_key is not None
+        if allow_write_backfill:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO session_bindings (session_id, runner, project_root, policy_domain, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (pre.session_id, pre.legacy.runner, pre.legacy.canonical_root, pre.legacy.policy_domain, utc_now_iso()),
+            )
+        prev_runner = pre.legacy.runner
+        prev_root = pre.legacy.canonical_root
+        prev_key = pre.legacy.comparison_key
+        prev_domain = pre.legacy.policy_domain
+    else:
+        if pre.existing is None:
+            raise _BindingSnapshotStale()
+        if (
+            str(binding["runner"]) != pre.existing.runner
+            or str(binding["project_root"]) != pre.existing.raw_project_root
+            or binding["policy_domain"] != pre.existing.policy_domain
+        ):
+            raise _BindingSnapshotStale()
+        prev_runner = pre.existing.runner
+        prev_root = pre.existing.canonical_root
+        prev_key = pre.existing.comparison_key
+        if pre.existing.policy_domain is None:
+            # Transition window for pre-Phase-2 nullable policy_domain: infer temporarily from precomputed legacy snapshot.
+            if (
+                pre.legacy is not None
+                and not pre.legacy.ambiguous
+                and pre.legacy.task_count > 0
+                and pre.legacy.runner == prev_runner
+                and pre.legacy.comparison_key == prev_key
+                and pre.legacy.policy_domain in ("restricted", "host")
+            ):
+                prev_domain = pre.legacy.policy_domain
+            else:
+                prev_domain = "unknown"
+        else:
+            prev_domain = pre.existing.policy_domain
+
+    if prev_runner != runner:
+        raise ValueError(
+            f"Session {pre.session_id!r} belongs to runner={prev_runner!r}, cannot resume with runner={runner!r}"
+        )
+    if prev_key != pre.requested_key:
+        raise ValueError(
+            f"Cross-project session resume refused: session {pre.session_id!r} is bound to "
+            f"{prev_root}, not {pre.requested_canonical_root}"
+        )
+    if prev_domain not in ("restricted", "host"):
+        raise ValueError(
+            f"Legacy session {pre.session_id!r} has unknown/ambiguous policy_domain={prev_domain!r}; "
+            "re-binding required (fail-closed)."
+        )
+    if policy_domain is not None and prev_domain != policy_domain:
+        raise ValueError(
+            f"Cross-policy-domain session resume refused: session {pre.session_id!r} is bound to "
+            f"policy_domain={prev_domain!r}, cannot resume under {policy_domain!r}"
+        )
 
 
 def register_session_binding(
@@ -361,112 +858,24 @@ def register_session_binding(
     policy_domain: str = "restricted",
     bus_dir: str | Path | None = None,
 ) -> None:
-    """Explicitly register a session_id -> (runner, project_root, policy_domain) binding in permanent storage."""
+    """Explicitly register a session_id -> (runner, project_root, policy_domain) binding (zero I/O in TX)."""
     resolved_bus = get_bus_dir(bus_dir)
     _ensure_db_initialized(resolved_bus)
-    with _db_conn(resolved_bus) as conn:
-        conn.execute("BEGIN IMMEDIATE;")
-        try:
-            _record_session_binding_conn(conn, session_id, runner, project_root, policy_domain=policy_domain)
-            conn.execute("COMMIT;")
-        except Exception:
-            conn.execute("ROLLBACK;")
-            raise
-
-
-def _validate_session_binding_conn(
-    conn: sqlite3.Connection,
-    session_id: str,
-    runner: str,
-    project_root: str,
-    policy_domain: str | None = None,
-) -> None:
-    """Fail-closed session binding check inside an active SQLite connection/transaction (P1-4)."""
-    if not session_id:
-        return
-    canonical_root = str(config.canonicalize_path(project_root))
-    canonical_key = config.path_comparison_key(canonical_root)
-
-    binding = conn.execute(
-        "SELECT runner, project_root, policy_domain FROM session_bindings WHERE session_id = ? LIMIT 1;",
-        (session_id,),
-    ).fetchone()
-
-    if binding is None:
-        # Backward check for pre-existing terminal tasks rows only if ALL rows agree unambiguously.
-        # Never backfill from running/pending, protocol_error, crash_recovery, or io_error tasks.
-        task_rows = conn.execute(
-            """
-            SELECT runner, project_root, effective_write_policy
-            FROM tasks
-            WHERE session_id = ?
-              AND started_at IS NOT NULL
-              AND status IN ('done', 'failed', 'cancelled')
-              AND COALESCE(failure_class, '') NOT IN ('protocol_error', 'crash_recovery', 'io_error', 'runtime_error', 'policy_denied', 'validation_error');
-            """,
-            (session_id,),
-        ).fetchall()
-        if task_rows:
-            triples: set[tuple[str, str, str]] = set()
-            rep_root = ""
-            for tr in task_rows:
-                eff = (tr["effective_write_policy"] or "").strip().lower()
-                dom = "host" if eff == "host" else ("restricted" if eff in ("readonly", "workspace") else "unknown")
-                r_canon = str(config.canonicalize_path(str(tr["project_root"])))
-                rep_root = r_canon
-                triples.add((str(tr["runner"]), config.path_comparison_key(r_canon), dom))
-            if len(triples) == 1:
-                t_runner, _, t_dom = next(iter(triples))
-                if t_dom in ("restricted", "host"):
-                    _record_session_binding_conn(
-                        conn,
-                        session_id,
-                        t_runner,
-                        rep_root,
-                        policy_domain=t_dom,
-                    )
-                    binding = conn.execute(
-                        "SELECT runner, project_root, policy_domain FROM session_bindings WHERE session_id = ? LIMIT 1;",
-                        (session_id,),
-                    ).fetchone()
-                else:
-                    raise ValueError(
-                        f"Legacy session {session_id!r} has unknown/ambiguous policy_domain='unknown'; "
-                        "re-binding required (fail-closed)."
-                    )
-            else:
-                raise ValueError(
-                    f"Legacy session {session_id!r} has ambiguous historical bindings; re-binding required (fail-closed)."
-                )
-
-    if binding is None:
-        raise ValueError(
-            f"Unknown or unbound session_id {session_id!r}; resuming external or unregistered sessions is refused (fail-closed)."
-        )
-
-    prev_runner = str(binding["runner"])
-    prev_root = str(config.canonicalize_path(str(binding["project_root"])))
-    prev_key = config.path_comparison_key(prev_root)
-    prev_domain = str(binding["policy_domain"] or "unknown")
-    if prev_runner != runner:
-        raise ValueError(
-            f"Session {session_id!r} belongs to runner={prev_runner!r}, cannot resume with runner={runner!r}"
-        )
-    if prev_key != canonical_key:
-        raise ValueError(
-            f"Cross-project session resume refused: session {session_id!r} is bound to "
-            f"{prev_root}, not {canonical_root}"
-        )
-    if prev_domain not in ("restricted", "host"):
-        raise ValueError(
-            f"Legacy session {session_id!r} has unknown/ambiguous policy_domain={prev_domain!r}; "
-            "re-binding required (fail-closed)."
-        )
-    if policy_domain is not None and prev_domain != policy_domain:
-        raise ValueError(
-            f"Cross-policy-domain session resume refused: session {session_id!r} is bound to "
-            f"policy_domain={prev_domain!r}, cannot resume under {policy_domain!r}"
-        )
+    for _ in range(3):
+        pre = _precompute_binding(resolved_bus, session_id, project_root)
+        with _db_conn(resolved_bus) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                _record_session_binding_conn(conn, pre, runner, policy_domain=policy_domain)
+                conn.execute("COMMIT;")
+                return
+            except _BindingSnapshotStale:
+                conn.execute("ROLLBACK;")
+                continue
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+    raise RuntimeError(f"Concurrent conflict while registering session binding {session_id!r}")
 
 
 def validate_session_binding(
@@ -477,13 +886,34 @@ def validate_session_binding(
     policy_domain: str | None = None,
     bus_dir: str | Path | None = None,
 ) -> None:
-    """Enforce that session_id is permanently bound to (runner, project_root, policy_domain) — fail-closed."""
+    """Enforce that session_id is permanently bound to (runner, project_root, policy_domain) — fail-closed, zero I/O in TX."""
     if not session_id:
         return
     resolved_bus = get_bus_dir(bus_dir)
     _ensure_db_initialized(resolved_bus)
-    with _db_conn(resolved_bus) as conn:
-        _validate_session_binding_conn(conn, session_id, runner, project_root, policy_domain=policy_domain)
+    for _ in range(3):
+        pre = _precompute_binding(resolved_bus, session_id, project_root)
+        with _db_conn(resolved_bus) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                _validate_session_binding_conn(conn, pre, runner, policy_domain=policy_domain)
+                conn.execute("COMMIT;")
+                return
+            except _BindingSnapshotStale:
+                conn.execute("ROLLBACK;")
+                continue
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+    raise RuntimeError(f"Concurrent conflict while validating session binding {session_id!r}")
+
+
+def _check_non_file_idempotency(existing: sqlite3.Row, runner: str) -> None:
+    prev_runner = str(existing["runner"])
+    if prev_runner == "file" or prev_runner != runner:
+        raise IdempotencyConflictError(
+            f"client_request_id already used by runner={prev_runner!r}, cannot reuse for runner={runner!r}"
+        )
 
 
 def enqueue_task(
@@ -506,16 +936,12 @@ def enqueue_task(
     timeout_seconds: int | None = None,
     bus_dir: str | Path | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Insert a new pending task (or return existing deduplicated task by client_request_id).
-
-    Returns (task_dict, deduplicated).
-    Validates session binding atomically inside BEGIN IMMEDIATE (P1-4) and calls
-    wake.signal_wake() strictly AFTER transaction COMMIT.
-    """
+    """Insert a new pending non-file task (zero filesystem I/O inside BEGIN IMMEDIATE)."""
     resolved_bus = get_bus_dir(bus_dir)
     _ensure_db_initialized(resolved_bus)
     canonical_cwd = str(config.canonicalize_path(cwd))
     project_root = resolve_project_root(canonical_cwd)
+    mutex_key = config.path_comparison_key(project_root)
 
     req_id = client_request_id.strip() if isinstance(client_request_id, str) and client_request_id.strip() else None
     clean_sid = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
@@ -523,99 +949,239 @@ def enqueue_task(
     log_path = str(get_logs_dir(resolved_bus) / f"{task_id}.log")
     now = utc_now_iso()
 
-    deduplicated = False
     created_row: dict[str, Any] | None = None
+    for _ in range(3):
+        pre = _precompute_binding(resolved_bus, clean_sid, project_root) if clean_sid is not None else None
+        with _db_conn(resolved_bus) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                if req_id is not None:
+                    existing = conn.execute(
+                        "SELECT * FROM tasks WHERE client_request_id = ? LIMIT 1;",
+                        (req_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        _check_non_file_idempotency(existing, runner)
+                        conn.execute("COMMIT;")
+                        d = _row_to_dict(existing)
+                        assert d is not None
+                        return d, True
+
+                if pre is not None:
+                    req_domain = derive_policy_domain(mode=mode, write_policy=write_policy)
+                    _validate_session_binding_conn(conn, pre, runner, policy_domain=req_domain)
+
+                conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        id, runner, group_id, parent_task_id, client_request_id,
+                        request_digest, mutex_key,
+                        cwd, project_root, prompt, mode, approval_mode,
+                        model, effort, session_id,
+                        read_only, read_only_downgraded, read_only_reason,
+                        write_policy, timeout_seconds, status, log_path,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?);
+                    """,
+                    (
+                        task_id,
+                        runner,
+                        group_id,
+                        parent_task_id,
+                        req_id,
+                        mutex_key,
+                        canonical_cwd,
+                        project_root,
+                        prompt,
+                        mode,
+                        approval_mode,
+                        model,
+                        effort,
+                        clean_sid,
+                        1 if read_only else 0,
+                        1 if read_only_downgraded else 0,
+                        read_only_reason,
+                        write_policy or "",
+                        timeout_seconds,
+                        log_path,
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?;", (task_id,)).fetchone()
+                conn.execute("COMMIT;")
+                created_row = _row_to_dict(row)
+                break
+            except _BindingSnapshotStale:
+                conn.execute("ROLLBACK;")
+                continue
+            except sqlite3.IntegrityError:
+                conn.execute("ROLLBACK;")
+                if req_id is not None:
+                    existing = conn.execute(
+                        "SELECT * FROM tasks WHERE client_request_id = ? LIMIT 1;",
+                        (req_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        _check_non_file_idempotency(existing, runner)
+                        d = _row_to_dict(existing)
+                        assert d is not None
+                        return d, True
+                raise
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
+    if created_row is None:
+        raise RuntimeError("Concurrent session binding conflict during enqueue_task")
+
+    wake.signal_wake(resolved_bus)
+    return created_row, False
+
+
+def enqueue_file_task(
+    *,
+    op: str,
+    target_path: str,
+    request_payload: dict[str, Any],
+    dry_run: bool = False,
+    expected_sha256: str | None = None,
+    timeout_seconds: int = 30,
+    client_request_id: str | None = None,
+    bus_dir: str | Path | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Insert a controlled file task (`tasks` + `file_tasks`) with strict `request_digest` idempotency."""
+    resolved_bus = get_bus_dir(bus_dir)
+    _ensure_db_initialized(resolved_bus)
+
+    req_id = client_request_id.strip() if isinstance(client_request_id, str) and client_request_id.strip() else None
+    request_digest = compute_request_digest(request_payload)
+    request_json = json.dumps(request_payload, sort_keys=True, ensure_ascii=False)
+    is_ro = op == "read" or bool(dry_run)
+    mode = "read_only" if is_ro else "workspace"
+    write_policy = "readonly" if is_ro else "workspace"
+    basename = Path(target_path).name or target_path
+    prompt_summary = f"{'read_file_slice' if op == 'read' else 'patch_file_atomic'}:{basename}"
+
+    task_id = generate_task_id()
+    now_iso = utc_now_iso()
+    cur_ms = now_ms()
+    deadline_ms = cur_ms + max(1, int(timeout_seconds)) * 1000
 
     with _db_conn(resolved_bus) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
             if req_id is not None:
                 existing = conn.execute(
-                    "SELECT * FROM tasks WHERE client_request_id = ? LIMIT 1;",
+                    "SELECT id, runner, request_digest FROM tasks WHERE client_request_id = ? LIMIT 1;",
                     (req_id,),
                 ).fetchone()
                 if existing is not None:
+                    if str(existing["runner"]) != "file" or existing["request_digest"] != request_digest:
+                        raise IdempotencyConflictError(
+                            f"client_request_id {req_id!r} conflicts with existing task parameters"
+                        )
+                    existing_id = str(existing["id"])
                     conn.execute("COMMIT;")
-                    created_row = _row_to_dict(existing)
-                    assert created_row is not None
-                    return created_row, True
-
-            if clean_sid is not None:
-                req_domain = derive_policy_domain(mode=mode, write_policy=write_policy)
-                _validate_session_binding_conn(
-                    conn,
-                    clean_sid,
-                    runner,
-                    project_root,
-                    policy_domain=req_domain,
-                )
+                    snap = get_task_with_file_result(existing_id, bus_dir=resolved_bus)
+                    assert snap is not None
+                    return snap, True
 
             conn.execute(
                 """
                 INSERT INTO tasks (
                     id, runner, group_id, parent_task_id, client_request_id,
+                    request_digest, mutex_key,
                     cwd, project_root, prompt, mode, approval_mode,
                     model, effort, session_id,
                     read_only, read_only_downgraded, read_only_reason,
                     write_policy, timeout_seconds, status, log_path,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?);
+                ) VALUES (?, 'file', NULL, NULL, ?, ?, NULL, '', '', ?, ?, 'default', NULL, NULL, NULL, ?, 0, NULL, ?, ?, 'pending', '', ?, ?);
                 """,
                 (
                     task_id,
-                    runner,
-                    group_id,
-                    parent_task_id,
                     req_id,
-                    canonical_cwd,
-                    project_root,
-                    prompt,
+                    request_digest,
+                    prompt_summary,
                     mode,
-                    approval_mode,
-                    model,
-                    effort,
-                    clean_sid,
-                    1 if read_only else 0,
-                    1 if read_only_downgraded else 0,
-                    read_only_reason,
-                    write_policy or "",
-                    timeout_seconds,
-                    log_path,
-                    now,
-                    now,
+                    1 if is_ro else 0,
+                    write_policy,
+                    int(timeout_seconds),
+                    now_iso,
+                    now_iso,
                 ),
             )
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?;", (task_id,)).fetchone()
+            conn.execute(
+                """
+                INSERT INTO file_tasks (
+                    task_id, op, target_path, dry_run, request_json,
+                    file_state, cleanup_status, timeout_requested,
+                    expected_sha256, deadline_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, 'queued', 'none', 0, ?, ?, ?);
+                """,
+                (
+                    task_id,
+                    op,
+                    target_path,
+                    1 if dry_run else 0,
+                    request_json,
+                    expected_sha256,
+                    deadline_ms,
+                    cur_ms,
+                ),
+            )
             conn.execute("COMMIT;")
-            created_row = _row_to_dict(row)
         except sqlite3.IntegrityError:
             conn.execute("ROLLBACK;")
             if req_id is not None:
                 existing = conn.execute(
-                    "SELECT * FROM tasks WHERE client_request_id = ? LIMIT 1;",
+                    "SELECT id, runner, request_digest FROM tasks WHERE client_request_id = ? LIMIT 1;",
                     (req_id,),
                 ).fetchone()
                 if existing is not None:
-                    d = _row_to_dict(existing)
-                    assert d is not None
-                    return d, True
+                    if str(existing["runner"]) != "file" or existing["request_digest"] != request_digest:
+                        raise IdempotencyConflictError(
+                            f"client_request_id {req_id!r} conflicts with existing task parameters"
+                        )
+                    snap = get_task_with_file_result(str(existing["id"]), bus_dir=resolved_bus)
+                    assert snap is not None
+                    return snap, True
             raise
         except Exception:
-            conn.execute("ROLLBACK;")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
             raise
 
-    # Strictly outside DB transaction: wake the Worker.
     wake.signal_wake(resolved_bus)
-    assert created_row is not None
-    return created_row, deduplicated
+    snap = get_task_with_file_result(task_id, bus_dir=resolved_bus)
+    assert snap is not None
+    return snap, False
 
 
 def is_read_only_task(task: dict[str, Any] | sqlite3.Row) -> bool:
     """Return True iff the task qualifies for shared read-lock execution on its project."""
-    if task["runner"] == "shell":
+    runner = task["runner"]
+    if runner == "file":
+        return bool(task["read_only"])
+    if runner == "shell":
         return bool(task["read_only"]) and not bool(task["read_only_downgraded"])
     wp = (task["write_policy"] or "").strip().lower()
     return task["mode"] == "read_only" and wp in ("", "readonly")
+
+
+def _build_timeout_file_result_json(op: str, target_path: str, dry_run: bool, detail: str) -> str:
+    res = build_default_file_result(
+        op=op,
+        path=target_path,
+        dry_run=dry_run,
+        file_state="failed",
+        cleanup_status="none",
+        error_detail=detail,
+        ok=False,
+        applied=False,
+    )
+    return json.dumps(res, ensure_ascii=False)
 
 
 def claim_next_task(
@@ -627,8 +1193,9 @@ def claim_next_task(
     allowed_runners: list[str] | None = None,
     worker_pid: int | None = None,
     bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 15000,
 ) -> dict[str, Any] | None:
-    """Lock-free SELECT EXISTS pre-check followed by BEGIN IMMEDIATE atomic claim with project RW + session locks."""
+    """Zero-filesystem-probe atomic claim with in-place file timeout, FIFO watermark barrier, and dual-table CAS."""
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
         return None
@@ -637,8 +1204,8 @@ def claim_next_task(
     if allowed_runners is not None and not runners:
         return None
 
-    with _db_conn(resolved_bus) as conn:
-        # 1. Lock-free read-only pre-check (filtered by allowed_runners) with explicit cur.close().
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        # 1. Lock-free pre-check.
         if runners:
             placeholders = ",".join("?" for _ in runners)
             cur = conn.execute(
@@ -652,115 +1219,173 @@ def claim_next_task(
         if not exists_row or not exists_row[0]:
             return None
 
-        # 2. Acquire write lock only when pending work actually exists.
+        # 2. Atomic claim with ZERO filesystem I/O.
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            def _safe_busy_keys(path_or_key: str) -> tuple[str, ...]:
-                try:
-                    return (config.path_comparison_key(path_or_key),)
-                except (RuntimeError, OSError):
-                    raw = str(path_or_key)
-                    try:
-                        canon = str(config.canonicalize_path(raw))
-                    except OSError:
-                        canon = raw
-                    return tuple(dict.fromkeys((raw, raw.lower(), canon, canon.lower())))
-
-            read_busy: set[str] = set()
-            for p in (busy_read_cwds or ()):
-                read_busy.update(_safe_busy_keys(p))
-            write_busy: set[str] = set()
-            for p in (busy_write_cwds or ()):
-                write_busy.update(_safe_busy_keys(p))
-            for p in (busy_cwds or ()):
-                write_busy.update(_safe_busy_keys(p))
+            read_busy: list[str] = [str(k) for k in (busy_read_cwds or ()) if k]
+            write_busy: list[str] = [str(k) for k in (busy_write_cwds or ()) if k]
+            write_busy.extend(str(k) for k in (busy_cwds or ()) if k)
             active_sessions: set[tuple[str, str]] = set(busy_sessions or ())
+            global_write_barrier = False
+
             running_rows = conn.execute(
-                "SELECT runner, project_root, mode, write_policy, read_only, read_only_downgraded, session_id FROM tasks WHERE status = 'running';"
+                """
+                SELECT runner, mutex_key, mode, write_policy, read_only, read_only_downgraded, session_id
+                FROM tasks
+                WHERE status = 'running';
+                """
             ).fetchall()
             for r in running_rows:
-                pkeys = _safe_busy_keys(r["project_root"])
-                if is_read_only_task(r):
-                    read_busy.update(pkeys)
+                mkey = r["mutex_key"]
+                if not mkey:
+                    global_write_barrier = True
+                elif is_read_only_task(r):
+                    read_busy.append(str(mkey))
                 else:
-                    write_busy.update(pkeys)
+                    write_busy.append(str(mkey))
                 sid = r["session_id"]
                 if sid:
                     active_sessions.add((str(r["runner"]), str(sid)))
 
-            # P1-5 & P2-2: Inspect ALL pending tasks across all pools in FIFO order so waiting writers
-            # erect a strict barrier against BOTH later readers AND later writers in other pools.
             allowed_set = set(runners) if runners else None
             pending_rows = conn.execute(
-                "SELECT * FROM tasks WHERE status = 'pending' ORDER BY created_at ASC, rowid ASC;"
+                """
+                SELECT t.*,
+                       f.op AS ft_op,
+                       f.target_path AS ft_target_path,
+                       f.dry_run AS ft_dry_run,
+                       f.file_state AS ft_file_state,
+                       f.deadline_ms AS ft_deadline_ms
+                FROM tasks t
+                LEFT JOIN file_tasks f ON f.task_id = t.id
+                WHERE t.status = 'pending'
+                ORDER BY t.created_at ASC, t.rowid ASC;
+                """
             ).fetchall()
 
+            cur_ms = now_ms()
+            now_iso = utc_now_iso()
             chosen: sqlite3.Row | None = None
             chosen_proj_key: str | None = None
-            writer_waiting_projects: set[str] = set()
+            barrier_watermark = False
+            writer_waiting_keys: list[str] = []
+
             for cand in pending_rows:
-                try:
-                    proj_key = config.path_comparison_key(cand["project_root"])
-                except (RuntimeError, OSError) as exc:
-                    fail_now = utc_now_iso()
-                    conn.execute(
-                        """
-                        UPDATE tasks
-                        SET status = 'failed',
-                            exit_code = -1,
-                            failure_class = 'runtime_error',
-                            summary = ?,
-                            updated_at = ?,
-                            finished_at = ?
-                        WHERE id = ? AND status = 'pending';
-                        """,
-                        (
-                            _sanitize_utf8_text(f"Project path verification failed during dispatch: {exc}")[:4000],
-                            fail_now,
-                            fail_now,
-                            cand["id"],
-                        ),
-                    )
-                    continue
                 cand_runner = str(cand["runner"])
+                is_file = cand_runner == "file"
+
+                if is_file:
+                    ft_state = cand["ft_file_state"]
+                    ft_deadline = cand["ft_deadline_ms"]
+                    if ft_state in ("queued", "ready") and ft_deadline is not None and cur_ms >= int(ft_deadline):
+                        # In-place timeout: do NOT erect barrier_watermark or writer_waiting_keys.
+                        res_json = _build_timeout_file_result_json(
+                            str(cand["ft_op"] or "read"),
+                            str(cand["ft_target_path"] or ""),
+                            bool(cand["ft_dry_run"]),
+                            "File task timed out in queue before execution.",
+                        )
+                        conn.execute(
+                            """
+                            UPDATE tasks
+                            SET status = 'failed', exit_code = 124, failure_class = 'timeout',
+                                summary = 'File task timed out before execution.',
+                                updated_at = ?, finished_at = ?
+                            WHERE id = ? AND status = 'pending';
+                            """,
+                            (now_iso, now_iso, cand["id"]),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE file_tasks
+                            SET file_state = 'failed', result_json = ?, updated_at_ms = ?
+                            WHERE task_id = ? AND file_state IN ('queued', 'ready');
+                            """,
+                            (res_json, cur_ms, cand["id"]),
+                        )
+                        continue
+                    if ft_state == "queued":
+                        if not is_read_only_task(cand):
+                            barrier_watermark = True
+                        continue
+                    if ft_state != "ready":
+                        continue
+
+                proj_key = cand["mutex_key"]
+                if not proj_key:
+                    # Conservative barrier for unbackfilled legacy rows (mutex_key IS NULL).
+                    global_write_barrier = True
+                    continue
+                proj_key_s = str(proj_key)
+
+                if global_write_barrier or barrier_watermark:
+                    if not is_read_only_task(cand):
+                        writer_waiting_keys.append(proj_key_s)
+                    continue
+
                 runner_allowed = allowed_set is None or cand_runner in allowed_set
                 cand_sid = cand["session_id"]
                 sess_key = (cand_runner, str(cand_sid)) if cand_sid else None
                 sess_blocked = sess_key is not None and sess_key in active_sessions
 
+                overlaps_write = any(config.paths_overlap_keys(proj_key_s, wk) for wk in write_busy)
+                overlaps_waiting_writer = any(
+                    config.paths_overlap_keys(proj_key_s, wk) for wk in writer_waiting_keys
+                )
+
                 if is_read_only_task(cand):
                     if not runner_allowed or sess_blocked:
                         continue
-                    if proj_key not in write_busy and proj_key not in writer_waiting_projects:
+                    if not overlaps_write and not overlaps_waiting_writer:
                         chosen = cand
-                        chosen_proj_key = proj_key
+                        chosen_proj_key = proj_key_s
                         break
                 else:
+                    overlaps_read = any(config.paths_overlap_keys(proj_key_s, rk) for rk in read_busy)
                     if (
                         runner_allowed
                         and not sess_blocked
-                        and proj_key not in write_busy
-                        and proj_key not in read_busy
-                        and proj_key not in writer_waiting_projects
+                        and not overlaps_write
+                        and not overlaps_read
+                        and not overlaps_waiting_writer
                     ):
                         chosen = cand
-                        chosen_proj_key = proj_key
+                        chosen_proj_key = proj_key_s
                         break
-                    writer_waiting_projects.add(proj_key)
+                    writer_waiting_keys.append(proj_key_s)
 
             if chosen is None:
                 conn.execute("COMMIT;")
                 return None
 
-            now = utc_now_iso()
-            conn.execute(
+            cur_t = conn.execute(
                 """
                 UPDATE tasks
                 SET status = 'running', started_at = ?, updated_at = ?, worker_pid = ?
                 WHERE id = ? AND status = 'pending';
                 """,
-                (now, now, worker_pid or os.getpid(), chosen["id"]),
+                (now_iso, now_iso, worker_pid or os.getpid(), chosen["id"]),
             )
+            if cur_t.rowcount != 1:
+                conn.execute("ROLLBACK;")
+                return None
+
+            if str(chosen["runner"]) == "file":
+                ft_op = str(chosen["ft_op"] or "read")
+                ft_dry = bool(chosen["ft_dry_run"])
+                next_state = "reading" if ft_op == "read" else ("dry_running" if ft_dry else "preparing")
+                cur_f = conn.execute(
+                    """
+                    UPDATE file_tasks
+                    SET file_state = ?, updated_at_ms = ?
+                    WHERE task_id = ? AND file_state = 'ready';
+                    """,
+                    (next_state, cur_ms, chosen["id"]),
+                )
+                if cur_f.rowcount != 1:
+                    conn.execute("ROLLBACK;")
+                    return None
+
             claimed_row = conn.execute("SELECT * FROM tasks WHERE id = ?;", (chosen["id"],)).fetchone()
             conn.execute("COMMIT;")
             claimed_dict = _row_to_dict(claimed_row)
@@ -783,8 +1408,9 @@ def set_task_runtime_meta(
     project_root: str | None = None,
     policy_domain: str | None = None,
     bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 15000,
 ) -> None:
-    """Update live observability metadata for a running task (never commits permanent session_bindings mid-stream)."""
+    """Update live observability metadata for a running task."""
     del runner, project_root, policy_domain
     sets: list[str] = ["updated_at = ?"]
     params: list[Any] = [utc_now_iso()]
@@ -801,7 +1427,7 @@ def set_task_runtime_meta(
         sets.append("session_id = ?")
         params.append(_sanitize_utf8_text(session_id))
     params.append(task_id)
-    with _db_conn(bus_dir) as conn:
+    with _db_conn(bus_dir, busy_timeout_ms=busy_timeout_ms) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
             conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ? AND status = 'running';", params)
@@ -827,8 +1453,10 @@ def complete_task(
     effective_write_policy: str | None = None,
     policy_domain: str | None = None,
     bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 15000,
 ) -> bool:
-    """Conditionally transition a running task to its terminal state and persist permanent session binding."""
+    """Conditionally transition a running task to its terminal state (zero filesystem I/O inside TX)."""
+    resolved_bus = get_bus_dir(bus_dir)
     now = utc_now_iso()
     clean_summary = _sanitize_utf8_text(summary) or ""
     clean_diff = _sanitize_utf8_text(git_diff_stat)
@@ -842,97 +1470,843 @@ def complete_task(
             clean_usage = None
     clean_denied = _sanitize_utf8_text(json.dumps(denied_actions, ensure_ascii=False)) if denied_actions else None
     session_sql = "session_id = NULL" if clear_session_id else "session_id = COALESCE(?, session_id)"
-    with _db_conn(bus_dir) as conn:
+
+    need_binding = bool(record_session_binding and clean_sid and not clear_session_id and clean_fc != "protocol_error")
+    for _ in range(3):
+        pre: BindingPrecomputation | None = None
+        if need_binding and clean_sid:
+            with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as rconn:
+                trow = rconn.execute("SELECT project_root FROM tasks WHERE id = ? LIMIT 1;", (task_id,)).fetchone()
+            if trow is not None:
+                pre = _precompute_binding(
+                    resolved_bus,
+                    clean_sid,
+                    str(trow["project_root"]),
+                    busy_timeout_ms=busy_timeout_ms,
+                )
+
+        with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                sql_params: list[Any] = [status, exit_code, clean_summary]
+                if not clear_session_id:
+                    sql_params.append(clean_sid)
+                sql_params.extend(
+                    [
+                        clean_diff,
+                        clean_usage,
+                        clean_denied,
+                        clean_fc,
+                        effective_write_policy,
+                        now,
+                        now,
+                        task_id,
+                    ]
+                )
+                cur = conn.execute(
+                    f"""
+                    UPDATE tasks
+                    SET status = ?,
+                        exit_code = ?,
+                        summary = ?,
+                        {session_sql},
+                        git_diff_stat = ?,
+                        token_usage_json = ?,
+                        denied_actions_json = ?,
+                        failure_class = ?,
+                        effective_write_policy = COALESCE(?, effective_write_policy),
+                        updated_at = ?,
+                        finished_at = ?
+                    WHERE id = ? AND status = 'running';
+                    """,
+                    sql_params,
+                )
+                updated = cur.rowcount > 0
+                if updated and need_binding and pre is not None:
+                    row = conn.execute(
+                        "SELECT runner, project_root, mode, write_policy, effective_write_policy FROM tasks WHERE id = ? LIMIT 1;",
+                        (task_id,),
+                    ).fetchone()
+                    if row is not None:
+                        dom = policy_domain or derive_policy_domain(
+                            mode=row["mode"],
+                            write_policy=row["write_policy"],
+                            effective_write_policy=effective_write_policy or row["effective_write_policy"],
+                        )
+                        _record_session_binding_conn(conn, pre, str(row["runner"]), policy_domain=dom)
+                conn.execute("COMMIT;")
+                return updated
+            except _BindingSnapshotStale:
+                conn.execute("ROLLBACK;")
+                continue
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+    raise RuntimeError(f"Concurrent binding conflict during complete_task({task_id})")
+
+
+# --- File Task State Transitions & Recovery Queries ---
+
+def get_file_task_row(
+    task_id: str,
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 15000,
+) -> dict[str, Any] | None:
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return None
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        row = conn.execute("SELECT * FROM file_tasks WHERE task_id = ? LIMIT 1;", (task_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+
+def get_task_with_file_result(
+    task_id: str,
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 15000,
+) -> dict[str, Any] | None:
+    """Single LEFT JOIN snapshot projecting `file_tasks.cleanup_status` as the sole authority."""
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return None
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        row = conn.execute(
+            """
+            SELECT t.*,
+                   f.op AS ft_op,
+                   f.target_path AS ft_target_path,
+                   f.dry_run AS ft_dry_run,
+                   f.file_state AS ft_file_state,
+                   f.cleanup_status AS ft_cleanup_status,
+                   f.result_json AS ft_result_json
+            FROM tasks t
+            LEFT JOIN file_tasks f ON f.task_id = t.id
+            WHERE t.id = ?
+            LIMIT 1;
+            """,
+            (task_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    d = _row_to_dict(row)
+    assert d is not None
+    ft_op = d.pop("ft_op", None)
+    ft_target_path = d.pop("ft_target_path", None)
+    ft_dry_run = d.pop("ft_dry_run", None)
+    ft_file_state = d.pop("ft_file_state", None)
+    ft_cleanup_status = d.pop("ft_cleanup_status", None)
+    ft_result_json = d.pop("ft_result_json", None)
+
+    if d.get("runner") == "file":
+        d["log_path"] = None
+        op_s = str(ft_op or "read")
+        path_s = str(ft_target_path or "")
+        dry_b = bool(ft_dry_run)
+        state_s = str(ft_file_state or "queued")
+        cleanup_s = str(ft_cleanup_status or "none")
+        file_res = build_default_file_result(
+            op=op_s,
+            path=path_s,
+            dry_run=dry_b,
+            file_state=state_s,
+            cleanup_status=cleanup_s,
+        )
+        if ft_result_json:
+            try:
+                parsed = json.loads(ft_result_json)
+                if isinstance(parsed, dict):
+                    file_res.update(parsed)
+            except json.JSONDecodeError:
+                pass
+        # Single source of truth projection: cleanup_status ALWAYS comes from file_tasks.cleanup_status.
+        file_res["cleanup_status"] = cleanup_s
+        file_res["file_state"] = state_s
+        file_res["op"] = op_s
+        file_res["path"] = path_s
+        file_res["dry_run"] = dry_b
+        d["file_result"] = file_res
+    return d
+
+
+def has_queued_file_tasks(*, bus_dir: str | Path | None = None, busy_timeout_ms: int = 1000) -> bool:
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return False
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        row = conn.execute(
+            """
+            SELECT EXISTS(
+                SELECT 1
+                FROM file_tasks f
+                JOIN tasks t ON t.id = f.task_id
+                WHERE t.status = 'pending' AND f.file_state = 'queued'
+            );
+            """
+        ).fetchone()
+        return bool(row and row[0])
+
+
+def list_queued_file_tasks(
+    *,
+    limit: int = 8,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> list[dict[str, Any]]:
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return []
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        rows = conn.execute(
+            """
+            SELECT f.*, t.created_at
+            FROM file_tasks f
+            JOIN tasks t ON t.id = f.task_id
+            WHERE t.status = 'pending' AND f.file_state = 'queued'
+            ORDER BY t.created_at ASC, t.rowid ASC
+            LIMIT ?;
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_file_task_ready(
+    task_id: str,
+    *,
+    canonical_root: str,
+    mutex_key: str,
+    root_dev: int | None = None,
+    root_ino: int | None = None,
+    parent_dev: int | None = None,
+    parent_ino: int | None = None,
+    rel_dir_path: str | None = None,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> bool:
+    """Dual-table CAS promoting a `queued` file task to `ready` with frozen `mutex_key`."""
+    now_iso = utc_now_iso()
+    cur_ms = now_ms()
+    with _db_conn(bus_dir, busy_timeout_ms=busy_timeout_ms) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            sql_params: list[Any] = [status, exit_code, clean_summary]
-            if not clear_session_id:
-                sql_params.append(clean_sid)
-            sql_params.extend(
-                [
-                    clean_diff,
-                    clean_usage,
-                    clean_denied,
-                    clean_fc,
-                    effective_write_policy,
-                    now,
-                    now,
-                    task_id,
-                ]
-            )
-            cur = conn.execute(
-                f"""
-                UPDATE tasks
-                SET status = ?,
-                    exit_code = ?,
-                    summary = ?,
-                    {session_sql},
-                    git_diff_stat = ?,
-                    token_usage_json = ?,
-                    denied_actions_json = ?,
-                    failure_class = ?,
-                    effective_write_policy = COALESCE(?, effective_write_policy),
-                    updated_at = ?,
-                    finished_at = ?
-                WHERE id = ? AND status = 'running';
+            cur_f = conn.execute(
+                """
+                UPDATE file_tasks
+                SET file_state = 'ready',
+                    canonical_root = ?,
+                    root_dev = ?,
+                    root_ino = ?,
+                    parent_dev = ?,
+                    parent_ino = ?,
+                    rel_dir_path = ?,
+                    updated_at_ms = ?
+                WHERE task_id = ? AND file_state = 'queued'
+                  AND EXISTS (SELECT 1 FROM tasks WHERE id = ? AND status = 'pending');
                 """,
-                sql_params,
+                (
+                    canonical_root,
+                    root_dev,
+                    root_ino,
+                    parent_dev,
+                    parent_ino,
+                    rel_dir_path,
+                    cur_ms,
+                    task_id,
+                    task_id,
+                ),
             )
-            updated = cur.rowcount > 0
-            if updated and record_session_binding and clean_sid and not clear_session_id and clean_fc != "protocol_error":
-                row = conn.execute(
-                    "SELECT runner, project_root, mode, write_policy, effective_write_policy FROM tasks WHERE id = ? LIMIT 1;",
-                    (task_id,),
-                ).fetchone()
-                if row is not None:
-                    dom = policy_domain or derive_policy_domain(
-                        mode=row["mode"],
-                        write_policy=row["write_policy"],
-                        effective_write_policy=effective_write_policy or row["effective_write_policy"],
-                    )
-                    _record_session_binding_conn(
-                        conn,
-                        clean_sid,
-                        str(row["runner"]),
-                        str(row["project_root"]),
-                        policy_domain=dom,
-                    )
+            if cur_f.rowcount != 1:
+                conn.execute("ROLLBACK;")
+                return False
+            conn.execute(
+                """
+                UPDATE tasks
+                SET cwd = ?, project_root = ?, mutex_key = ?, updated_at = ?
+                WHERE id = ? AND status = 'pending';
+                """,
+                (canonical_root, canonical_root, mutex_key, now_iso, task_id),
+            )
             conn.execute("COMMIT;")
-            return updated
+            return True
         except Exception:
             conn.execute("ROLLBACK;")
             raise
 
 
+def fail_queued_file_task(
+    task_id: str,
+    *,
+    failure_class: str,
+    error_detail: str,
+    exit_code: int = 1,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> bool:
+    """Dual-table CAS failing a `queued` file task during background presolve."""
+    now_iso = utc_now_iso()
+    cur_ms = now_ms()
+    clean_detail = _sanitize_utf8_text(error_detail) or failure_class
+    with _db_conn(bus_dir, busy_timeout_ms=busy_timeout_ms) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            frow = conn.execute(
+                "SELECT op, target_path, dry_run, file_state FROM file_tasks WHERE task_id = ? LIMIT 1;",
+                (task_id,),
+            ).fetchone()
+            if frow is None or str(frow["file_state"]) != "queued":
+                conn.execute("ROLLBACK;")
+                return False
+            res = build_default_file_result(
+                op=str(frow["op"]),
+                path=str(frow["target_path"]),
+                dry_run=bool(frow["dry_run"]),
+                file_state="failed",
+                cleanup_status="none",
+                error_detail=clean_detail,
+                ok=False,
+                applied=False,
+            )
+            cur_t = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'failed', exit_code = ?, failure_class = ?, summary = ?,
+                    updated_at = ?, finished_at = ?
+                WHERE id = ? AND status = 'pending';
+                """,
+                (int(exit_code), failure_class, clean_detail[:4000], now_iso, now_iso, task_id),
+            )
+            if cur_t.rowcount != 1:
+                conn.execute("ROLLBACK;")
+                return False
+            conn.execute(
+                """
+                UPDATE file_tasks
+                SET file_state = 'failed', result_json = ?, updated_at_ms = ?
+                WHERE task_id = ? AND file_state = 'queued';
+                """,
+                (json.dumps(res, ensure_ascii=False), cur_ms, task_id),
+            )
+            conn.execute("COMMIT;")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def update_file_task_preparing(
+    task_id: str,
+    *,
+    canonical_root: str | None = None,
+    root_dev: int | None = None,
+    root_ino: int | None = None,
+    parent_dev: int | None = None,
+    parent_ino: int | None = None,
+    rel_dir_path: str | None = None,
+    tmp_name: str | None = None,
+    tmp_dev: int | None = None,
+    tmp_ino: int | None = None,
+    tmp_ctime_ns: int | None = None,
+    tmp_size: int | None = None,
+    old_sha256: str | None = None,
+    new_sha256: str | None = None,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> bool:
+    sets: list[str] = ["updated_at_ms = ?"]
+    params: list[Any] = [now_ms()]
+    for col, val in (
+        ("canonical_root", canonical_root),
+        ("root_dev", root_dev),
+        ("root_ino", root_ino),
+        ("parent_dev", parent_dev),
+        ("parent_ino", parent_ino),
+        ("rel_dir_path", rel_dir_path),
+        ("tmp_name", tmp_name),
+        ("tmp_dev", tmp_dev),
+        ("tmp_ino", tmp_ino),
+        ("tmp_ctime_ns", tmp_ctime_ns),
+        ("tmp_size", tmp_size),
+        ("old_sha256", old_sha256),
+        ("new_sha256", new_sha256),
+    ):
+        if val is not None:
+            sets.append(f"{col} = ?")
+            params.append(val)
+    params.append(task_id)
+    with _db_conn(bus_dir, busy_timeout_ms=busy_timeout_ms) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cur = conn.execute(
+                f"UPDATE file_tasks SET {', '.join(sets)} WHERE task_id = ? AND file_state = 'preparing';",
+                params,
+            )
+            conn.execute("COMMIT;")
+            return cur.rowcount == 1
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def transition_file_to_committing(
+    task_id: str,
+    *,
+    target_dev: int,
+    target_ino: int,
+    old_sha256: str,
+    new_sha256: str,
+    prepared_result_json: str,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> tuple[bool, str]:
+    """Atomic dual-table CAS linearization point from `preparing` to `committing`."""
+    with _db_conn(bus_dir, busy_timeout_ms=busy_timeout_ms) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cur_ms = now_ms()
+            row = conn.execute(
+                """
+                SELECT t.status, t.cancel_requested, f.file_state, f.timeout_requested, f.deadline_ms
+                FROM tasks t
+                JOIN file_tasks f ON f.task_id = t.id
+                WHERE t.id = ?
+                LIMIT 1;
+                """,
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK;")
+                return False, "not_found"
+            if str(row["status"]) != "running" or str(row["file_state"]) != "preparing":
+                conn.execute("ROLLBACK;")
+                return False, "state_mismatch"
+            if int(row["cancel_requested"]) != 0:
+                conn.execute("ROLLBACK;")
+                return False, "cancelled"
+            if int(row["timeout_requested"]) != 0 or cur_ms >= int(row["deadline_ms"]):
+                conn.execute("ROLLBACK;")
+                return False, "timeout"
+
+            cur = conn.execute(
+                """
+                UPDATE file_tasks
+                SET file_state = 'committing',
+                    target_dev = ?,
+                    target_ino = ?,
+                    old_sha256 = ?,
+                    new_sha256 = ?,
+                    prepared_result_json = ?,
+                    updated_at_ms = ?
+                WHERE task_id = ? AND file_state = 'preparing';
+                """,
+                (target_dev, target_ino, old_sha256, new_sha256, prepared_result_json, cur_ms, task_id),
+            )
+            if cur.rowcount != 1:
+                conn.execute("ROLLBACK;")
+                return False, "state_mismatch"
+            conn.execute("COMMIT;")
+            return True, "ok"
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def complete_file_task(
+    task_id: str,
+    *,
+    status: str,
+    file_state: str,
+    exit_code: int,
+    failure_class: str,
+    summary: str,
+    result_dict: dict[str, Any],
+    cleanup_status: str | None = None,
+    effective_write_policy: str | None = None,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> bool:
+    """Atomically finalize `tasks` and `file_tasks` (two-step cleanup sets `cleanup_status='pending'` first)."""
+    now_iso = utc_now_iso()
+    cur_ms = now_ms()
+    clean_summary = _sanitize_utf8_text(summary) or ""
+    res_copy = dict(result_dict)
+    res_copy["file_state"] = file_state
+    if cleanup_status is not None:
+        res_copy["cleanup_status"] = cleanup_status
+    res_json = _sanitize_utf8_text(json.dumps(res_copy, ensure_ascii=False)) or "{}"
+
+    with _db_conn(bus_dir, busy_timeout_ms=busy_timeout_ms) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cur_t = conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?,
+                    exit_code = ?,
+                    failure_class = ?,
+                    summary = ?,
+                    effective_write_policy = COALESCE(?, effective_write_policy),
+                    updated_at = ?,
+                    finished_at = ?
+                WHERE id = ? AND status IN ('pending', 'running');
+                """,
+                (status, int(exit_code), failure_class, clean_summary[:4000], effective_write_policy, now_iso, now_iso, task_id),
+            )
+            if cur_t.rowcount != 1:
+                conn.execute("ROLLBACK;")
+                return False
+            if cleanup_status is not None:
+                conn.execute(
+                    """
+                    UPDATE file_tasks
+                    SET file_state = ?, cleanup_status = ?, result_json = ?, updated_at_ms = ?
+                    WHERE task_id = ?;
+                    """,
+                    (file_state, cleanup_status, res_json, cur_ms, task_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE file_tasks
+                    SET file_state = ?, result_json = ?, updated_at_ms = ?
+                    WHERE task_id = ?;
+                    """,
+                    (file_state, res_json, cur_ms, task_id),
+                )
+            conn.execute("COMMIT;")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def update_file_task_cleanup_status(
+    task_id: str,
+    cleanup_status: str,
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> bool:
+    """Update `file_tasks.cleanup_status` (the sole authoritative source for cleanup state)."""
+    cur_ms = now_ms()
+    with _db_conn(bus_dir, busy_timeout_ms=busy_timeout_ms) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cur = conn.execute(
+                "UPDATE file_tasks SET cleanup_status = ?, updated_at_ms = ? WHERE task_id = ?;",
+                (cleanup_status, cur_ms, task_id),
+            )
+            conn.execute("COMMIT;")
+            return cur.rowcount == 1
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def is_file_timeout_requested(
+    task_id: str,
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> bool:
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return False
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        row = conn.execute(
+            "SELECT timeout_requested, deadline_ms FROM file_tasks WHERE task_id = ? LIMIT 1;",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        return bool(int(row["timeout_requested"]) != 0 or now_ms() >= int(row["deadline_ms"]))
+
+
+def sweep_expired_file_tasks(
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> int:
+    """Periodic 15s sweep: timeout queued/ready in-place; flag reading/dry_running/preparing; exclude committing."""
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return 0
+    cur_ms = now_ms()
+    now_iso = utc_now_iso()
+    affected = 0
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            pending_expired = conn.execute(
+                """
+                SELECT f.task_id, f.op, f.target_path, f.dry_run
+                FROM file_tasks f
+                JOIN tasks t ON t.id = f.task_id
+                WHERE t.status = 'pending'
+                  AND f.file_state IN ('queued', 'ready')
+                  AND f.deadline_ms <= ?;
+                """,
+                (cur_ms,),
+            ).fetchall()
+            for r in pending_expired:
+                tid = str(r["task_id"])
+                res_json = _build_timeout_file_result_json(
+                    str(r["op"]),
+                    str(r["target_path"]),
+                    bool(r["dry_run"]),
+                    "File task timed out before execution.",
+                )
+                cur_t = conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'failed', exit_code = 124, failure_class = 'timeout',
+                        summary = 'File task timed out before execution.',
+                        updated_at = ?, finished_at = ?
+                    WHERE id = ? AND status = 'pending';
+                    """,
+                    (now_iso, now_iso, tid),
+                )
+                if cur_t.rowcount == 1:
+                    conn.execute(
+                        """
+                        UPDATE file_tasks
+                        SET file_state = 'failed', result_json = ?, updated_at_ms = ?
+                        WHERE task_id = ? AND file_state IN ('queued', 'ready');
+                        """,
+                        (res_json, cur_ms, tid),
+                    )
+                    affected += 1
+
+            cur_run = conn.execute(
+                """
+                UPDATE file_tasks
+                SET timeout_requested = 1, updated_at_ms = ?
+                WHERE file_state IN ('reading', 'dry_running', 'preparing')
+                  AND timeout_requested = 0
+                  AND deadline_ms <= ?;
+                """,
+                (cur_ms, cur_ms),
+            )
+            affected += max(0, cur_run.rowcount)
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+    return affected
+
+
+def revert_ready_file_tasks_to_queued(
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 5000,
+) -> int:
+    """On Worker startup, revert stale `ready` file tasks to `queued` so authorization is re-evaluated."""
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return 0
+    now_iso = utc_now_iso()
+    cur_ms = now_ms()
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            rows = conn.execute(
+                """
+                SELECT f.task_id
+                FROM file_tasks f
+                JOIN tasks t ON t.id = f.task_id
+                WHERE t.status = 'pending' AND f.file_state = 'ready';
+                """
+            ).fetchall()
+            count = 0
+            for r in rows:
+                tid = str(r["task_id"])
+                conn.execute(
+                    """
+                    UPDATE file_tasks
+                    SET file_state = 'queued',
+                        canonical_root = NULL,
+                        root_dev = NULL,
+                        root_ino = NULL,
+                        parent_dev = NULL,
+                        parent_ino = NULL,
+                        rel_dir_path = NULL,
+                        updated_at_ms = ?
+                    WHERE task_id = ? AND file_state = 'ready';
+                    """,
+                    (cur_ms, tid),
+                )
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET cwd = '', project_root = '', mutex_key = NULL, updated_at = ?
+                    WHERE id = ? AND status = 'pending';
+                    """,
+                    (now_iso, tid),
+                )
+                count += 1
+            conn.execute("COMMIT;")
+            return count
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def list_file_tasks_for_recovery(
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 5000,
+) -> list[dict[str, Any]]:
+    """List all file tasks needing startup crash recovery or pending tmp cleanup."""
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return []
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        rows = conn.execute(
+            """
+            SELECT f.*, t.status AS task_status
+            FROM file_tasks f
+            JOIN tasks t ON t.id = f.task_id
+            WHERE f.file_state IN ('reading', 'dry_running', 'preparing', 'committing')
+               OR f.cleanup_status = 'pending'
+            ORDER BY f.updated_at_ms ASC;
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def abort_dispatched_task(
+    task_id: str,
+    *,
+    reason: str,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> bool:
+    """Fail a just-claimed task when executor/Thread.start() fails before worker thread runs."""
+    now_iso = utc_now_iso()
+    cur_ms = now_ms()
+    clean_reason = _sanitize_utf8_text(reason) or "dispatch_aborted"
+    with _db_conn(bus_dir, busy_timeout_ms=busy_timeout_ms) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = conn.execute("SELECT runner FROM tasks WHERE id = ? AND status = 'running';", (task_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK;")
+                return False
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'failed', exit_code = 1, failure_class = 'runtime_error',
+                    summary = ?, updated_at = ?, finished_at = ?
+                WHERE id = ? AND status = 'running';
+                """,
+                (clean_reason[:4000], now_iso, now_iso, task_id),
+            )
+            if str(row["runner"]) == "file":
+                frow = conn.execute(
+                    "SELECT op, target_path, dry_run FROM file_tasks WHERE task_id = ? LIMIT 1;",
+                    (task_id,),
+                ).fetchone()
+                if frow is not None:
+                    res = build_default_file_result(
+                        op=str(frow["op"]),
+                        path=str(frow["target_path"]),
+                        dry_run=bool(frow["dry_run"]),
+                        file_state="failed",
+                        cleanup_status="none",
+                        error_detail=clean_reason,
+                        ok=False,
+                        applied=False,
+                    )
+                    conn.execute(
+                        """
+                        UPDATE file_tasks
+                        SET file_state = 'failed', result_json = ?, updated_at_ms = ?
+                        WHERE task_id = ?;
+                        """,
+                        (json.dumps(res, ensure_ascii=False), cur_ms, task_id),
+                    )
+            conn.execute("COMMIT;")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+# --- Cancellation & Orphan Recovery ---
+
 def cancel_task(task_id: str, *, bus_dir: str | Path | None = None) -> dict[str, Any]:
-    """Cancel a pending task immediately or request fast cancellation of a running task."""
+    """Cancel a pending task immediately or request fast cancellation of a running task (dual-table CAS)."""
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
         return {"found": False, "cancelled": False, "message": f"Task not found: {task_id}"}
     now = utc_now_iso()
+    cur_ms = now_ms()
     wake_needed = False
 
     with _db_conn(resolved_bus) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            row = conn.execute("SELECT status FROM tasks WHERE id = ?;", (task_id,)).fetchone()
+            row = conn.execute("SELECT status, runner FROM tasks WHERE id = ?;", (task_id,)).fetchone()
             if row is None:
                 conn.execute("COMMIT;")
                 return {"found": False, "cancelled": False, "message": f"Task not found: {task_id}"}
-            cur_status = row["status"]
+            cur_status = str(row["status"])
+            runner = str(row["runner"])
+
             if cur_status == "pending":
                 conn.execute(
                     """
                     UPDATE tasks
                     SET status = 'cancelled', cancel_requested = 1, exit_code = -15,
+                        failure_class = 'cancelled',
                         summary = 'Cancelled while pending.', updated_at = ?, finished_at = ?
                     WHERE id = ? AND status = 'pending';
                     """,
                     (now, now, task_id),
                 )
+                if runner == "file":
+                    frow = conn.execute(
+                        "SELECT op, target_path, dry_run FROM file_tasks WHERE task_id = ? LIMIT 1;",
+                        (task_id,),
+                    ).fetchone()
+                    if frow is not None:
+                        res = build_default_file_result(
+                            op=str(frow["op"]),
+                            path=str(frow["target_path"]),
+                            dry_run=bool(frow["dry_run"]),
+                            file_state="cancelled",
+                            cleanup_status="none",
+                            error_detail="Cancelled while pending.",
+                            ok=False,
+                            applied=False,
+                        )
+                        conn.execute(
+                            """
+                            UPDATE file_tasks
+                            SET file_state = 'cancelled', result_json = ?, updated_at_ms = ?
+                            WHERE task_id = ? AND file_state IN ('queued', 'ready');
+                            """,
+                            (json.dumps(res, ensure_ascii=False), cur_ms, task_id),
+                        )
                 conn.execute("COMMIT;")
                 return {"found": True, "cancelled": True, "was_running": False, "status": "cancelled"}
+
             if cur_status == "running":
+                if runner == "file":
+                    frow = conn.execute(
+                        "SELECT file_state FROM file_tasks WHERE task_id = ? LIMIT 1;",
+                        (task_id,),
+                    ).fetchone()
+                    if frow is not None and str(frow["file_state"]) == "committing":
+                        conn.execute("COMMIT;")
+                        return {
+                            "found": True,
+                            "cancelled": False,
+                            "was_running": True,
+                            "status": "running",
+                            "message": "Cannot cancel file task while committing atomic replace.",
+                        }
                 conn.execute(
                     "UPDATE tasks SET cancel_requested = 1, updated_at = ? WHERE id = ? AND status = 'running';",
                     (now, task_id),
@@ -957,20 +2331,29 @@ def cancel_task(task_id: str, *, bus_dir: str | Path | None = None) -> dict[str,
     return {"found": True, "cancelled": True, "was_running": True, "status": "cancelling"}
 
 
-def is_cancel_requested(task_id: str, *, bus_dir: str | Path | None = None) -> bool:
+def is_cancel_requested(
+    task_id: str,
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> bool:
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
         return False
-    with _db_conn(resolved_bus) as conn:
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
         row = conn.execute("SELECT cancel_requested FROM tasks WHERE id = ?;", (task_id,)).fetchone()
         return bool(row and row["cancel_requested"])
 
 
-def list_cancel_requested_running_ids(*, bus_dir: str | Path | None = None) -> list[str]:
+def list_cancel_requested_running_ids(
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> list[str]:
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
         return []
-    with _db_conn(resolved_bus) as conn:
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
         rows = conn.execute(
             "SELECT id FROM tasks WHERE status = 'running' AND cancel_requested = 1;"
         ).fetchall()
@@ -978,16 +2361,17 @@ def list_cancel_requested_running_ids(*, bus_dir: str | Path | None = None) -> l
 
 
 def list_running_tasks(*, bus_dir: str | Path | None = None) -> list[dict[str, Any]]:
+    """List running non-file tasks (excludes runner='file'; file recovery is exclusively in recover_file_tasks)."""
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
         return []
     with _db_conn(resolved_bus) as conn:
-        rows = conn.execute("SELECT * FROM tasks WHERE status = 'running';").fetchall()
+        rows = conn.execute("SELECT * FROM tasks WHERE status = 'running' AND runner != 'file';").fetchall()
     return [d for d in (_row_to_dict(r) for r in rows) if d is not None]
 
 
 def recover_orphaned_tasks(*, bus_dir: str | Path | None = None) -> list[dict[str, Any]]:
-    """Mark stale `running` tasks left by a crashed Worker as `failed` and return their records."""
+    """Mark stale `running` non-file tasks left by a crashed Worker as `failed` (excludes runner='file')."""
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
         return []
@@ -996,7 +2380,7 @@ def recover_orphaned_tasks(*, bus_dir: str | Path | None = None) -> list[dict[st
     with _db_conn(resolved_bus) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            rows = conn.execute("SELECT * FROM tasks WHERE status = 'running';").fetchall()
+            rows = conn.execute("SELECT * FROM tasks WHERE status = 'running' AND runner != 'file';").fetchall()
             for r in rows:
                 d = _row_to_dict(r)
                 if d is not None:
@@ -1017,7 +2401,7 @@ def recover_orphaned_tasks(*, bus_dir: str | Path | None = None) -> list[dict[st
                         summary = '[crash_recovery] Worker terminated unexpectedly while task was running.',
                         updated_at = ?,
                         finished_at = ?
-                    WHERE status = 'running';
+                    WHERE status = 'running' AND runner != 'file';
                     """,
                     (now, now),
                 )
@@ -1027,6 +2411,65 @@ def recover_orphaned_tasks(*, bus_dir: str | Path | None = None) -> list[dict[st
             raise
     return recovered
 
+
+# --- schema_meta helpers ---
+
+def get_schema_meta(
+    key: str,
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> str | None:
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return None
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        try:
+            row = conn.execute("SELECT value FROM schema_meta WHERE key = ? LIMIT 1;", (key,)).fetchone()
+            return str(row["value"]) if row is not None else None
+        except sqlite3.OperationalError:
+            return None
+
+
+def set_schema_meta(
+    key: str,
+    value: str,
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> None:
+    resolved_bus = get_bus_dir(bus_dir)
+    _ensure_db_initialized(resolved_bus)
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute("INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?);", (key, value))
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def delete_schema_meta(
+    key: str,
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> None:
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute("DELETE FROM schema_meta WHERE key = ?;", (key,))
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+# --- Task Queries ---
 
 def get_task(task_id: str, *, bus_dir: str | Path | None = None) -> dict[str, Any] | None:
     resolved_bus = get_bus_dir(bus_dir)
@@ -1279,7 +2722,7 @@ def read_capabilities(*, bus_dir: str | Path | None = None) -> dict[str, Any] | 
         return None
 
 
-# --- Pruning ---
+# --- Pruning (SQL-level protection for non-terminal & cleanup_status='pending') ---
 
 def prune_tasks(
     *,
@@ -1289,7 +2732,7 @@ def prune_tasks(
     dry_run: bool = False,
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Prune old terminal tasks and their logs (DB-first batched deletion; preserves session_bindings)."""
+    """Prune old terminal tasks and their logs (SQL-level protection for non-terminal & pending file cleanup)."""
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
         return {
@@ -1302,13 +2745,20 @@ def prune_tasks(
     cutoff = (datetime.now(timezone.utc) - timedelta(days=max(0, keep_days))).isoformat(timespec="milliseconds")
     with _db_conn(resolved_bus) as conn:
         all_rows = conn.execute(
-            "SELECT id, status, created_at FROM tasks ORDER BY created_at DESC;"
+            """
+            SELECT t.id, t.status, t.created_at, COALESCE(f.cleanup_status, 'none') AS cleanup_status
+            FROM tasks t
+            LEFT JOIN file_tasks f ON f.task_id = t.id
+            ORDER BY t.created_at DESC;
+            """
         ).fetchall()
 
     protected_ids = {r["id"] for r in all_rows[: max(0, keep_min)]}
     candidates: list[str] = []
     for idx, r in enumerate(all_rows):
         if r["status"] not in TERMINAL_STATUSES:
+            continue
+        if r["cleanup_status"] == "pending":
             continue
         if r["id"] in protected_ids:
             continue
@@ -1357,7 +2807,6 @@ def prune_tasks(
             "keep_min": keep_min,
         }
 
-    # Delete DB rows FIRST in safe batches (< SQLite 999 variable limit), then unlink logs.
     actually_deleted = 0
     with _db_conn(resolved_bus) as conn:
         conn.execute("BEGIN IMMEDIATE;")
@@ -1366,7 +2815,15 @@ def prune_tasks(
                 batch = candidates[i : i + PRUNE_DELETE_BATCH_SIZE]
                 placeholders = ",".join("?" for _ in batch)
                 cur = conn.execute(
-                    f"DELETE FROM tasks WHERE id IN ({placeholders}) AND status IN ('done', 'failed', 'cancelled');",
+                    f"""
+                    DELETE FROM tasks
+                    WHERE id IN ({placeholders})
+                      AND status IN ('done', 'failed', 'cancelled')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM file_tasks ft
+                          WHERE ft.task_id = tasks.id AND ft.cleanup_status = 'pending'
+                      );
+                    """,
                     batch,
                 )
                 actually_deleted += max(0, cur.rowcount)

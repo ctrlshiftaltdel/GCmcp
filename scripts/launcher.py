@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Independent trusted launcher for GCmcp (stdlib-only, Python 3.9+, runs with `base_python -I -S`).
+
+Never loads `.venv`, `.pth`, or `sitecustomize.py` before acquiring the maintenance shared lock
+or delegating maintenance commands to `scripts/maintenance_gate.py`.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import os
+from pathlib import Path
+import sys
+
+MAINT_LOCK_FILENAME = ".gcmcp-maintenance.lock"
+MODE_TO_MODULE = {
+    "cli": "gcmcp.cli",
+    "worker": "gcmcp.worker",
+    "mcp": "gcmcp.mcp_server",
+}
+
+
+def _fail(msg: str, code: int = 2) -> None:
+    sys.stderr.write(f"[gcmcp-launcher] Error: {msg}\n")
+    sys.exit(code)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] not in MODE_TO_MODULE:
+        _fail(f"Expected mode in {sorted(MODE_TO_MODULE)}, got {args[:1]!r}", code=2)
+
+    mode = args[0]
+    rest = args[1:]
+    install_root = Path(__file__).resolve().parent.parent
+
+    # Maintenance subcommands bypass shared lock and delegate directly to maintenance_gate.py.
+    if mode == "cli" and rest and rest[0] in ("update", "restart"):
+        if os.environ.get("GCMCP_WORKER_CHILD") == "1":
+            _fail(
+                f"Refusing `gcmcp {rest[0]}` inside a Worker child process (GCMCP_WORKER_CHILD=1). "
+                "Run maintenance from an external terminal.",
+                code=2,
+            )
+        gate_script = install_root / "scripts" / "maintenance_gate.py"
+        if not gate_script.is_file():
+            _fail(f"Missing maintenance gate script: {gate_script}", code=2)
+        os.execv(sys.executable, [sys.executable, "-I", "-S", str(gate_script), rest[0], *rest[1:]])
+
+    # Runtime entrypoints: acquire non-blocking shared lock on `.gcmcp-maintenance.lock` BEFORE loading `.venv`.
+    lock_path = install_root / MAINT_LOCK_FILENAME
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        _fail(f"Unable to open maintenance lock {lock_path}: {exc}", code=75)
+
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(lock_fd)
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            _fail("GCmcp offline maintenance is currently in progress; retry after maintenance finishes.", code=75)
+        _fail(f"Failed acquiring shared maintenance lock {lock_path}: {exc}", code=75)
+
+    try:
+        os.set_inheritable(lock_fd, True)
+    except OSError as exc:
+        os.close(lock_fd)
+        _fail(f"Failed marking maintenance lock FD inheritable: {exc}", code=75)
+
+    venv_python = install_root / ".venv" / "bin" / "python"
+    if not venv_python.is_file():
+        os.close(lock_fd)
+        _fail(f"GCmcp virtual environment python not found: {venv_python}", code=2)
+
+    os.environ["GCMCP_MAINT_LOCK_FD"] = str(lock_fd)
+    module_name = MODE_TO_MODULE[mode]
+    # `-I` isolates PYTHONPATH / user-site / sys.path[0]=cwd while keeping `.venv/lib/python*/site-packages`.
+    os.execv(str(venv_python), [str(venv_python), "-I", "-m", module_name, *rest])
+
+
+if __name__ == "__main__":
+    main()

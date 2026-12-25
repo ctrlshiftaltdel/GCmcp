@@ -20,6 +20,8 @@
         <string>auto</string>
         <key>GCMCP_FALLBACK_SCAN_SECONDS</key>
         <string>5.0</string>
+        <key>GCMCP_MAX_FILE_WORKERS</key>
+        <string>2</string>
         <key>GCMCP_DEFAULT_WRITE_POLICY</key>
         <string>workspace</string>
         <key>GCMCP_MAX_WRITE_POLICY</key>

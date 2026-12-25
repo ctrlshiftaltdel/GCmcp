@@ -1,4 +1,4 @@
-"""GCmcp v1 stdio MCP Server — minimal 6-tool orthogonal async interface for Gemini Desktop App."""
+"""GCmcp stdio MCP Server — 8-tool orthogonal async interface (6 core + 2 controlled file tools)."""
 
 from __future__ import annotations
 
@@ -7,11 +7,14 @@ from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Callable, Coroutine, Sequence
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ContentBlock, Tool as MCPTool
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr, ValidationError
 
-from gcmcp import db, isolation
+from gcmcp import config, db, file_ops, isolation
 from gcmcp.runners import build_default_registry
 from gcmcp.runners.shell import verify_readonly_shell_command
 
@@ -23,13 +26,87 @@ WORKER_STALE_SECONDS = 60.0
 KNOWN_RUNNERS = frozenset(build_default_registry().names())
 AGENT_RUNNERS = frozenset(build_default_registry().names(pool_type="agent"))
 
-mcp = FastMCP(
+
+# --- Strict Pydantic v2 Schemas for Controlled File Tools (bypass FastMCP pre_parse_json) ---
+
+class FileEditSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    old_text: StrictStr
+    new_text: StrictStr
+    expected_occurrences: StrictInt = 1
+
+
+class ReadFileSliceArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: StrictStr
+    start_line: StrictInt | None = None
+    max_lines: StrictInt = 200
+    max_bytes: StrictInt = 65536
+    cursor: StrictStr | None = None
+    timeout_seconds: StrictInt = 30
+    wait_seconds: StrictInt = 10
+    client_request_id: StrictStr | None = None
+
+
+class PatchFileAtomicArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: StrictStr
+    expected_sha256: StrictStr
+    edits: list[FileEditSpec]
+    dry_run: StrictBool = False
+    max_file_bytes: StrictInt = 2097152
+    timeout_seconds: StrictInt = 30
+    wait_seconds: StrictInt = 10
+    client_request_id: StrictStr | None = None
+
+
+_STRICT_FILE_TOOL_MODELS: dict[str, type[BaseModel]] = {
+    "read_file_slice": ReadFileSliceArgs,
+    "patch_file_atomic": PatchFileAtomicArgs,
+}
+_STRICT_FILE_TOOL_DISPATCH: dict[str, Callable[[Any], Coroutine[Any, Any, dict[str, Any]]]] = {}
+
+
+class GCmcpFastMCP(FastMCP):
+    """FastMCP subclass bypassing `pre_parse_json` for controlled file tools with strict Pydantic v2 validation."""
+
+    async def list_tools(self) -> list[MCPTool]:
+        tools = await super().list_tools()
+        for tool in tools:
+            model_cls = _STRICT_FILE_TOOL_MODELS.get(tool.name)
+            if model_cls is not None:
+                tool.inputSchema = model_cls.model_json_schema()
+        return tools
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Sequence[ContentBlock] | dict[str, Any]:
+        model_cls = _STRICT_FILE_TOOL_MODELS.get(name)
+        handler = _STRICT_FILE_TOOL_DISPATCH.get(name)
+        if model_cls is not None and handler is not None:
+            if not isinstance(arguments, dict):
+                raise ToolError(f"Error executing tool {name}: arguments must be a JSON object")
+            try:
+                validated = model_cls.model_validate(arguments)
+            except ValidationError as exc:
+                raise ToolError(f"Error validating arguments for {name}: {exc}") from exc
+            try:
+                result = await handler(validated)
+            except Exception as exc:
+                raise ToolError(f"Error executing tool {name}: {exc}") from exc
+            tool = self._tool_manager.get_tool(name)
+            if tool is not None:
+                return tool.fn_metadata.convert_result(result)
+            return result
+        return await super().call_tool(name, arguments)
+
+
+mcp = GCmcpFastMCP(
     "gcmcp",
     instructions=(
         "GCmcp is a local host task bus for Gemini Desktop App. "
-        "Use `run_host_command` for deterministic shell commands (0 LLM tokens). "
-        "Use `enqueue_task` to delegate async multi-agent planning, implementation, or independent blind review "
-        "(runner='agy' or runner='codex'; read_only tasks on the same project run in parallel). "
+        "Prefer native Connected Folders tools for already-connected directories; use `read_file_slice` and "
+        "`patch_file_atomic` for controlled cross-project text slicing and expected_sha256 atomic patching "
+        "within allowed_project_roots. Use `run_host_command` for deterministic shell commands (0 LLM tokens), "
+        "and `enqueue_task` for async multi-agent delegation (runner='agy' or runner='codex'). "
         "Keep `wait_seconds <= 15` to avoid MCP client timeouts."
     ),
 )
@@ -74,13 +151,13 @@ async def _wait_for_task_async(
     *,
     bus_dir: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Non-blocking async wait so FastMCP's event loop stays responsive to concurrent tool calls (P1-1)."""
+    """Non-blocking async wait using single-snapshot `get_task_with_file_result`."""
     clamped = max(0, min(int(wait_seconds), MAX_WAIT_SECONDS))
     deadline = time.monotonic() + clamped
-    task = await asyncio.to_thread(db.get_task, task_id, bus_dir=bus_dir)
+    task = await asyncio.to_thread(db.get_task_with_file_result, task_id, bus_dir=bus_dir)
     while task is not None and task["status"] not in db.TERMINAL_STATUSES and time.monotonic() < deadline:
         await asyncio.sleep(min(0.15, max(0.02, deadline - time.monotonic())))
-        task = await asyncio.to_thread(db.get_task, task_id, bus_dir=bus_dir)
+        task = await asyncio.to_thread(db.get_task_with_file_result, task_id, bus_dir=bus_dir)
     return task
 
 
@@ -112,6 +189,7 @@ def _format_task_response(
     log_limit_lines: int = 120,
     bus_dir: Path | None = None,
 ) -> dict[str, Any]:
+    is_file = task.get("runner") == "file"
     res: dict[str, Any] = {
         "found": True,
         "task_id": task["id"],
@@ -136,35 +214,175 @@ def _format_task_response(
         "git_diff_stat": task.get("git_diff_stat"),
         "token_usage": task.get("token_usage"),
         "denied_actions": task.get("denied_actions"),
-        "log_path": task.get("log_path"),
+        "log_path": None if is_file else task.get("log_path"),
         "created_at": task.get("created_at"),
         "started_at": task.get("started_at"),
         "finished_at": task.get("finished_at"),
     }
+    if is_file:
+        res["file_result"] = task.get("file_result")
     if deduplicated:
         res["deduplicated"] = True
 
-    if log_start_line is not None:
-        try:
-            res["log_slice"] = db.read_trusted_log_slice(
-                task["id"],
-                start_line=log_start_line,
-                limit_lines=log_limit_lines,
-                bus_dir=bus_dir,
-            )
-        except (FileNotFoundError, PermissionError, OSError) as exc:
-            res["log_slice_error"] = str(exc)
-    elif include_log_tail:
-        try:
-            res["log_tail"] = db.read_trusted_log_slice(
-                task["id"],
-                tail_lines=tail_lines,
-                bus_dir=bus_dir,
-            )
-        except (FileNotFoundError, PermissionError, OSError) as exc:
-            res["log_tail_error"] = str(exc)
+    if not is_file:
+        if log_start_line is not None:
+            try:
+                res["log_slice"] = db.read_trusted_log_slice(
+                    task["id"],
+                    start_line=log_start_line,
+                    limit_lines=log_limit_lines,
+                    bus_dir=bus_dir,
+                )
+            except (FileNotFoundError, PermissionError, OSError) as exc:
+                res["log_slice_error"] = str(exc)
+        elif include_log_tail:
+            try:
+                res["log_tail"] = db.read_trusted_log_slice(
+                    task["id"],
+                    tail_lines=tail_lines,
+                    bus_dir=bus_dir,
+                )
+            except (FileNotFoundError, PermissionError, OSError) as exc:
+                res["log_tail_error"] = str(exc)
 
     return res
+
+
+async def _handle_read_file_slice(args: ReadFileSliceArgs) -> dict[str, Any]:
+    clean_path = config.validate_lexical_path(args.path)
+    if args.start_line is not None and args.cursor is not None:
+        raise ValueError("start_line and cursor are mutually exclusive")
+    if args.start_line is not None and args.start_line < 1:
+        raise ValueError("start_line must be >= 1")
+    clamped_max_lines = max(1, min(int(args.max_lines), 500))
+    clamped_max_bytes = max(256, min(int(args.max_bytes), 262144))
+    clamped_timeout = max(5, min(int(args.timeout_seconds), 120))
+    clamped_wait = max(0, min(int(args.wait_seconds), MAX_WAIT_SECONDS))
+    req_id = args.client_request_id.strip() if isinstance(args.client_request_id, str) and args.client_request_id.strip() else None
+
+    request_payload: dict[str, Any] = {
+        "op": "read",
+        "path": clean_path,
+        "start_line": args.start_line,
+        "max_lines": clamped_max_lines,
+        "max_bytes": clamped_max_bytes,
+        "cursor": args.cursor,
+        "timeout_seconds": clamped_timeout,
+    }
+    task, dedup = await asyncio.to_thread(
+        db.enqueue_file_task,
+        op="read",
+        target_path=clean_path,
+        request_payload=request_payload,
+        dry_run=False,
+        expected_sha256=None,
+        timeout_seconds=clamped_timeout,
+        client_request_id=req_id,
+    )
+    waited = await _wait_for_task_async(task["id"], clamped_wait)
+    return _format_task_response(waited or task, deduplicated=dedup)
+
+
+async def _handle_patch_file_atomic(args: PatchFileAtomicArgs) -> dict[str, Any]:
+    clean_path = config.validate_lexical_path(args.path)
+    if not file_ops.HEX64_RE.fullmatch(args.expected_sha256):
+        raise ValueError("expected_sha256 must be a 64-character lowercase hexadecimal SHA-256 string")
+    edits_list = [e.model_dump() for e in args.edits]
+    file_ops.validate_patch_edits(edits_list)
+    clamped_max_file_bytes = max(1024, min(int(args.max_file_bytes), 4194304))
+    clamped_timeout = max(5, min(int(args.timeout_seconds), 120))
+    clamped_wait = max(0, min(int(args.wait_seconds), MAX_WAIT_SECONDS))
+    req_id = args.client_request_id.strip() if isinstance(args.client_request_id, str) and args.client_request_id.strip() else None
+
+    request_payload: dict[str, Any] = {
+        "op": "patch",
+        "path": clean_path,
+        "expected_sha256": args.expected_sha256,
+        "edits": edits_list,
+        "dry_run": bool(args.dry_run),
+        "max_file_bytes": clamped_max_file_bytes,
+        "timeout_seconds": clamped_timeout,
+    }
+    task, dedup = await asyncio.to_thread(
+        db.enqueue_file_task,
+        op="patch",
+        target_path=clean_path,
+        request_payload=request_payload,
+        dry_run=bool(args.dry_run),
+        expected_sha256=args.expected_sha256,
+        timeout_seconds=clamped_timeout,
+        client_request_id=req_id,
+    )
+    waited = await _wait_for_task_async(task["id"], clamped_wait)
+    return _format_task_response(waited or task, deduplicated=dedup)
+
+
+_STRICT_FILE_TOOL_DISPATCH["read_file_slice"] = _handle_read_file_slice
+_STRICT_FILE_TOOL_DISPATCH["patch_file_atomic"] = _handle_patch_file_atomic
+
+
+@mcp.tool(
+    description=(
+        "Read a controlled UTF-8 text file slice within allowed_project_roots by start_line or continuation cursor "
+        "(0 LLM tokens, no subprocess). Returns content, full-file sha256, eof, and next_cursor. "
+        "Prefer native Connected Folders tools when the directory is already connected."
+    )
+)
+async def read_file_slice(
+    path: str,
+    start_line: int | None = None,
+    max_lines: int = 200,
+    max_bytes: int = 65536,
+    cursor: str | None = None,
+    timeout_seconds: int = 30,
+    wait_seconds: int = DEFAULT_WAIT_SECONDS,
+    client_request_id: str | None = None,
+) -> dict[str, Any]:
+    validated = ReadFileSliceArgs.model_validate(
+        {
+            "path": path,
+            "start_line": start_line,
+            "max_lines": max_lines,
+            "max_bytes": max_bytes,
+            "cursor": cursor,
+            "timeout_seconds": timeout_seconds,
+            "wait_seconds": wait_seconds,
+            "client_request_id": client_request_id,
+        }
+    )
+    return await _handle_read_file_slice(validated)
+
+
+@mcp.tool(
+    description=(
+        "Atomically patch a controlled UTF-8 text file within allowed_project_roots using expected_sha256 conditional "
+        "verification and exact multi-span replacements (supports dry_run preview). Serializes safely with same-project "
+        "Agent/Shell write tasks. Prefer native Connected Folders tools when the directory is already connected."
+    )
+)
+async def patch_file_atomic(
+    path: str,
+    expected_sha256: str,
+    edits: list[dict[str, Any]],
+    dry_run: bool = False,
+    max_file_bytes: int = 2097152,
+    timeout_seconds: int = 30,
+    wait_seconds: int = DEFAULT_WAIT_SECONDS,
+    client_request_id: str | None = None,
+) -> dict[str, Any]:
+    validated = PatchFileAtomicArgs.model_validate(
+        {
+            "path": path,
+            "expected_sha256": expected_sha256,
+            "edits": edits,
+            "dry_run": dry_run,
+            "max_file_bytes": max_file_bytes,
+            "timeout_seconds": timeout_seconds,
+            "wait_seconds": wait_seconds,
+            "client_request_id": client_request_id,
+        }
+    )
+    return await _handle_patch_file_atomic(validated)
 
 
 @mcp.tool(
@@ -280,7 +498,7 @@ async def enqueue_task(
 @mcp.tool(
     description=(
         "Query task status, elapsed time, live_activity, structured summary, git_diff_stat, "
-        "token_usage, session_id, and optional paginated log slices (log_start_line / log_limit_lines)."
+        "token_usage, session_id, file_result (for file tasks), and optional paginated log slices."
     )
 )
 async def get_task_status(
@@ -294,7 +512,7 @@ async def get_task_status(
     task = (
         await _wait_for_task_async(task_id, wait_seconds)
         if wait_seconds > 0
-        else await asyncio.to_thread(db.get_task, task_id)
+        else await asyncio.to_thread(db.get_task_with_file_result, task_id)
     )
     if task is None:
         return {"found": False, "task_id": task_id, "error": f"Task not found: {task_id}"}
@@ -350,8 +568,8 @@ async def cancel_task(task_id: str) -> dict[str, Any]:
 
 @mcp.tool(
     description=(
-        "Inspect background Worker heartbeat, wake_mode, isolation policy, and all registered "
-        "Runner capabilities (versions, models, quota usage)."
+        "Inspect background Worker heartbeat, wake_mode, isolation policy, file_tools status, "
+        "and all registered Runner capabilities (versions, models, quota usage)."
     )
 )
 async def get_capabilities() -> dict[str, Any]:
@@ -366,6 +584,7 @@ async def get_capabilities() -> dict[str, Any]:
 
 
 def main() -> None:
+    config.adopt_maintenance_lock_fd()
     mcp.run(transport="stdio")
 
 

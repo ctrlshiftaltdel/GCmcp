@@ -23,6 +23,7 @@ from gcmcp.runners.base import (
     PoolType,
     ResolvedExecutionPolicy,
     RunnerCapabilities,
+    RunnerPreparationPlan,
     SandboxWriteSpec,
     TaskSpec,
 )
@@ -86,7 +87,7 @@ def test_r2_p0_1_macos_case_alias_overlap_and_mutex_key(tmp_path: Path) -> None:
     )
     pol = isolation.resolve_execution_policy(t, iso_cfg)
     with pytest.raises(isolation.IsolationError, match="overlapping"):
-        bad_runner.build_command(t, pol, tmp_path)
+        bad_runner.plan_preparation(t, pol, tmp_path, dict(os.environ))
 
     # Bucket path for lower & upper alias of the same project MUST be identical!
     good_runner = CodexRunner(
@@ -341,10 +342,31 @@ print("hello", flush=True)
         def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
             return RunnerCapabilities(name=self.name, available=True)
 
+        def sensitive_paths(self, env: dict[str, str]) -> tuple[Path, ...]:
+            return ()
+
+        def plan_preparation(
+            self,
+            task: TaskSpec,
+            policy: ResolvedExecutionPolicy,
+            task_tmp_dir: Path,
+            base_env: dict[str, str],
+        ) -> RunnerPreparationPlan:
+            return RunnerPreparationPlan()
+
+        def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+            return None
+
         def sandbox_write_spec(self, env: dict[str, str], policy: ResolvedExecutionPolicy) -> SandboxWriteSpec:
             return SandboxWriteSpec()
 
-        def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path) -> BuiltCommand:
+        def build_command(
+            self,
+            task: TaskSpec,
+            policy: ResolvedExecutionPolicy,
+            task_tmp_dir: Path,
+            plan: RunnerPreparationPlan,
+        ) -> BuiltCommand:
             return BuiltCommand(argv=[str(fake_bin)])
 
         def create_stream_parser(self) -> ShellStreamParser:
@@ -660,10 +682,31 @@ print("trigger line", flush=True)
         def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
             return RunnerCapabilities(name=self.name, available=True)
 
+        def sensitive_paths(self, env: dict[str, str]) -> tuple[Path, ...]:
+            return ()
+
+        def plan_preparation(
+            self,
+            task: TaskSpec,
+            policy: ResolvedExecutionPolicy,
+            task_tmp_dir: Path,
+            base_env: dict[str, str],
+        ) -> RunnerPreparationPlan:
+            return RunnerPreparationPlan()
+
+        def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+            return None
+
         def sandbox_write_spec(self, env: dict[str, str], policy: ResolvedExecutionPolicy) -> SandboxWriteSpec:
             return SandboxWriteSpec()
 
-        def build_command(self, task: TaskSpec, policy: ResolvedExecutionPolicy, task_tmp_dir: Path) -> BuiltCommand:
+        def build_command(
+            self,
+            task: TaskSpec,
+            policy: ResolvedExecutionPolicy,
+            task_tmp_dir: Path,
+            plan: RunnerPreparationPlan,
+        ) -> BuiltCommand:
             return BuiltCommand(argv=[str(fake_bin)])
 
         def create_stream_parser(self) -> _BoomParser:
@@ -812,25 +855,20 @@ def test_r4_p1_2_oversized_truncated_jsonl_event_fails_protocol_and_blocks_retry
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS pathconf case-sensitivity failure test")
 def test_r4_p1_3_pathconf_failure_or_exception_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """R4 P1-3: pathconf returning -1 or raising MUST fail-closed instead of silently folding to lowercase."""
+    """R4 P1-3: fpathconf returning -1 or raising MUST fail-closed instead of silently folding to lowercase."""
     root = config.canonicalize_path(tmp_path)
     proj = root / "ProjCS"
     proj.mkdir()
 
-    class _FakeLibcNeg:
-        def pathconf(self, _path: bytes, _name: int) -> int:
-            return -1
-
-    monkeypatch.setattr(config, "_get_darwin_libc", lambda: _FakeLibcNeg())
+    monkeypatch.setattr(os, "fpathconf", lambda _fd, _name: -1)
     assert config.detect_path_case_sensitivity(proj) is None
     with pytest.raises(RuntimeError, match="case sensitivity"):
         config.path_comparison_key(proj)
 
-    class _FakeLibcBoom:
-        def pathconf(self, _path: bytes, _name: int) -> int:
-            raise OSError("pathconf failed")
+    def _boom_fpathconf(_fd: int, _name: int) -> int:
+        raise OSError("fpathconf failed")
 
-    monkeypatch.setattr(config, "_get_darwin_libc", lambda: _FakeLibcBoom())
+    monkeypatch.setattr(os, "fpathconf", _boom_fpathconf)
     assert config.detect_path_case_sensitivity(proj) is None
     with pytest.raises(RuntimeError, match="case sensitivity"):
         config.paths_overlap(proj, root / "other_proj")
@@ -1042,7 +1080,7 @@ def test_r6_p1_2_real_threadpool_start_failure_never_executes_aborted_task(
     )
 
     executed_ids: list[str] = []
-    monkeypatch.setattr(w, "execute_task", lambda r: executed_ids.append(str(r["id"])))
+    monkeypatch.setattr(w, "execute_task", lambda r, *_args: executed_ids.append(str(r["id"])))
 
     t1, _ = db.enqueue_task(runner="shell", prompt="echo fail_start", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
 
@@ -1098,7 +1136,7 @@ def test_r7_p1_1_consecutive_dispatch_in_same_poll_never_executes_aborted_first_
     )
 
     executed_ids: list[str] = []
-    monkeypatch.setattr(w, "execute_task", lambda r: executed_ids.append(str(r["id"])))
+    monkeypatch.setattr(w, "execute_task", lambda r, *_args: executed_ids.append(str(r["id"])))
 
     t_a, _ = db.enqueue_task(runner="shell", prompt="echo A", cwd=str(proj), mode="full", write_policy="host", bus_dir=bus_dir)
     t_b, _ = db.enqueue_task(runner="shell", prompt="echo B", cwd=str(proj_b), mode="full", write_policy="host", bus_dir=bus_dir)
@@ -1440,7 +1478,7 @@ sys.exit(1)
 def test_r9_p1_1_single_bad_project_path_probe_does_not_block_other_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R9 P1-1: Path case-sensitivity failure on one pending project MUST fail that task and still claim other healthy projects."""
+    """R9 P1-1 (Phase 3): claim_next_task() performs zero path probes (uses persisted mutex_key); bad project fails during pre-exec without blocking healthy projects."""
     root = config.canonicalize_path(tmp_path)
     proj_bad = root / "proj_bad"
     proj_good = root / "proj_good"
@@ -1451,27 +1489,51 @@ def test_r9_p1_1_single_bad_project_path_probe_does_not_block_other_projects(
     subprocess.run(["git", "init", "-q"], cwd=str(proj_good), check=True)
     db.init_db(bus_dir)
 
-    t_bad, _ = db.enqueue_task(runner="shell", prompt="echo bad", cwd=str(proj_bad), mode="workspace", bus_dir=bus_dir)
-    t_good, _ = db.enqueue_task(runner="shell", prompt="echo good", cwd=str(proj_good), mode="workspace", bus_dir=bus_dir)
+    t_bad, _ = db.enqueue_task(runner="shell", prompt="echo bad", cwd=str(proj_bad), mode="full", write_policy="host", bus_dir=bus_dir)
+    t_good, _ = db.enqueue_task(runner="shell", prompt="echo good", cwd=str(proj_good), mode="full", write_policy="host", bus_dir=bus_dir)
 
+    probe_calls: list[str] = []
     real_detect = config.detect_path_case_sensitivity
     bad_str = str(proj_bad)
 
     def _flaky_detect(p: str | Path) -> bool | None:
+        probe_calls.append(str(p))
         if bad_str in str(p):
             return None
         return real_detect(p)
 
     monkeypatch.setattr(config, "detect_path_case_sensitivity", _flaky_detect)
 
-    claimed = db.claim_next_task(allowed_runners=["shell"], bus_dir=bus_dir)
-    assert claimed is not None
-    assert claimed["id"] == t_good["id"]
+    # Zero-probe claim_next_task: uses persisted mutex_key with 0 filesystem probes
+    claimed_bad = db.claim_next_task(allowed_runners=["shell"], bus_dir=bus_dir)
+    claimed_good = db.claim_next_task(allowed_runners=["shell"], bus_dir=bus_dir)
+    assert probe_calls == [], f"claim_next_task() must not probe filesystem, got {probe_calls}"
+    assert claimed_bad is not None and claimed_bad["id"] == t_bad["id"]
+    assert claimed_good is not None and claimed_good["id"] == t_good["id"]
+
+    # Pre-exec re-verification fails proj_bad cleanly while proj_good succeeds
+    w = worker.GCmcpWorker(
+        config.WorkerConfig(bus_dir=bus_dir),
+        isolation_config=isolation.IsolationConfig(
+            default_policy="host",
+            max_policy="host",
+            allow_host_policy=True,
+            allowed_project_roots=(str(root),),
+            host_allowed_roots=(str(root),),
+        ),
+        registry=RunnerRegistry([ShellRunner()]),
+    )
+    w.execute_task(claimed_bad)
+    w.execute_task(claimed_good)
 
     row_bad = db.get_task(t_bad["id"], bus_dir=bus_dir)
     assert row_bad is not None
     assert row_bad["status"] == "failed"
-    assert row_bad["failure_class"] == "runtime_error"
+    assert row_bad["failure_class"] in ("policy_denied", "runtime_error")
+
+    row_good = db.get_task(t_good["id"], bus_dir=bus_dir)
+    assert row_good is not None
+    assert row_good["status"] == "done"
 
 
 def test_r9_p1_2_corrupted_jsonl_events_trigger_non_retryable_protocol_error() -> None:

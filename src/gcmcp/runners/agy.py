@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 from gcmcp import isolation
 from gcmcp.runners.base import (
@@ -18,9 +18,11 @@ from gcmcp.runners.base import (
     PoolType,
     ResolvedExecutionPolicy,
     RunnerCapabilities,
+    RunnerPreparationPlan,
     SandboxWriteSpec,
     StreamUpdate,
     TaskSpec,
+    build_sanitized_child_env,
 )
 
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "total_tokens")
@@ -420,18 +422,23 @@ class AgyRunner:
             usage=_parse_usage(usage_raw),
         )
 
-    def sandbox_write_spec(
-        self,
-        env: dict[str, str],
-        policy: ResolvedExecutionPolicy,
-    ) -> SandboxWriteSpec:
-        """Least-privilege runtime state allowlist for agy 1.6.4.
+    def sensitive_paths(self, env: Mapping[str, str]) -> tuple[Path, ...]:
+        del env
+        return (self.agy_state_root,)
 
-        Validates every ancestor component for symlinks BEFORE creating any missing directory.
+    def plan_preparation(
+        self,
+        task: TaskSpec,
+        policy: ResolvedExecutionPolicy,
+        task_tmp_dir: Path,
+        env: Mapping[str, str],
+    ) -> RunnerPreparationPlan:
+        """Pure two-phase preparation plan for agy 1.6.4 (zero filesystem writes).
+
+        Validates every ancestor component for symlinks without creating any directory.
         Allows ONLY conversations/, brain/, cache/ subdirs and conversation_summaries.db*.
-        Explicitly keeps settings.json, bin/, builtin/, plugin_cli_shims/, daemon/, updater/,
-        history.jsonl, and installation_id read-only.
         """
+        del task
         root = self.agy_state_root
         subpaths = (
             root / "conversations",
@@ -439,7 +446,7 @@ class AgyRunner:
             root / "cache",
         )
         for sp in subpaths:
-            isolation.ensure_safe_runner_state_dir(sp)
+            isolation.assert_no_symlink_components(sp)
         literals = (
             root / "conversation_summaries.db",
             root / "conversation_summaries.db-wal",
@@ -448,14 +455,40 @@ class AgyRunner:
         )
         for lit in literals:
             isolation.assert_no_symlink_components(lit)
-        return SandboxWriteSpec(subpaths=subpaths, literals=literals)
+        deny_literals = (root / "settings.json",)
+        tmp_str = str(task_tmp_dir)
+        overrides: dict[str, str] = {
+            "TMPDIR": tmp_str,
+            "TEMP": tmp_str,
+            "TMP": tmp_str,
+            "GOTMPDIR": tmp_str,
+        }
+        if policy.effective_write_policy == "readonly":
+            overrides["GIT_OPTIONAL_LOCKS"] = "0"
+        child_env = build_sanitized_child_env(env, overrides)
+        return RunnerPreparationPlan(
+            prep_mkdir_dirs=subpaths,
+            sandbox_write_spec=SandboxWriteSpec(
+                subpaths=subpaths,
+                literals=literals,
+                deny_literals=deny_literals,
+            ),
+            sensitive_paths=self.sensitive_paths(env),
+            child_env=child_env,
+        )
+
+    def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+        for sp in plan.prep_mkdir_dirs:
+            isolation.ensure_safe_runner_state_dir(sp)
 
     def build_command(
         self,
         task: TaskSpec,
         policy: ResolvedExecutionPolicy,
         task_tmp_dir: Path,
+        plan: RunnerPreparationPlan,
     ) -> BuiltCommand:
+        del plan
         # Verified agy 1.6.4 modes: plan | accept-edits | auto
         mode_map = {
             "read_only": "plan",

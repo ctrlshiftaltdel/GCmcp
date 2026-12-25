@@ -43,20 +43,6 @@ def _format_bytes(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.2f} MB"
 
 
-def _pid_is_alive(pid: int | None) -> bool:
-    if not isinstance(pid, int) or pid <= 1:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
 def _is_worker_lock_free(bus_dir: Path) -> bool:
     """Non-destructively probe whether `<bus_dir>/worker.lock` is free (without overwriting PID)."""
     lock_path = bus_dir / "worker.lock"
@@ -86,7 +72,6 @@ def _is_worker_lock_free(bus_dir: Path) -> bool:
 
 
 def _wait_for_worker_exit(bus_dir: Path | None, *, timeout: float = 6.0) -> bool:
-    """Wait for the previous Worker to release worker.lock before reloading (returns True if free)."""
     resolved_bus = db.get_bus_dir(bus_dir)
     deadline = time.monotonic() + max(0.5, timeout)
     while time.monotonic() < deadline:
@@ -106,20 +91,24 @@ def _cmd_doctor(as_json: bool = False) -> int:
     worker_alive, hb_age = mcp_server.compute_worker_liveness(caps)
 
     bus_mcp = bus_dir / "bin" / "gcmcp-mcp"
-    venv_mcp = Path(sys.executable).parent / "gcmcp-mcp"
-    if bus_mcp.exists():
-        mcp_path = str(bus_mcp)
-    elif venv_mcp.exists():
-        mcp_path = str(venv_mcp)
-    else:
-        mcp_path = shutil.which("gcmcp-mcp") or str(bus_mcp)
+    mcp_path = str(bus_mcp)
     cli_in_path = shutil.which("gcmcp")
 
     registry = build_default_registry()
     local_runners = {r.name: r.probe_capabilities(timeout=6.0).to_dict() for r in registry.all()}
-    local_iso = isolation.probe_isolation_backend(isolation.IsolationConfig.from_env())
+    local_iso_cfg = isolation.IsolationConfig.from_env()
+    local_iso = isolation.probe_isolation_backend(local_iso_cfg)
+    local_protected = isolation.build_protected_paths(
+        bus_dir=bus_dir,
+        runners=registry.all(),
+        allowed_project_roots=local_iso_cfg.allowed_project_roots,
+    )
+    local_file_tools = isolation.validate_file_roots(local_iso_cfg, local_protected)
+
     worker_iso = caps.get("isolation") if (worker_alive and isinstance(caps, dict) and isinstance(caps.get("isolation"), dict)) else None
+    worker_ft = caps.get("file_tools") if (worker_alive and isinstance(caps, dict) and isinstance(caps.get("file_tools"), dict)) else None
     effective_iso = worker_iso or local_iso
+    effective_ft = worker_ft or local_file_tools
     iso_source = "worker" if worker_iso is not None else "local_env"
     bus_size_bytes = _dir_size_bytes(bus_dir)
 
@@ -139,11 +128,13 @@ def _cmd_doctor(as_json: bool = False) -> int:
             "mcp_command": mcp_path,
             "worker_alive": worker_alive,
             "worker_pid": caps.get("worker_pid") if caps else None,
+            "install_instance_id": caps.get("install_instance_id") if caps else None,
             "wake_mode": caps.get("wake_mode") if caps else None,
             "heartbeat_age_seconds": hb_age,
             "isolation_source": iso_source,
             "isolation": effective_iso,
             "local_isolation_probe": local_iso,
+            "file_tools": effective_ft,
             "runners": local_runners,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -164,6 +155,10 @@ def _cmd_doctor(as_json: bool = False) -> int:
         f"Isolation ({iso_source}): {effective_iso['backend']} (valid={effective_iso.get('valid')}, "
         f"default={effective_iso['default_policy']}, max={effective_iso['max_policy']}, "
         f"allow_host={effective_iso['allow_host_policy']}, allow_auto={effective_iso.get('allow_auto_approval')})"
+    )
+    print(
+        f"File tools     : read={effective_ft.get('read_enabled')}, patch={effective_ft.get('patch_enabled')}"
+        + (f" (disabled: {effective_ft.get('disabled_reason')})" if effective_ft.get("disabled_reason") else "")
     )
     if effective_iso.get("config_error"):
         print(f"Isolation ERR  : {effective_iso['config_error']}")
@@ -290,6 +285,13 @@ def _check_no_running_tasks(bus_dir: Path | None = None) -> tuple[bool, str | No
 
 
 def _cmd_restart() -> int:
+    if os.environ.get("GCMCP_WORKER_CHILD") == "1":
+        print("Error: refusing `gcmcp restart` inside a Worker child process (GCMCP_WORKER_CHILD=1).", file=sys.stderr)
+        return 2
+    gate = PROJECT_ROOT / "scripts" / "maintenance_gate.py"
+    if gate.is_file():
+        proc = subprocess.run([sys.executable, "-I", "-S", str(gate), "restart"], check=False)
+        return proc.returncode
     plist = Path.home() / "Library" / "LaunchAgents" / f"{config.PLIST_LABEL}.plist"
     if not plist.is_file():
         print(f"macOS LaunchAgent plist not found: {plist}", file=sys.stderr)
@@ -299,45 +301,32 @@ def _cmd_restart() -> int:
     if not ok:
         print(err, file=sys.stderr)
         return 1
-
-    # Tolerate "not loaded" on unload, then wait for old Worker to exit & release worker.lock (P1-6).
     subprocess.run(["launchctl", "unload", "-w", str(plist)], capture_output=True, text=True, check=False)
-    if not _wait_for_worker_exit(bus_dir, timeout=6.0):
-        print("Warning: timed out waiting for previous Worker to release worker.lock", file=sys.stderr)
-
+    _wait_for_worker_exit(bus_dir, timeout=6.0)
     load = subprocess.run(["launchctl", "load", "-w", str(plist)], check=False)
-    if load.returncode == 0:
-        print(f"Restarted LaunchAgent: {config.PLIST_LABEL}")
-        return 0
-    print(f"Failed to reload {config.PLIST_LABEL} (exit={load.returncode})", file=sys.stderr)
     return load.returncode
 
 
 def _cmd_update(no_restart: bool) -> int:
-    if not no_restart:
-        plist = Path.home() / "Library" / "LaunchAgents" / f"{config.PLIST_LABEL}.plist"
-        ok, err = _check_no_running_tasks(_resolve_launchagent_bus_dir(plist))
-        if not ok:
-            print(err, file=sys.stderr)
-            return 1
-    git_bin = shutil.which("git")
-    uv_bin = shutil.which("uv")
-    if (PROJECT_ROOT / ".git").exists() and git_bin:
-        pull = subprocess.run([git_bin, "-C", str(PROJECT_ROOT), "pull", "--ff-only"], check=False)
-        if pull.returncode != 0:
-            return pull.returncode
-    if uv_bin:
-        sync = subprocess.run([uv_bin, "--directory", str(PROJECT_ROOT), "sync"], check=False)
-        if sync.returncode != 0:
-            return sync.returncode
-    return 0 if no_restart else _cmd_restart()
+    if os.environ.get("GCMCP_WORKER_CHILD") == "1":
+        print("Error: refusing `gcmcp update` inside a Worker child process (GCMCP_WORKER_CHILD=1).", file=sys.stderr)
+        return 2
+    gate = PROJECT_ROOT / "scripts" / "maintenance_gate.py"
+    if gate.is_file():
+        cmd = [sys.executable, "-I", "-S", str(gate), "update"]
+        if no_restart:
+            cmd.append("--no-restart")
+        proc = subprocess.run(cmd, check=False)
+        return proc.returncode
+    return 1
 
 
 def main(argv: list[str] | None = None) -> None:
+    config.adopt_maintenance_lock_fd()
     parser = argparse.ArgumentParser(prog="gcmcp", description="GCmcp local multi-agent MCP task bus.")
     sub = parser.add_subparsers(dest="command")
 
-    p_doc = sub.add_parser("doctor", help="Check environment, local FS, runners, isolation, and Worker health.")
+    p_doc = sub.add_parser("doctor", help="Check environment, local FS, runners, isolation, file tools, and Worker health.")
     p_doc.add_argument("--json", action="store_true", dest="as_json")
 
     p_st = sub.add_parser("status", help="Show Worker status and recent tasks.")
