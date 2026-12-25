@@ -14,6 +14,18 @@ WritePolicy = Literal["readonly", "workspace", "host"]
 PolicyDomain = Literal["restricted", "host"]
 TerminalState = Literal["completed", "failed", "incomplete"]
 
+_STRIPPED_CHILD_ENV_KEYS = frozenset({"GCMCP_MAINT_LOCK_FD"})
+
+
+def build_sanitized_child_env(
+    base_env: Mapping[str, str],
+    overrides: Mapping[str, str],
+) -> dict[str, str]:
+    """Copy trusted base environment while stripping internal control-plane vars, then apply overrides."""
+    merged = {k: v for k, v in base_env.items() if k not in _STRIPPED_CHILD_ENV_KEYS}
+    merged.update(overrides)
+    return merged
+
 
 @dataclass(frozen=True)
 class SandboxWriteSpec:

@@ -254,7 +254,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "mcp", specifier = ">=1.6.0,<2.0.0" }]
+requires-dist = [{ name = "mcp", specifier = ">=1.30.0,<2.0.0" }]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8.0.0" }]

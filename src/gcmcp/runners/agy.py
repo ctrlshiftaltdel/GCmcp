@@ -22,6 +22,7 @@ from gcmcp.runners.base import (
     SandboxWriteSpec,
     StreamUpdate,
     TaskSpec,
+    build_sanitized_child_env,
 )
 
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "total_tokens")
@@ -456,14 +457,15 @@ class AgyRunner:
             isolation.assert_no_symlink_components(lit)
         deny_literals = (root / "settings.json",)
         tmp_str = str(task_tmp_dir)
-        child_env: dict[str, str] = {
+        overrides: dict[str, str] = {
             "TMPDIR": tmp_str,
             "TEMP": tmp_str,
             "TMP": tmp_str,
             "GOTMPDIR": tmp_str,
         }
         if policy.effective_write_policy == "readonly":
-            child_env["GIT_OPTIONAL_LOCKS"] = "0"
+            overrides["GIT_OPTIONAL_LOCKS"] = "0"
+        child_env = build_sanitized_child_env(env, overrides)
         return RunnerPreparationPlan(
             prep_mkdir_dirs=subpaths,
             sandbox_write_spec=SandboxWriteSpec(

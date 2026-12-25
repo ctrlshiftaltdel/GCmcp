@@ -37,4 +37,4 @@ echo "==> Running offline maintenance installer via $BASE_PYTHON -I -S"
 GCMCP_BUS_DIR="$BUS_DIR" "$BASE_PYTHON" -I -S "$PROJECT_ROOT/scripts/maintenance_gate.py" install
 
 echo "==> Verifying with gcmcp doctor:"
-GCMCP_BUS_DIR="$BUS_DIR" "$BUS_DIR/bin/gcmcp" doctor || true
+GCMCP_BUS_DIR="$BUS_DIR" "$BUS_DIR/bin/gcmcp" doctor

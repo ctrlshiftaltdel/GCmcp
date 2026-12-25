@@ -285,7 +285,7 @@ async def _handle_read_file_slice(args: ReadFileSliceArgs) -> dict[str, Any]:
 
 async def _handle_patch_file_atomic(args: PatchFileAtomicArgs) -> dict[str, Any]:
     clean_path = config.validate_lexical_path(args.path)
-    if not file_ops.HEX64_RE.match(args.expected_sha256):
+    if not file_ops.HEX64_RE.fullmatch(args.expected_sha256):
         raise ValueError("expected_sha256 must be a 64-character lowercase hexadecimal SHA-256 string")
     edits_list = [e.model_dump() for e in args.edits]
     file_ops.validate_patch_edits(edits_list)

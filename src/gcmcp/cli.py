@@ -100,7 +100,7 @@ def _cmd_doctor(as_json: bool = False) -> int:
     local_iso = isolation.probe_isolation_backend(local_iso_cfg)
     local_protected = isolation.build_protected_paths(
         bus_dir=bus_dir,
-        registry=registry,
+        runners=registry.all(),
         allowed_project_roots=local_iso_cfg.allowed_project_roots,
     )
     local_file_tools = isolation.validate_file_roots(local_iso_cfg, local_protected)

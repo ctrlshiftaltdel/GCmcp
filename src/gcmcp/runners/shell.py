@@ -20,6 +20,7 @@ from gcmcp.runners.base import (
     SandboxWriteSpec,
     StreamUpdate,
     TaskSpec,
+    build_sanitized_child_env,
 )
 
 # Shell metacharacters/expansion triggers that disqualify a command from verified read-only mutex exemption.
@@ -377,14 +378,15 @@ class ShellRunner:
     ) -> RunnerPreparationPlan:
         del task
         tmp_str = str(task_tmp_dir)
-        child_env: dict[str, str] = {
+        overrides: dict[str, str] = {
             "TMPDIR": tmp_str,
             "TEMP": tmp_str,
             "TMP": tmp_str,
             "GOTMPDIR": tmp_str,
         }
         if policy.effective_write_policy == "readonly" or policy.mutex_exempt:
-            child_env["GIT_OPTIONAL_LOCKS"] = "0"
+            overrides["GIT_OPTIONAL_LOCKS"] = "0"
+        child_env = build_sanitized_child_env(env, overrides)
         return RunnerPreparationPlan(
             sandbox_write_spec=SandboxWriteSpec(),
             sensitive_paths=self.sensitive_paths(env),

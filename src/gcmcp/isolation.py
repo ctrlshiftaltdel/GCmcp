@@ -37,7 +37,7 @@ class IsolationError(RuntimeError):
     """Raised when execution policy or write isolation fails authorization/enforcement (fail-closed)."""
 
 
-def _parse_path_list(raw: str | None) -> tuple[str, ...]:
+def _parse_raw_path_list(raw: str | None) -> tuple[str, ...]:
     if not raw or not raw.strip():
         return ()
     roots: list[str] = []
@@ -45,6 +45,16 @@ def _parse_path_list(raw: str | None) -> tuple[str, ...]:
         cleaned = entry.strip()
         if not cleaned:
             continue
+        roots.append(os.path.expanduser(cleaned))
+    return tuple(dict.fromkeys(roots))
+
+
+def _parse_path_list(raw: str | None) -> tuple[str, ...]:
+    raw_entries = _parse_raw_path_list(raw)
+    if not raw_entries:
+        return ()
+    roots: list[str] = []
+    for cleaned in raw_entries:
         roots.append(str(cfg_mod.canonicalize_path(cleaned)))
     return tuple(dict.fromkeys(roots))
 
@@ -135,9 +145,26 @@ class ProtectedPaths:
     source_credential_files: tuple[Path, ...]
     source_credential_file_keys: tuple[str, ...]
     runner_binary_paths: tuple[Path, ...]
+    runner_binary_keys: tuple[str, ...] = ()
 
     def overlaps_bus_and_runner_roots_key(self, target_key: str) -> bool:
         return any(cfg_mod.paths_overlap_keys(target_key, rk) for rk in self.bus_and_runner_root_keys)
+
+    def is_protected_dir_for_file_key(self, dir_key: str) -> tuple[bool, str | None]:
+        """Check whether a parent directory itself sits inside a protected root/subtree or exact file."""
+        for rk in self.bus_and_runner_root_keys:
+            if _is_within_key(dir_key, rk):
+                return True, f"Directory lies inside protected bus/runner root ({rk})"
+        for sk in self.protected_runtime_subtree_keys:
+            if _is_within_key(dir_key, sk):
+                return True, f"Directory lies inside protected runtime subtree ({sk})"
+        for fk in self.protected_exact_file_keys:
+            if _is_within_key(dir_key, fk):
+                return True, f"Directory overlaps protected control-plane file ({fk})"
+        for ck in self.source_credential_file_keys:
+            if _is_within_key(dir_key, ck):
+                return True, f"Directory overlaps protected credential file ({ck})"
+        return False, None
 
     def is_protected_for_file_key(self, target_key: str) -> tuple[bool, str | None]:
         for rk in self.bus_and_runner_root_keys:
@@ -152,6 +179,9 @@ class ProtectedPaths:
         for ck in self.source_credential_file_keys:
             if cfg_mod.paths_overlap_keys(target_key, ck):
                 return True, f"Path overlaps protected credential file ({ck})"
+        for bk in self.runner_binary_keys:
+            if cfg_mod.paths_overlap_keys(target_key, bk):
+                return True, f"Path overlaps protected runner binary ({bk})"
         return False, None
 
 
@@ -169,6 +199,41 @@ def _dedup_paths_and_keys(paths: Iterable[Path]) -> tuple[tuple[Path, ...], tupl
             seen_keys.add(key)
             out_paths.append(canon)
             out_keys.append(key)
+    return tuple(out_paths), tuple(out_keys)
+
+
+def _dedup_exact_paths_and_keys(paths: Iterable[Path]) -> tuple[tuple[Path, ...], tuple[str, ...]]:
+    """Preserve BOTH lexical entry path (canonical parent + leaf) and resolved canonical target path."""
+    out_paths: list[Path] = []
+    out_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for p in paths:
+        raw_p = Path(os.path.expanduser(str(p)))
+        # 1. Lexical entry path (preserves symlink path like ~/.local/bin/gcmcp before realpath dereference).
+        if raw_p.name:
+            try:
+                parent_canon = cfg_mod.canonicalize_path(raw_p.parent)
+                entry_path = parent_canon / raw_p.name
+                parent_key = cfg_mod.path_comparison_key(parent_canon)
+                cs = cfg_mod.is_path_case_sensitive(parent_canon)
+                entry_name = raw_p.name if cs else raw_p.name.lower()
+                entry_key = f"{parent_key.rstrip('/')}/{entry_name}"
+                if entry_key not in seen_keys:
+                    seen_keys.add(entry_key)
+                    out_paths.append(entry_path)
+                    out_keys.append(entry_key)
+            except (OSError, RuntimeError):
+                pass
+        # 2. Resolved canonical target path.
+        try:
+            canon = cfg_mod.canonicalize_path(raw_p)
+            key = cfg_mod.path_comparison_key(canon)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                out_paths.append(canon)
+                out_keys.append(key)
+        except (OSError, RuntimeError):
+            pass
     return tuple(out_paths), tuple(out_keys)
 
 
@@ -200,9 +265,7 @@ def _audit_sys_path_and_pth(
             return False
         for sr in scope_roots:
             if _is_within_key(pk, sr):
-                # Do not protect the entire allowed_root itself, only subdirectories inside it.
-                if pk != sr or sr == scope_roots[0]:
-                    return True
+                return True
         return False
 
     for entry in sys.path:
@@ -238,7 +301,7 @@ def _audit_sys_path_and_pth(
 def _collect_runner_binaries(
     runners: Mapping[str, Any] | Iterable[Any] | None,
     env: Mapping[str, str],
-) -> tuple[Path, ...]:
+) -> tuple[tuple[Path, ...], tuple[str, ...]]:
     raw_bins: list[str] = []
     runner_objs: list[Any] = []
     if isinstance(runners, Mapping):
@@ -255,18 +318,14 @@ def _collect_runner_binaries(
         if val and val.strip():
             raw_bins.append(val.strip())
 
-    paths: list[Path] = []
-    seen: set[str] = set()
+    cand_paths: list[Path] = []
     for raw in raw_bins:
         expanded = os.path.expanduser(raw)
         resolved_str = expanded if os.path.isabs(expanded) else shutil.which(expanded)
         if not resolved_str:
             continue
-        for cand_str in (resolved_str, os.path.realpath(resolved_str)):
-            if cand_str and cand_str not in seen:
-                seen.add(cand_str)
-                paths.append(Path(cand_str))
-    return tuple(paths)
+        cand_paths.append(Path(resolved_str))
+    return _dedup_exact_paths_and_keys(cand_paths)
 
 
 def build_protected_paths(
@@ -335,7 +394,7 @@ def build_protected_paths(
         home / ".local" / "bin" / "gcmcp-mcp",
         home / "Library" / "LaunchAgents" / f"{cfg_mod.PLIST_LABEL}.plist",
     ]
-    exact_paths, exact_keys = _dedup_paths_and_keys(exact_files_raw)
+    exact_paths, exact_keys = _dedup_exact_paths_and_keys(exact_files_raw)
 
     # 4. source_credential_files
     cred_files_raw: list[Path] = [
@@ -351,10 +410,10 @@ def build_protected_paths(
         agy_root = getattr(r, "agy_state_root", None)
         if isinstance(agy_root, Path):
             cred_files_raw.append(agy_root / "settings.json")
-    cred_paths, cred_keys = _dedup_paths_and_keys(cred_files_raw)
+    cred_paths, cred_keys = _dedup_exact_paths_and_keys(cred_files_raw)
 
-    # 5. runner binaries
-    runner_bins = _collect_runner_binaries(runners, active_env)
+    # 5. runner binaries (lexical entry + resolved canonical target)
+    runner_bins, runner_bin_keys = _collect_runner_binaries(runners, active_env)
 
     return ProtectedPaths(
         install_root=inst_root,
@@ -367,6 +426,7 @@ def build_protected_paths(
         source_credential_files=cred_paths,
         source_credential_file_keys=cred_keys,
         runner_binary_paths=runner_bins,
+        runner_binary_keys=runner_bin_keys,
     )
 
 
@@ -380,6 +440,7 @@ class IsolationConfig:
     host_allowed_roots: tuple[str, ...] = ()
     sandbox_exec_bin: str = DEFAULT_SANDBOX_EXEC_BIN
     config_error: str | None = None
+    raw_allowed_project_roots: tuple[str, ...] = ()
 
     def effective_max_policy(self) -> str:
         if self.max_policy is not None:
@@ -427,6 +488,7 @@ class IsolationConfig:
                 )
 
         sandbox_bin = (os.environ.get("GCMCP_SANDBOX_EXEC_BIN") or DEFAULT_SANDBOX_EXEC_BIN).strip() or DEFAULT_SANDBOX_EXEC_BIN
+        raw_allowed_roots = _parse_raw_path_list(os.environ.get("GCMCP_ALLOWED_PROJECT_ROOTS"))
         allowed_roots = _parse_path_list(os.environ.get("GCMCP_ALLOWED_PROJECT_ROOTS"))
         host_roots = _parse_path_list(os.environ.get("GCMCP_HOST_ALLOWED_ROOTS"))
 
@@ -440,6 +502,7 @@ class IsolationConfig:
                 host_allowed_roots=host_roots,
                 sandbox_exec_bin=sandbox_bin,
                 config_error="; ".join(errors),
+                raw_allowed_project_roots=raw_allowed_roots,
             )
 
         allow_host = False if explicit_allow_host is None else explicit_allow_host
@@ -470,6 +533,7 @@ class IsolationConfig:
                 host_allowed_roots=host_roots,
                 sandbox_exec_bin=sandbox_bin,
                 config_error="; ".join(errors),
+                raw_allowed_project_roots=raw_allowed_roots,
             )
 
         return cls(
@@ -481,6 +545,7 @@ class IsolationConfig:
             host_allowed_roots=host_roots,
             sandbox_exec_bin=sandbox_bin,
             config_error=None,
+            raw_allowed_project_roots=raw_allowed_roots,
         )
 
 
@@ -523,11 +588,12 @@ def validate_file_roots(
         disabled_reason = str(exc)
 
     allowed_root_keys: list[str] = []
+    raw_entries = config.raw_allowed_project_roots or config.allowed_project_roots
     if disabled_reason is None:
-        if not config.allowed_project_roots:
+        if not raw_entries:
             disabled_reason = "GCMCP_ALLOWED_PROJECT_ROOTS is empty; file_tools disabled"
         else:
-            for root_entry in config.allowed_project_roots:
+            for root_entry in raw_entries:
                 try:
                     cfg_mod.validate_lexical_path(root_entry)
                 except ValueError as exc:
@@ -559,15 +625,14 @@ def validate_file_roots(
                 allowed_root_keys.append(rk)
 
     if disabled_reason is None and allowed_root_keys:
-        for bin_path in protected.runner_binary_paths:
-            try:
-                bk = cfg_mod.path_comparison_key(bin_path)
-            except (OSError, RuntimeError):
-                continue
+        bin_keys = protected.runner_binary_keys
+        if not bin_keys and protected.runner_binary_paths:
+            _, bin_keys = _dedup_exact_paths_and_keys(protected.runner_binary_paths)
+        for bk in bin_keys:
             for rk in allowed_root_keys:
                 if _is_within_key(bk, rk):
                     disabled_reason = (
-                        f"Configured runner binary ({bin_path}) resolves inside allowed project root ({rk}); "
+                        f"Configured runner binary ({bk}) resolves inside allowed project root ({rk}); "
                         "file_tools disabled to protect runner interpreter closure"
                     )
                     break
@@ -741,6 +806,15 @@ def resolve_execution_policy(
             raise IsolationError(
                 f"Refusing project root {canonical_root} overlapping protected bus/runner state roots"
             )
+        if effective_wp == "workspace":
+            bin_keys = eff_protected.runner_binary_keys
+            if not bin_keys and eff_protected.runner_binary_paths:
+                _, bin_keys = _dedup_exact_paths_and_keys(eff_protected.runner_binary_paths)
+            for bk in bin_keys:
+                if _is_within_key(bk, root_key):
+                    raise IsolationError(
+                        f"Refusing workspace write on project root {canonical_root} containing configured runner binary ({bk})"
+                    )
 
     if config.allowed_project_roots:
         if not any(_is_within_root(canonical_root, Path(r)) for r in config.allowed_project_roots):
@@ -1057,6 +1131,8 @@ def build_sbpl_profile(
         _add_layer3_literal(lit)
     for cred in eff_protected.source_credential_files:
         _add_layer3_literal(cred)
+    for rbin in eff_protected.runner_binary_paths:
+        _add_layer3_literal(rbin)
     for deny_dir in extra_deny_dirs:
         _add_layer3_subpath(deny_dir)
     if runner_write_spec is not None:

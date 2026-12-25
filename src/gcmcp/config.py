@@ -14,6 +14,9 @@ from typing import Any
 
 DEFAULT_BUS_DIR = Path.home() / ".gcmcp"
 PLIST_LABEL = "com.local.gcmcp.worker"
+INSTALL_ID_FILENAME = ".gcmcp-install-id"
+MAINT_LOCK_FILENAME = ".gcmcp-maintenance.lock"
+MAINT_COORD_LOCK_FILENAME = ".gcmcp-maint-coord.lock"
 
 VALID_WAKE_MODES = ("auto", "kqueue", "poll")
 NETWORK_FS_TYPES = frozenset({"smbfs", "nfs", "afpfs", "webdav", "cifs", "fuse.sshfs", "nfs4"})
@@ -36,7 +39,7 @@ def get_install_root() -> Path:
 def read_install_instance_id(install_root: Path | None = None) -> str | None:
     """Read `<install_root>/.gcmcp-install-id` if present as a regular non-symlink file."""
     root = install_root or get_install_root()
-    id_file = root / ".gcmcp-install-id"
+    id_file = root / INSTALL_ID_FILENAME
     try:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(str(id_file), flags)

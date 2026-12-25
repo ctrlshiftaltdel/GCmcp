@@ -1861,10 +1861,10 @@ def transition_file_to_committing(
     busy_timeout_ms: int = 1000,
 ) -> tuple[bool, str]:
     """Atomic dual-table CAS linearization point from `preparing` to `committing`."""
-    cur_ms = now_ms()
     with _db_conn(bus_dir, busy_timeout_ms=busy_timeout_ms) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
+            cur_ms = now_ms()
             row = conn.execute(
                 """
                 SELECT t.status, t.cancel_requested, f.file_state, f.timeout_requested, f.deadline_ms

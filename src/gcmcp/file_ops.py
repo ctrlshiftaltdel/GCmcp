@@ -32,8 +32,9 @@ MAX_OCCURRENCES_PER_EDIT = 10000
 MAX_TOTAL_OCCURRENCES = 20000
 MAX_DIFF_PREVIEW_BYTES = 16 * 1024  # 16 KiB
 
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-TMP_NAME_RE = re.compile(r"^\.gcmcp\.tmp\.[0-9a-f]{16}$")
+HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+TMP_NAME_RE = re.compile(r"\A\.gcmcp\.tmp\.[0-9a-f]{16}\Z")
+B64URL_RE = re.compile(r"\A[A-Za-z0-9_-]+={0,2}\Z")
 
 UF_IMMUTABLE = getattr(stat, "UF_IMMUTABLE", 0x00000002)
 SF_IMMUTABLE = getattr(stat, "SF_IMMUTABLE", 0x00020000)
@@ -48,6 +49,30 @@ class FileOpError(Exception):
         self.failure_class = failure_class
         self.detail = detail
         self.exit_code = exit_code
+
+
+class TwoStepAbortPersistError(RuntimeError):
+    """Raised when step-1 terminal persistence fails in _two_step_abort so Worker retries with cleanup_status='pending'."""
+
+    def __init__(
+        self,
+        *,
+        task_status: str,
+        file_state: str,
+        exit_code: int,
+        failure_class: str,
+        summary: str,
+        result_dict: dict[str, Any],
+        cleanup_status: str = "pending",
+    ) -> None:
+        super().__init__(summary)
+        self.task_status = task_status
+        self.file_state = file_state
+        self.exit_code = exit_code
+        self.failure_class = failure_class
+        self.summary = summary
+        self.result_dict = result_dict
+        self.cleanup_status = cleanup_status
 
 
 def _stat_fingerprint(st: os.stat_result) -> tuple[int, ...]:
@@ -82,14 +107,17 @@ def decode_cursor(raw: str) -> tuple[int, int, str]:
     """Strictly decode and validate an untrusted cursor token. Raises FileOpError('invalid_cursor', ...)."""
     if not isinstance(raw, str) or not raw:
         raise FileOpError("invalid_cursor", "Cursor must be a non-empty string.")
-    raw_bytes = raw.encode("ascii", errors="ignore")
-    if len(raw_bytes) != len(raw) or len(raw_bytes) > MAX_CURSOR_BYTES:
-        raise FileOpError("invalid_cursor", "Cursor exceeds maximum length or contains non-ASCII characters.")
+    if len(raw) > MAX_CURSOR_BYTES or not B64URL_RE.fullmatch(raw):
+        raise FileOpError("invalid_cursor", "Cursor exceeds maximum length or contains invalid base64url characters.")
+    if len(raw) % 4 == 1 or ("=" in raw and len(raw) % 4 != 0):
+        raise FileOpError("invalid_cursor", "Cursor has invalid base64url padding.")
     try:
         padded = raw + ("=" * ((4 - len(raw) % 4) % 4))
         decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
     except Exception as exc:
         raise FileOpError("invalid_cursor", f"Cursor base64url decode failed: {exc}") from exc
+    if base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != raw.rstrip("="):
+        raise FileOpError("invalid_cursor", "Cursor is not canonical base64url.")
     if len(decoded) > MAX_CURSOR_JSON_BYTES:
         raise FileOpError("invalid_cursor", "Decoded cursor JSON exceeds maximum size.")
     try:
@@ -108,7 +136,7 @@ def decode_cursor(raw: str) -> tuple[int, int, str]:
         raise FileOpError("invalid_cursor", f"Invalid cursor offset: {offset!r}")
     if type(line) is not int or line < 1:
         raise FileOpError("invalid_cursor", f"Invalid cursor line: {line!r}")
-    if type(sha) is not str or not HEX64_RE.match(sha):
+    if type(sha) is not str or not HEX64_RE.fullmatch(sha):
         raise FileOpError("invalid_cursor", "Invalid cursor sha256 format.")
     return offset, line, sha
 
@@ -147,9 +175,14 @@ def _check_authorized_path(
     case_sensitive: bool,
     iso_config: isolation.IsolationConfig,
     protected: isolation.ProtectedPaths,
+    *,
+    is_dir: bool = False,
 ) -> None:
     target_key = config.normalize_key_for_case_sensitivity(str(target_path_real), case_sensitive=case_sensitive)
-    is_prot, reason = protected.is_protected_for_file_key(target_key)
+    if is_dir:
+        is_prot, reason = protected.is_protected_dir_for_file_key(target_key)
+    else:
+        is_prot, reason = protected.is_protected_for_file_key(target_key)
     if is_prot:
         raise FileOpError("policy_denied", f"Target path is in a protected control-plane location: {reason}")
     in_allowed = False
@@ -210,9 +243,9 @@ def _open_verified_parent_and_root(
             raise FileOpError("policy_denied", f"Parent path is not a directory: {parent_real}")
         target_real = parent_real / basename
 
-        # Authorize BOTH parent and target path against allowed_project_roots and ProtectedPaths.
-        _check_authorized_path(parent_real, parent_cs, iso_config, protected)
-        _check_authorized_path(target_real, parent_cs, iso_config, protected)
+        # Authorize BOTH parent (as directory) and target path against allowed_project_roots and ProtectedPaths.
+        _check_authorized_path(parent_real, parent_cs, iso_config, protected, is_dir=True)
+        _check_authorized_path(target_real, parent_cs, iso_config, protected, is_dir=False)
 
         project_root = config.find_git_project_root(parent_real, canonicalized=True)
         # Ensure project_root itself is opened strictly so (root_dev, root_ino) is verified.
@@ -696,6 +729,7 @@ def execute_read_file_slice(
         file_sha256 = hasher.hexdigest()
 
         # Compute exact total logical lines.
+        ended_with_newline = False
         if total_bytes == 0:
             total_lines = 0
         else:
@@ -703,7 +737,8 @@ def execute_read_file_slice(
             # Otherwise total_lines = cur_line.
             os.lseek(tgt_fd, total_bytes - 1, os.SEEK_SET)
             last_byte = os.read(tgt_fd, 1)
-            total_lines = (cur_line - 1) if last_byte == b"\n" else cur_line
+            ended_with_newline = last_byte == b"\n"
+            total_lines = (cur_line - 1) if ended_with_newline else cur_line
 
         # Cursor error priority: (2) sha256 mismatch -> file_changed BEFORE (3) offset/boundary/line mismatch.
         if cursor_parsed is not None:
@@ -713,9 +748,9 @@ def execute_read_file_slice(
             if cursor_offset > total_bytes:
                 raise FileOpError("invalid_cursor", f"Cursor offset {cursor_offset} exceeds file_size {total_bytes}.")
             if cursor_offset == total_bytes:
-                # At exact EOF: valid only if line matches expected EOF line.
-                eof_line = total_lines + 1 if total_bytes > 0 else 1
-                if cursor_line_expected not in (eof_line, max(1, total_lines)):
+                # At exact EOF: require unique exact EOF line.
+                eof_line = (total_lines + 1) if ended_with_newline else max(1, total_lines)
+                if cursor_line_expected != eof_line:
                     raise FileOpError("invalid_cursor", "Cursor line does not match EOF position.")
                 cursor_line_at_offset = cursor_line_expected
                 slice_started = True
@@ -974,7 +1009,7 @@ def _safe_unlink_tmp(
     max_file_bytes: int,
 ) -> str:
     """Strictly verify temporary file identity before unlinking. Returns cleanup_status."""
-    if not TMP_NAME_RE.match(tmp_name):
+    if not TMP_NAME_RE.fullmatch(tmp_name):
         return "skipped_unverified"
     if tmp_dev is None or tmp_ino is None or tmp_ctime_ns is None:
         return "skipped_unverified"
@@ -1158,19 +1193,41 @@ def execute_patch_file_atomic(
             ok=False,
             applied=False,
         )
-        db.complete_file_task(
-            task_id,
-            status=st,
-            file_state=fs,
-            exit_code=ec,
-            failure_class=fc,
-            summary=detail,
-            result_dict=res,
-            cleanup_status="pending",
-            effective_write_policy="workspace",
-            bus_dir=bus_dir,
-            busy_timeout_ms=busy_timeout_ms,
-        )
+        try:
+            persisted = db.complete_file_task(
+                task_id,
+                status=st,
+                file_state=fs,
+                exit_code=ec,
+                failure_class=fc,
+                summary=detail,
+                result_dict=res,
+                cleanup_status="pending",
+                effective_write_policy="workspace",
+                bus_dir=bus_dir,
+                busy_timeout_ms=busy_timeout_ms,
+            )
+        except Exception as exc:
+            logger.warning("Two-step abort step-1 DB persist failed for %s; keeping tmp for retry/recovery: %s", task_id, exc)
+            raise TwoStepAbortPersistError(
+                task_status=st,
+                file_state=fs,
+                exit_code=ec,
+                failure_class=fc,
+                summary=detail,
+                result_dict=res,
+                cleanup_status="pending",
+            ) from exc
+        if not persisted:
+            raise TwoStepAbortPersistError(
+                task_status=st,
+                file_state=fs,
+                exit_code=ec,
+                failure_class=fc,
+                summary=detail,
+                result_dict=res,
+                cleanup_status="pending",
+            )
         if "after_pending_before_unlink" in hooks:
             hooks["after_pending_before_unlink"]()
         c_status = _safe_unlink_tmp(
@@ -1183,8 +1240,11 @@ def execute_patch_file_atomic(
             expected_new_sha256=new_sha256,
             max_file_bytes=max_file_bytes,
         )
-        db.update_file_task_cleanup_status(task_id, c_status, bus_dir=bus_dir, busy_timeout_ms=busy_timeout_ms)
-        res["cleanup_status"] = c_status
+        try:
+            db.update_file_task_cleanup_status(task_id, c_status, bus_dir=bus_dir, busy_timeout_ms=busy_timeout_ms)
+            res["cleanup_status"] = c_status
+        except Exception as exc:
+            logger.warning("Failed updating cleanup_status=%s for %s after unlink: %s", c_status, task_id, exc)
         return st, fs, ec, fc, res, True
 
     try:
@@ -1216,6 +1276,9 @@ def execute_patch_file_atomic(
             )
         target_dev = tgt_st.st_dev
         target_ino = tgt_st.st_ino
+        target_mode = tgt_st.st_mode
+        target_uid = tgt_st.st_uid
+        target_nlink = tgt_st.st_nlink
         final_mode = tgt_st.st_mode & 0o777
 
         orig_buf = bytearray()
@@ -1391,6 +1454,7 @@ def execute_patch_file_atomic(
         os.fsync(tmp_fd)
 
         tmp_st_final = os.fstat(tmp_fd)
+        tmp_fp_prepared = _stat_fingerprint(tmp_st_final)
         tmp_ctime_ns = tmp_st_final.st_ctime_ns
         tmp_size = tmp_st_final.st_size
         db.update_file_task_preparing(
@@ -1442,18 +1506,24 @@ def execute_patch_file_atomic(
             hooks["before_committing_rehash"](parent_real, basename, tmp_name)
 
         tmp_fp_before = _stat_fingerprint(os.fstat(tmp_fd))
-        if (tmp_fp_before[0], tmp_fp_before[1]) != (tmp_dev, tmp_ino):
-            return _two_step_abort("tmp_identity_mismatch", "Temporary file identity changed before re-hash.")
+        if tmp_fp_before != tmp_fp_prepared:
+            return _two_step_abort("tmp_identity_mismatch", "Temporary file metadata changed between prepare and commit.")
         tmp_rehash, _ = _rehash_fd(tmp_fd, max_file_bytes)
         if tmp_rehash != new_sha256:
             return _two_step_abort("tmp_identity_mismatch", "Temporary file content hash mismatch before replace.")
         tmp_fp_after = _stat_fingerprint(os.fstat(tmp_fd))
-        if tmp_fp_after != tmp_fp_before:
+        if tmp_fp_after != tmp_fp_prepared:
             return _two_step_abort("tmp_identity_mismatch", "Temporary file metadata changed during re-hash.")
 
         tgt_fd2, tgt_st2_before = _open_target_file_strict(parent_fd, basename, parent_real, parent_cs, for_patch=True)
-        if (tgt_st2_before.st_dev, tgt_st2_before.st_ino) != (target_dev, target_ino):
-            return _two_step_abort("file_changed", "Target file inode changed before commit.")
+        if (
+            tgt_st2_before.st_dev,
+            tgt_st2_before.st_ino,
+            tgt_st2_before.st_mode,
+            tgt_st2_before.st_uid,
+            tgt_st2_before.st_nlink,
+        ) != (target_dev, target_ino, target_mode, target_uid, target_nlink):
+            return _two_step_abort("file_changed", "Target file identity or metadata changed before commit.")
         tgt_fp_before = _stat_fingerprint(tgt_st2_before)
         tgt_rehash, _ = _rehash_fd(tgt_fd2, max_file_bytes)
         if tgt_rehash != old_sha256:
@@ -1513,6 +1583,8 @@ def execute_patch_file_atomic(
 
         return "done", "applied", 0, "ok", prepared_res, False
 
+    except TwoStepAbortPersistError:
+        raise
     except FileOpError as exc:
         if replaced:
             dur_res = db.build_default_file_result(
@@ -1608,8 +1680,8 @@ def _open_recovery_parent_fd(
         parent_cs = config.is_fd_case_sensitive(walk_fd)
         # Re-verify current Worker authorization (tightened allowed_roots forbids unauthorized cleanup).
         try:
-            _check_authorized_path(parent_real, parent_cs, iso_config, protected)
-            _check_authorized_path(parent_real / basename, parent_cs, iso_config, protected)
+            _check_authorized_path(parent_real, parent_cs, iso_config, protected, is_dir=True)
+            _check_authorized_path(parent_real / basename, parent_cs, iso_config, protected, is_dir=False)
         except FileOpError:
             os.close(walk_fd)
             return None
@@ -1630,6 +1702,13 @@ def recover_file_tasks(
 ) -> dict[str, int]:
     """Startup crash recovery exclusively for `runner='file'` tasks (§4.3.5)."""
     stats = {"reverted_ready": 0, "cleaned_pending": 0, "recovered_inflight": 0, "recovered_committing": 0}
+
+    # Check whether current Worker policy permits file mutations (tmp unlink requires patch write authorization).
+    try:
+        isolation.resolve_file_execution_policy("patch", False, iso_config, protected)
+        patch_cleanup_authorized = True
+    except isolation.IsolationError:
+        patch_cleanup_authorized = False
 
     # 1. Revert stale `ready` tasks back to `queued` so authorization is re-evaluated.
     stats["reverted_ready"] = db.revert_ready_file_tasks_to_queued(bus_dir=bus_dir)
@@ -1654,6 +1733,10 @@ def recover_file_tasks(
             tmp_name = row.get("tmp_name")
             if not tmp_name:
                 db.update_file_task_cleanup_status(task_id, "none", bus_dir=bus_dir)
+                stats["cleaned_pending"] += 1
+                continue
+            if not patch_cleanup_authorized:
+                db.update_file_task_cleanup_status(task_id, "skipped_unverified", bus_dir=bus_dir)
                 stats["cleaned_pending"] += 1
                 continue
             opened = _open_recovery_parent_fd(row, iso_config, protected)
@@ -1706,25 +1789,28 @@ def recover_file_tasks(
                 bus_dir=bus_dir,
             )
             if has_tmp:
-                opened = _open_recovery_parent_fd(row, iso_config, protected)
-                if opened is None:
+                if not patch_cleanup_authorized:
                     db.update_file_task_cleanup_status(task_id, "skipped_unverified", bus_dir=bus_dir)
                 else:
-                    p_fd, _p_real, _base, _p_cs = opened
-                    try:
-                        new_cs = _safe_unlink_tmp(
-                            p_fd,
-                            str(row["tmp_name"]),
-                            tmp_dev=row.get("tmp_dev"),
-                            tmp_ino=row.get("tmp_ino"),
-                            tmp_ctime_ns=row.get("tmp_ctime_ns"),
-                            tmp_size=row.get("tmp_size"),
-                            expected_new_sha256=row.get("new_sha256"),
-                            max_file_bytes=max_file_bytes,
-                        )
-                    finally:
-                        os.close(p_fd)
-                    db.update_file_task_cleanup_status(task_id, new_cs, bus_dir=bus_dir)
+                    opened = _open_recovery_parent_fd(row, iso_config, protected)
+                    if opened is None:
+                        db.update_file_task_cleanup_status(task_id, "skipped_unverified", bus_dir=bus_dir)
+                    else:
+                        p_fd, _p_real, _base, _p_cs = opened
+                        try:
+                            new_cs = _safe_unlink_tmp(
+                                p_fd,
+                                str(row["tmp_name"]),
+                                tmp_dev=row.get("tmp_dev"),
+                                tmp_ino=row.get("tmp_ino"),
+                                tmp_ctime_ns=row.get("tmp_ctime_ns"),
+                                tmp_size=row.get("tmp_size"),
+                                expected_new_sha256=row.get("new_sha256"),
+                                max_file_bytes=max_file_bytes,
+                            )
+                        finally:
+                            os.close(p_fd)
+                        db.update_file_task_cleanup_status(task_id, new_cs, bus_dir=bus_dir)
             stats["recovered_inflight"] += 1
             continue
 
@@ -1854,7 +1940,7 @@ def recover_file_tasks(
                 ):
                     # Verify tmp exists and matches full strict credentials before committing crash_recovery.
                     tmp_verified = False
-                    if TMP_NAME_RE.match(str(tmp_name)) and row.get("tmp_ctime_ns") is not None:
+                    if TMP_NAME_RE.fullmatch(str(tmp_name)) and row.get("tmp_ctime_ns") is not None:
                         tflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
                         tfd: int | None = None
                         try:
@@ -1879,12 +1965,13 @@ def recover_file_tasks(
 
                     if tmp_verified:
                         detail = "[crash_recovery] Worker crashed during committing before replace; target unchanged."
+                        init_cs = "pending" if patch_cleanup_authorized else "skipped_unverified"
                         res_un = db.build_default_file_result(
                             op="patch",
                             path=target_path,
                             dry_run=False,
                             file_state="failed",
-                            cleanup_status="pending",
+                            cleanup_status=init_cs,
                             error_detail=detail,
                             ok=False,
                             applied=False,
@@ -1897,20 +1984,21 @@ def recover_file_tasks(
                             failure_class="crash_recovery",
                             summary=detail,
                             result_dict=res_un,
-                            cleanup_status="pending",
+                            cleanup_status=init_cs,
                             bus_dir=bus_dir,
                         )
-                        c_st = _safe_unlink_tmp(
-                            p_fd,
-                            str(tmp_name),
-                            tmp_dev=int(tmp_dev),
-                            tmp_ino=int(tmp_ino),
-                            tmp_ctime_ns=int(row["tmp_ctime_ns"]),
-                            tmp_size=int(tmp_size),
-                            expected_new_sha256=str(new_sha),
-                            max_file_bytes=max_file_bytes,
-                        )
-                        db.update_file_task_cleanup_status(task_id, c_st, bus_dir=bus_dir)
+                        if patch_cleanup_authorized:
+                            c_st = _safe_unlink_tmp(
+                                p_fd,
+                                str(tmp_name),
+                                tmp_dev=int(tmp_dev),
+                                tmp_ino=int(tmp_ino),
+                                tmp_ctime_ns=int(row["tmp_ctime_ns"]),
+                                tmp_size=int(tmp_size),
+                                expected_new_sha256=str(new_sha),
+                                max_file_bytes=max_file_bytes,
+                            )
+                            db.update_file_task_cleanup_status(task_id, c_st, bus_dir=bus_dir)
                         continue
 
                 # Case C: Anything else -> outcome_unknown.

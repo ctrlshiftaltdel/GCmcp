@@ -503,6 +503,7 @@ def _run_git_probe(
         return None
     cmd = [git_bin, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
     git_env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GCMCP_WORKER_CHILD": "1"}
+    git_env.pop("GCMCP_MAINT_LOCK_FD", None)
     if policy.effective_write_policy in ("readonly", "workspace"):
         if task_tmp_dir is None:
             return None
@@ -743,11 +744,16 @@ class GCmcpWorker:
         self._last_prune_mono = 0.0
         self._last_file_sweep_mono = 0.0
 
-    def _current_busy_timeout_ms(self) -> int:
+    def _shutdown_remaining_ms(self) -> int | None:
         if not self._shutdown.is_set() or self._shutdown_deadline is None:
+            return None
+        return int((self._shutdown_deadline - time.monotonic()) * 1000.0)
+
+    def _current_busy_timeout_ms(self) -> int:
+        rem_ms = self._shutdown_remaining_ms()
+        if rem_ms is None:
             return MAIN_LOOP_BUSY_TIMEOUT_MS
-        rem_ms = int(max(50.0, (self._shutdown_deadline - time.monotonic()) * 1000.0))
-        return min(500, rem_ms)
+        return max(1, min(500, rem_ms))
 
     def _active_task_count(self) -> int:
         with self._lock:
@@ -919,6 +925,13 @@ class GCmcpWorker:
         active_payload = payload
         tid = str(active_payload["task_id"])
         for attempt in range(len(delays) + 1):
+            rem_ms = self._shutdown_remaining_ms()
+            if rem_ms is not None and rem_ms <= 0:
+                with self._lock:
+                    if tid not in self._retry_inflight_ids:
+                        self._retry_inflight_ids.add(tid)
+                        self._terminal_retry_queue.append(active_payload)
+                return False
             try:
                 return db.complete_task(
                     bus_dir=self.config.bus_dir,
@@ -932,6 +945,13 @@ class GCmcpWorker:
                     exc,
                 )
                 active_payload = self._build_session_binding_fallback_payload(active_payload, exc)
+                fb_rem = self._shutdown_remaining_ms()
+                if fb_rem is not None and fb_rem <= 0:
+                    with self._lock:
+                        if tid not in self._retry_inflight_ids:
+                            self._retry_inflight_ids.add(tid)
+                            self._terminal_retry_queue.append(active_payload)
+                    return False
                 try:
                     return db.complete_task(
                         bus_dir=self.config.bus_dir,
@@ -946,10 +966,11 @@ class GCmcpWorker:
                             self._terminal_retry_queue.append(active_payload)
                     return False
             except Exception as exc:
-                if attempt < len(delays) and not (
-                    self._shutdown_deadline is not None and time.monotonic() >= self._shutdown_deadline
-                ):
-                    time.sleep(delays[attempt])
+                rem_ms = self._shutdown_remaining_ms()
+                if attempt < len(delays) and (rem_ms is None or rem_ms > 0):
+                    sleep_s = delays[attempt] if rem_ms is None else min(delays[attempt], rem_ms / 1000.0)
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
                 else:
                     logger.error("Exhausted retries committing terminal state for %s; queueing retry: %s", tid, exc)
                     with self._lock:
@@ -963,6 +984,13 @@ class GCmcpWorker:
         delays = (0.05, 0.1, 0.2, 0.4)
         tid = str(payload["task_id"])
         for attempt in range(len(delays) + 1):
+            rem_ms = self._shutdown_remaining_ms()
+            if rem_ms is not None and rem_ms <= 0:
+                with self._lock:
+                    if tid not in self._retry_inflight_ids:
+                        self._retry_inflight_ids.add(tid)
+                        self._file_terminal_retry_queue.append(payload)
+                return False
             try:
                 return db.complete_file_task(
                     bus_dir=self.config.bus_dir,
@@ -970,10 +998,11 @@ class GCmcpWorker:
                     **payload,
                 )
             except Exception as exc:
-                if attempt < len(delays) and not (
-                    self._shutdown_deadline is not None and time.monotonic() >= self._shutdown_deadline
-                ):
-                    time.sleep(delays[attempt])
+                rem_ms = self._shutdown_remaining_ms()
+                if attempt < len(delays) and (rem_ms is None or rem_ms > 0):
+                    sleep_s = delays[attempt] if rem_ms is None else min(delays[attempt], rem_ms / 1000.0)
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
                 else:
                     logger.error("Exhausted retries committing file terminal state for %s; queueing retry: %s", tid, exc)
                     with self._lock:
@@ -993,6 +1022,10 @@ class GCmcpWorker:
         still_std: list[dict[str, Any]] = []
         done_ids: set[str] = set()
         for item in pending_std:
+            rem_ms = self._shutdown_remaining_ms()
+            if rem_ms is not None and rem_ms <= 0:
+                still_std.append(item)
+                continue
             tid = str(item["task_id"])
             try:
                 db.complete_task(
@@ -1003,6 +1036,10 @@ class GCmcpWorker:
                 done_ids.add(tid)
             except (db.SessionBindingConflictError, db.SessionBindingVerificationError) as exc:
                 fallback = self._build_session_binding_fallback_payload(item, exc)
+                fb_rem = self._shutdown_remaining_ms()
+                if fb_rem is not None and fb_rem <= 0:
+                    still_std.append(fallback)
+                    continue
                 try:
                     db.complete_task(
                         bus_dir=self.config.bus_dir,
@@ -1017,6 +1054,10 @@ class GCmcpWorker:
 
         still_file: list[dict[str, Any]] = []
         for item in pending_file:
+            rem_ms = self._shutdown_remaining_ms()
+            if rem_ms is not None and rem_ms <= 0:
+                still_file.append(item)
+                continue
             tid = str(item["task_id"])
             try:
                 db.complete_file_task(
@@ -1166,6 +1207,8 @@ class GCmcpWorker:
         failure_class = "runtime_error"
         res_dict: dict[str, Any] = {}
         eff_wp: str | None = None
+        pending_cleanup_status: str | None = None
+        override_summary: str | None = None
 
         try:
             ft_row = db.get_file_task_row(
@@ -1293,6 +1336,15 @@ class GCmcpWorker:
                         busy_timeout_ms=self._current_busy_timeout_ms(),
                     )
                 )
+        except file_ops.TwoStepAbortPersistError as exc:
+            status = exc.task_status
+            fstate = exc.file_state
+            exit_code = exc.exit_code
+            failure_class = exc.failure_class
+            res_dict = exc.result_dict
+            override_summary = exc.summary
+            pending_cleanup_status = exc.cleanup_status
+            already_finalized = False
         except Exception as exc:
             failure_class = "runtime_error"
             res_dict = db.build_default_file_result(
@@ -1306,19 +1358,20 @@ class GCmcpWorker:
             )
         finally:
             if not already_finalized:
-                summary_text = res_dict.get("error_detail") or f"{res_dict.get('op', 'file')}:{fstate}"
-                self._commit_file_terminal_with_retry(
-                    {
-                        "task_id": task_id,
-                        "status": status,
-                        "file_state": fstate,
-                        "exit_code": exit_code,
-                        "failure_class": failure_class,
-                        "summary": str(summary_text)[:4000],
-                        "result_dict": res_dict,
-                        "effective_write_policy": eff_wp,
-                    }
-                )
+                summary_text = override_summary or res_dict.get("error_detail") or f"{res_dict.get('op', 'file')}:{fstate}"
+                retry_payload: dict[str, Any] = {
+                    "task_id": task_id,
+                    "status": status,
+                    "file_state": fstate,
+                    "exit_code": exit_code,
+                    "failure_class": failure_class,
+                    "summary": str(summary_text)[:4000],
+                    "result_dict": res_dict,
+                    "effective_write_policy": eff_wp,
+                }
+                if pending_cleanup_status is not None:
+                    retry_payload["cleanup_status"] = pending_cleanup_status
+                self._commit_file_terminal_with_retry(retry_payload)
             lease.release_once()
             with self._lock:
                 self._active_cancel_events.pop(task_id, None)
@@ -2455,17 +2508,26 @@ class GCmcpWorker:
             if presolve_executor is not None:
                 presolve_executor.shutdown(wait=False, cancel_futures=True)
 
-            if not force_exit_needed or time.monotonic() < self._shutdown_deadline:
+            if time.monotonic() < self._shutdown_deadline:
                 self._flush_terminal_retry_queue()
+            if time.monotonic() >= self._shutdown_deadline:
+                force_exit_needed = True
 
             self._probe_wakeup.set()
             if not force_exit_needed:
                 if hb_thread is not None:
-                    hb_thread.join(timeout=0.2)
+                    rem_s = max(0.0, self._shutdown_deadline - time.monotonic())
+                    if rem_s > 0:
+                        hb_thread.join(timeout=min(0.2, rem_s))
                 if probe_thread is not None:
-                    probe_thread.join(timeout=0.05)
-                logger.info("GCmcp Worker stopped cleanly.")
-            elif self._allow_force_os_exit:
+                    rem_s = max(0.0, self._shutdown_deadline - time.monotonic())
+                    if rem_s > 0:
+                        probe_thread.join(timeout=min(0.05, rem_s))
+                if time.monotonic() >= self._shutdown_deadline:
+                    force_exit_needed = True
+                else:
+                    logger.info("GCmcp Worker stopped cleanly.")
+            if force_exit_needed and self._allow_force_os_exit:
                 # Preserve worker.lock and .gcmcp-maintenance.lock until kernel terminates process!
                 os._exit(0)
         finally:

@@ -28,6 +28,7 @@ from gcmcp.runners.base import (
     SymlinkOp,
     TaskSpec,
     TerminalState,
+    build_sanitized_child_env,
 )
 
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "total_tokens")
@@ -763,7 +764,7 @@ class CodexRunner:
             )
 
         tmp_str = str(task_tmp_dir)
-        child_env: dict[str, str] = {
+        overrides: dict[str, str] = {
             "TMPDIR": tmp_str,
             "TEMP": tmp_str,
             "TMP": tmp_str,
@@ -771,7 +772,8 @@ class CodexRunner:
             "CODEX_HOME": str(bucket),
         }
         if policy.effective_write_policy == "readonly":
-            child_env["GIT_OPTIONAL_LOCKS"] = "0"
+            overrides["GIT_OPTIONAL_LOCKS"] = "0"
+        child_env = build_sanitized_child_env(env, overrides)
 
         return RunnerPreparationPlan(
             prep_mkdir_dirs=(root, bucket),
@@ -844,31 +846,38 @@ class CodexRunner:
                             f"Codex source credential target drifted between plan and prepare: {src}"
                         )
                     dst = sym.link_path
-                    if dst.is_dir() and not dst.is_symlink():
-                        raise isolation.IsolationError(
-                            f"Refusing unexpected directory at Codex bucket entry: {dst}"
-                        )
-                    if dst.is_symlink():
+                    try:
+                        dst_st = os.lstat(str(dst))
+                    except FileNotFoundError:
+                        dst_st = None
+                    if dst_st is not None:
+                        if not stat.S_ISLNK(dst_st.st_mode):
+                            raise isolation.IsolationError(
+                                f"Refusing to overwrite non-symlink entry in Codex bucket: {dst}"
+                            )
                         if os.readlink(dst) != str(src_real):
                             dst.unlink()
                             dst.symlink_to(src_real)
-                    elif dst.exists():
-                        dst.unlink()
-                        dst.symlink_to(src_real)
                     else:
                         dst.symlink_to(src_real)
 
-                # In-lock re-verification before unlinking stale entries: never delete a valid link
-                # if source has since appeared concurrently.
+                # In-lock re-verification before unlinking stale entries: fail-closed if source
+                # reappeared between plan and prepare, and NEVER unlink a non-symlink file.
                 for stale in plan.prep_stale_unlink_entries:
                     src = source_dir / stale.name
-                    if src.exists() and not src.is_symlink() and src.is_file():
-                        continue
-                    if stale.is_dir() and not stale.is_symlink():
+                    if src.exists() or src.is_symlink():
                         raise isolation.IsolationError(
-                            f"Refusing unexpected directory at missing Codex entry: {stale}"
+                            f"Codex source credential appeared between plan and prepare (replan required): {src}"
                         )
-                    if stale.is_symlink() or stale.exists():
+                    try:
+                        stale_st = os.lstat(str(stale))
+                    except FileNotFoundError:
+                        stale_st = None
+                    if stale_st is not None:
+                        if not stat.S_ISLNK(stale_st.st_mode):
+                            raise isolation.IsolationError(
+                                f"Refusing to unlink non-symlink entry at missing Codex credential: {stale}"
+                            )
                         stale.unlink()
             finally:
                 try:

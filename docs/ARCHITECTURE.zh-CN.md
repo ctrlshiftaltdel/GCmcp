@@ -91,7 +91,7 @@
   - **明确禁写**：`~/.gemini/antigravity-cli/settings.json`、`bin/`、`builtin/`、`plugin_cli_shims/`、`daemon/`、`updater/`、`history.jsonl`、`installation_id`、`jetski_state.pbtxt`。
 - **Phase 2 `codex-cli 0.180.0` 分桶隔离（已实现）**：通过 `CODEX_HOME` 指向按 `(policy_domain, project_root_hash)` 分桶的独立状态目录（默认 `~/.cache/gcmcp/codex-home/<policy_domain>/<project_hash>`，其中 `project_hash` 为规范化项目路径比较键的 SHA-256 前 16 位十六进制字符），**绝不放行整个 `~/.codex/`**；在受限策略（`readonly` / `workspace`）下以 SBPL `deny_literals` 始终锁定桶内 `auth.json` 与 `config.toml` 只读（且当源目录 `~/.codex` 存在且非符号链接时同步锁定源目录对应文件；`host` 策略仍使用独立分桶，但不启用外层 SBPL）。
 - **跨项目 / 跨权限域续聊防护**：`session_bindings` 以 `session_id` 为主键，强绑定 `(runner, project_root, policy_domain)`（`readonly` / `workspace` 共享 `restricted` 域，`host` 为独立 `host` 域）；允许对无歧义历史任务记录回填绑定，未知或冲突绑定默认拒绝续聊（fail-closed）。
-- **5 段 SBPL 编译器与 `ProtectedPaths` 执行闭包（Phase 3）**：SBPL 编译按 5 段确定性顺序输出（基础只读/deny → 全局保护拒绝 → 授权写路径 → `SandboxWriteSpec` 最小状态白名单 → `deny_literals` + 最终双重断言保护闭包），硬拒绝 `project_root` 与 `bus_dir` / 安装目录 / `~/.local/bin/gcmcp*` / Runner 二进制及敏感路径重叠；所有子进程统一经 `gate_r`/`gate_w` + `os.execvp` 启动并注入 `GCMCP_WORKER_CHILD=1`。
+- **5 段 SBPL 编译器与 `ProtectedPaths` 执行闭包（Phase 3）**：SBPL 编译严格按 5 段确定性顺序输出：Stage 1 基础默认拒绝与设备节点放行 → Stage 2 `project_root` 工作区写放行（仅 `workspace` 策略） → Stage 3 `bus_and_runner_roots` 拒绝（位于 `project_root` 之后） → Stage 4 任务级最小写例外（`task_tmp`、`SandboxWriteSpec`、必要缓存，附双重断言） → Stage 5 Layer 3 控制面与凭据无条件终极拒绝（无 `project_root` 豁免）。`project_root` 与 `bus_and_runner_roots` 或 Runner 二进制重叠时硬拒绝；安装仓本身允许作为 `project_root`，但其中控制面路径（`src/`、`scripts/`、`.venv/`、`.gcmcp-*`、`~/.local/bin/gcmcp*` 等）由 Stage 5 强制只读；所有子进程统一经 `gate_r`/`gate_w` + `os.execvp` 启动并注入 `GCMCP_WORKER_CHILD=1`。
 
 #### 3.1.3 沙盒已知限制与排错（SSH `ControlMaster`）
 - **冲突原因**：在 `readonly` / `workspace` 写隔离下，Seatbelt 严守安全边界，**绝不放宽** `~/.ssh/`（含私钥与配置）及共享 `/tmp/` 的写入与 Unix socket 绑定权限。若宿主机 `~/.ssh/config` 启用了 `ControlMaster auto` 且 `ControlPath` 指向 `~/.ssh/` 或 `/tmp/`，`ssh`（常见 exit 255）或 `git` over SSH（常见 exit 128）会因 `unix_listener: cannot bind ... Operation not permitted` 失败。此外，OpenSSH `ControlPath` 不展开裸 `$TMPDIR`（现代版本需 `${TMPDIR}` 语法），且 `ControlPersist` 常驻后台 mux 进程与单任务进程组回收模型冲突。
@@ -241,13 +241,13 @@ class RunnerAdapter(Protocol):
 5. **`cancel_task`**：取消 `pending` 或 `running` 任务（运行中任务经 `wake` + `cancel_event` 快速终止；`committing` 阶段的原子替换补丁拒绝取消）。
 6. **`get_capabilities`**：查询 Worker 心跳存活、`wake_mode`、隔离策略、`file_tools` 就绪状态、`install_instance_id` 及全部已注册 Runner 的可用性、版本与模型列表。
 7. **`read_file_slice`**：受控大文件分页切片读，支持 `path`、`start_line`、`max_lines`、`max_bytes`、`cursor`、`timeout_seconds`、`wait_seconds`、`client_request_id`，返回严格 UTF-8 切片、分页游标与整文件 SHA-256。
-8. **`patch_file_atomic`**：受控原子替换补丁，要求 `expected_sha256` 乐观锁与严格结构化 `edits`（`old_text`/`new_text`/`expected_count`），支持 `dry_run` diff 预览、`timeout_seconds`、`wait_seconds`、`client_request_id`。
+8. **`patch_file_atomic`**：受控原子替换补丁，要求 `expected_sha256` 乐观锁与严格结构化 `edits`（`old_text`/`new_text`/`expected_occurrences`），支持 `dry_run` diff 预览、`timeout_seconds`、`wait_seconds`、`client_request_id`。
 
 ### 3.6 受控文件引擎与离线维护体系（Phase 3）
 
 - **零 I/O 事务与后台 Presolve**：`read_file_slice` / `patch_file_atomic` 入队时写入 `tasks` + `file_tasks`（`file_state='queued'`、`mutex_key=NULL`）并做 `request_digest` 严格幂等校验；Worker 单实例 `presolve_executor` 在事务外完成 A5 逐级 `O_NOFOLLOW` 打开、白名单根目录校验与 `mutex_key` 冻结后双表 CAS 推进至 `ready`，未冻结的写任务在 `claim_next_task()` 中触发保守 FIFO 水位屏障。
 - **原子替换与崩溃恢复**：`patch_file_atomic` 逐级验证目录与普通文件、拒绝 BSD `UF_IMMUTABLE`/`SF_IMMUTABLE` 标志、写入同目录临时文件并持久化 8 元组指纹后通过双表 CAS 进入 `committing`（`_entering_committing` 仲裁表保障停机/提交无竞态），随后 `os.replace` + `fsync` 目录并执行两步清理。Worker 启动时由 `recover_file_tasks()` 独立恢复 `reading`/`dry_running`/`preparing`/`committing` 残留任务并校验 8 元组后清理或标记 `skipped_unverified` / `outcome_unknown`。
-- **离线维护启动器（`launcher.py` + `maintenance_gate.py`）**：`install.sh` 写入 `.gcmcp-install-id`、2 行 POSIX 启动器与 `~/.local/bin/gcmcp*` 软链；升级/重启经 `maintenance_gate.py` 持有维护锁、下发结构化 `maintenance_drain` 并由启动器传递锁 FD（子进程入口调用 `adopt_maintenance_lock_fd()` 设 `FD_CLOEXEC`），严禁在 `GCMCP_WORKER_CHILD=1` 环境内自举维护。
+- **离线维护启动器（`launcher.py` + `maintenance_gate.py`）**：`install.sh` 写入 `.gcmcp-install-id`、2 行 POSIX 启动器与 `~/.local/bin/gcmcp*` 软链；升级/重启经 `maintenance_gate.py` 持有维护锁、下发结构化 `maintenance_drain` 并由启动器传递锁 FD（子进程入口调用 `adopt_maintenance_lock_fd()` 设 `FD_CLOEXEC`），严禁在 `GCMCP_WORKER_CHILD=1` 环境内自举维护。版本变更与 `uv sync` 前需先关闭/断开驻留 MCP 客户端，区分全新安装（`./install.sh`）、Phase 2→3 首次切换（外部终端 `./install.sh`）、日常升级（`gcmcp update`）与故障恢复重启（`gcmcp restart`）。
 
 ---
 
