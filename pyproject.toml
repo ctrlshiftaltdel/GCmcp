@@ -1,6 +1,6 @@
 [project]
 name = "gcmcp"
-version = "0.1.0"
+version = "1.0.0"
 description = "General-purpose local MCP task bus & multi-agent host runner for Gemini Desktop App (macOS)"
 readme = "README.zh-CN.md"
 license = { text = "MIT" }
