@@ -204,7 +204,7 @@ def build_release_bundle(
                 raise RuntimeError("uv export did not emit --hash=sha256: entries in requirements.txt")
 
         # 3. Assemble whitelist-only payload map: rel_path -> (bytes, mode)
-        wheel_name = built_wheel.name if wheel_path is None else f"gcmcp-{version}-py3-none-any.whl"
+        wheel_name = built_wheel.name
         wheel_bytes = built_wheel.read_bytes()
 
         payload: dict[str, tuple[bytes, int]] = {
@@ -230,6 +230,7 @@ def build_release_bundle(
             "tag": eff_tag,
             "git_sha": git_sha,
             "requires_python": requires_python,
+            "wheel": f"wheels/{wheel_name}",
             "files": files_manifest,
         }
         manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")

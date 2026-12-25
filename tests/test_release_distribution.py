@@ -1084,3 +1084,170 @@ def test_round1_security_regressions_p0_and_p1(
     )
     assert r_pipe.returncode != 0
     assert "local git clone of GCmcp" in r_pipe.stderr
+
+
+def test_round3_blind_review_regressions(
+    tmp_path: Path, built_bundle_v1: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite for Round 3 blind-review P1/P2 findings."""
+    from gcmcp import cli
+
+    gate = _load_module(MAINT_GATE_SCRIPT, "maint_gate_r3_regressions")
+
+    # P1-1: Phase 2 legacy plists (<repo>/.venv/bin/gcmcp-worker and ~/.local/bin/gcmcp-worker)
+    bus_dir = tmp_path / "r3_bus"
+    bus_dir.mkdir()
+    plist_venv = tmp_path / "legacy_venv.plist"
+    plist_venv.write_text(
+        f"<plist><dict>"
+        f"<key>ProgramArguments</key><array><string>{tmp_path}/repo/.venv/bin/gcmcp-worker</string></array>"
+        f"<key>EnvironmentVariables</key><dict><key>GCMCP_BUS_DIR</key><string>{bus_dir}</string></dict>"
+        f"</dict></plist>",
+        encoding="utf-8",
+    )
+    ok_v, resolved_v, err_v = gate._verify_plist_bus_match(plist_venv, bus_dir)
+    assert ok_v is True and err_v == ""
+    assert resolved_v is not None and resolved_v.resolve() == bus_dir.resolve()
+
+    plist_local = tmp_path / "legacy_local.plist"
+    plist_local.write_text(
+        f"<plist><dict>"
+        f"<key>ProgramArguments</key><array><string>{Path.home()}/.local/bin/gcmcp-worker</string></array>"
+        f"<key>EnvironmentVariables</key><dict><key>GCMCP_BUS_DIR</key><string>{bus_dir}</string></dict>"
+        f"</dict></plist>",
+        encoding="utf-8",
+    )
+    ok_l, resolved_l, err_l = gate._verify_plist_bus_match(plist_local, bus_dir)
+    assert ok_l is True and err_l == ""
+    assert resolved_l is not None and resolved_l.resolve() == bus_dir.resolve()
+
+    # Phase 2 ~/.local/bin/gcmcp-worker WITHOUT GCMCP_BUS_DIR must fail closed (never infer ~/.local)
+    plist_local_no_env = tmp_path / "legacy_local_no_env.plist"
+    plist_local_no_env.write_text(
+        f"<plist><dict>"
+        f"<key>ProgramArguments</key><array><string>{Path.home()}/.local/bin/gcmcp-worker</string></array>"
+        f"</dict></plist>",
+        encoding="utf-8",
+    )
+    ok_ne, resolved_ne, _ = gate._verify_plist_bus_match(plist_local_no_env, bus_dir)
+    assert ok_ne is False and resolved_ne is None
+
+    # P1-2: _cleanup_empty_orphan_install_root respects active .staging entries
+    orphan_with_stage = tmp_path / "orphan_with_stage"
+    (orphan_with_stage / ".staging" / "stage-1").mkdir(parents=True)
+    gate._cleanup_empty_orphan_install_root(orphan_with_stage)
+    assert orphan_with_stage.is_dir()
+
+    orphan_empty = tmp_path / "orphan_empty"
+    orphan_empty.mkdir()
+    (orphan_empty / gate.MAINT_COORD_LOCK_FILENAME).write_bytes(b"")
+    gate._cleanup_empty_orphan_install_root(orphan_empty)
+    assert not orphan_empty.exists()
+
+    # P1-3: _run_release_install_or_update rejects overly broad / source-repo / overlapping bus_dir
+    install_root = tmp_path / "r3_install_root"
+    install_root.mkdir()
+    plist_dummy = tmp_path / "dummy.plist"
+    src_bus = tmp_path / "src_repo_bus"
+    (src_bus / ".git").mkdir(parents=True)
+    for bad_bus in (Path.home() / "Documents", src_bus, install_root / "sub_bus"):
+        rc_bad = gate._run_release_install_or_update(
+            install_root=install_root,
+            bus_dir=bad_bus,
+            plist_path=plist_dummy,
+            bundle_path=Path(built_bundle_v1["bundle_file"]),
+            checksums_path=Path(built_bundle_v1["checksums_file"]),
+            expected_tag=built_bundle_v1["tag"],
+            repo="ctrlshiftaltdel/GCmcp",
+            switch_install_root=False,
+            no_restart=True,
+            no_launchagent=True,
+            prev_install_root=install_root,
+        )
+        assert rc_bad == 1
+
+    # P2-2: cli._is_outside_root handles RuntimeError fail-closed
+    monkeypatch.setattr(config, "paths_overlap", lambda _a, _b: (_ for _ in ()).throw(RuntimeError("probe err")))
+    assert cli._is_outside_root(Path("/usr/bin/python3"), install_root) is False
+    monkeypatch.undo()
+
+    # P2-3: _is_path_case_sensitive does not block on FIFO
+    fifo_path = tmp_path / "test_fifo"
+    os.mkfifo(str(fifo_path))
+    assert isinstance(gate._is_path_case_sensitive(fifo_path), bool)
+
+    # P2-4a: Pre-release PEP 440 wheel name + bool rejection in manifest
+    orig_bundle = Path(built_bundle_v1["bundle_file"])
+    pre_tag = "v1.1.0-rc.1"
+    pre_whl_rel = "wheels/gcmcp-1.1.0rc1-py3-none-any.whl"
+    pre_tar = tmp_path / f"gcmcp-runtime-{pre_tag}.tar.gz"
+    bool_tar = tmp_path / f"bool-{pre_tag}.tar.gz"
+
+    files_data: dict[str, tuple[bytes, int]] = {}
+    with tarfile.open(str(orig_bundle), "r:gz") as src_tf:
+        for m in src_tf.getmembers():
+            if not m.isfile():
+                continue
+            rel = "/".join(m.name.split("/")[1:])
+            if rel == "RELEASE_MANIFEST.json":
+                continue
+            data = src_tf.extractfile(m).read()
+            if rel.startswith("wheels/"):
+                files_data[pre_whl_rel] = (data, m.mode)
+            else:
+                files_data[rel] = (data, m.mode)
+
+    def _write_custom_bundle(out_tar: Path, manifest_obj: dict[str, Any]) -> Path:
+        top = f"gcmcp-runtime-{pre_tag}"
+        m_bytes = json.dumps(manifest_obj, sort_keys=True).encode("utf-8")
+        with out_tar.open("wb") as raw_fh:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+                with tarfile.open(fileobj=gz_fh, mode="w") as tf:
+                    mi = tarfile.TarInfo(name=f"{top}/RELEASE_MANIFEST.json")
+                    mi.size = len(m_bytes)
+                    mi.mode = 0o644
+                    tf.addfile(mi, io.BytesIO(m_bytes))
+                    for rel, (d, mode) in sorted(files_data.items()):
+                        fi = tarfile.TarInfo(name=f"{top}/{rel}")
+                        fi.size = len(d)
+                        fi.mode = mode
+                        tf.addfile(fi, io.BytesIO(d))
+        sums = out_tar.with_suffix(".sums.txt")
+        sums.write_text(f"{hashlib.sha256(out_tar.read_bytes()).hexdigest()}  {out_tar.name}\n", encoding="utf-8")
+        return sums
+
+    files_meta = {
+        rel: {"sha256": hashlib.sha256(d).hexdigest(), "size": len(d)}
+        for rel, (d, _) in files_data.items()
+    }
+    pre_manifest = {
+        "schema_version": 1,
+        "version": "1.1.0-rc.1",
+        "tag": pre_tag,
+        "wheel": pre_whl_rel,
+        "files": files_meta,
+    }
+    pre_sums = _write_custom_bundle(pre_tar, pre_manifest)
+    _, verified_mf = gate._verify_and_extract_bundle(pre_tar, pre_sums, pre_tag, tmp_path / "ext_pre")
+    assert verified_mf["wheel"] == pre_whl_rel
+
+    bool_manifest = dict(pre_manifest, schema_version=True)
+    bool_sums = _write_custom_bundle(bool_tar, bool_manifest)
+    with pytest.raises(RuntimeError, match="schema_version"):
+        gate._verify_and_extract_bundle(bool_tar, bool_sums, pre_tag, tmp_path / "ext_bool")
+
+    # P2-4b: Case-insensitive repo slug matching in _curl_resolve_latest_tag preserves tag case
+    gh_host = "github" + ".com"
+    canonical_loc = f"https://{gh_host}/ctrlshiftaltdel/GCmcp/releases/tag/v1.1.0-RC.1"
+    monkeypatch.setattr(
+        gate.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            args=["curl"],
+            returncode=0,
+            stdout=f"HTTP/2 302\r\nlocation: {canonical_loc}\r\n\r\n",
+            stderr="",
+        ),
+    )
+    assert gate._curl_resolve_latest_tag("ctrlshiftaltdel/gcmcp") == "v1.1.0-RC.1"
+

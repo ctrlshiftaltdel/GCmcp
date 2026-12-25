@@ -117,7 +117,7 @@ resolve_latest_tag() {
       line = $0
       sub(/\r$/, "", line)
       sub(/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/, "", line)
-      if (index(line, prefix) == 1) {
+      if (index(tolower(line), tolower(prefix)) == 1) {
         rest = substr(line, length(prefix) + 1)
         sub(/[?#].*$/, "", rest)
         if (rest != "" && index(rest, "/") == 0) {
@@ -392,6 +392,7 @@ try:
                 not isinstance(gate_meta, dict)
                 or not isinstance(gate_meta.get("sha256"), str)
                 or not re.match(r"^[0-9a-fA-F]{64}$", gate_meta["sha256"])
+                or isinstance(gate_meta.get("size"), bool)
                 or not isinstance(gate_meta.get("size"), int)
                 or gate_meta["size"] < 0
                 or gate_meta["size"] > MAX_MEMBER_BYTES

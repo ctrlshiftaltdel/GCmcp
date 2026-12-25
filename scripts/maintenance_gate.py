@@ -44,6 +44,7 @@ TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$")
 BUNDLE_FILENAME_TAG_RE = re.compile(r"^gcmcp-runtime-(v[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.]+)?)\.tar\.gz$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+WHEEL_REL_RE = re.compile(r"^wheels/gcmcp-[0-9A-Za-z_.+!-]+-py3-none-any\.whl$")
 _DARWIN_PC_CASE_SENSITIVE = 11
 BUS_MARKERS = ("bus.db", "capabilities.json", "worker.lock", "bin/gcmcp-worker", "bin/gcmcp")
 
@@ -130,10 +131,19 @@ def _is_path_case_sensitive(path: str | Path) -> bool:
     if sys.platform != "darwin":
         return True
     probe = _canonical_path(path)
-    while not probe.exists() and probe.parent != probe:
+    while probe.parent != probe:
+        try:
+            st = os.lstat(str(probe))
+            if stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode):
+                break
+        except OSError:
+            pass
         probe = probe.parent
     try:
-        fd = os.open(str(probe), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(
+            str(probe),
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
     except OSError:
         return False
     try:
@@ -365,7 +375,9 @@ def _extract_plist_bus_dirs(plist_path: Path) -> tuple[bool, Path | None, Path |
     if isinstance(prog_args, list) and prog_args and isinstance(prog_args[0], str) and prog_args[0].strip():
         p0 = Path(os.path.expanduser(prog_args[0].strip()))
         if p0.name == "gcmcp-worker" and p0.parent.name == "bin":
-            prog_bus = p0.parent.parent.resolve()
+            cand_bus = p0.parent.parent.resolve()
+            if cand_bus.name != ".venv" and not _is_overly_broad_install_root(cand_bus):
+                prog_bus = cand_bus
 
     return True, env_bus, prog_bus, ""
 
@@ -1203,7 +1215,7 @@ def _verify_and_extract_bundle(
         raise RuntimeError("RELEASE_MANIFEST.json must be a JSON object")
 
     schema_ver = manifest.get("schema_version")
-    if not isinstance(schema_ver, int) or schema_ver < 1 or schema_ver > SUPPORTED_SCHEMA_VERSION:
+    if isinstance(schema_ver, bool) or not isinstance(schema_ver, int) or schema_ver < 1 or schema_ver > SUPPORTED_SCHEMA_VERSION:
         raise RuntimeError(f"Unsupported RELEASE_MANIFEST schema_version: {schema_ver!r}")
 
     if manifest.get("tag") != expected_tag:
@@ -1233,7 +1245,7 @@ def _verify_and_extract_bundle(
         exp_size = meta.get("size")
         if not isinstance(exp_sha, str) or not SHA256_RE.match(exp_sha):
             raise RuntimeError(f"Invalid sha256 in manifest for {rel_str!r}")
-        if not isinstance(exp_size, int) or exp_size < 0 or exp_size > MAX_TAR_MEMBER_BYTES:
+        if isinstance(exp_size, bool) or not isinstance(exp_size, int) or exp_size < 0 or exp_size > MAX_TAR_MEMBER_BYTES:
             raise RuntimeError(f"Invalid size in manifest for {rel_str!r}")
         fpath = bundle_root / rel_p
         if not fpath.is_file() or fpath.is_symlink():
@@ -1246,7 +1258,13 @@ def _verify_and_extract_bundle(
             raise RuntimeError(f"SHA-256 mismatch for {rel_str!r}: expected {exp_sha}, got {actual_sha}")
 
     # Verify required runtime files are present.
-    wheel_rel = f"wheels/gcmcp-{version}-py3-none-any.whl"
+    raw_wheel_rel = manifest.get("wheel")
+    if raw_wheel_rel is None:
+        wheel_rel = f"wheels/gcmcp-{version}-py3-none-any.whl"
+    else:
+        if not isinstance(raw_wheel_rel, str) or not WHEEL_REL_RE.match(raw_wheel_rel):
+            raise RuntimeError(f"Invalid 'wheel' path in RELEASE_MANIFEST: {raw_wheel_rel!r}")
+        wheel_rel = raw_wheel_rel
     required_entries = {"requirements.txt", wheel_rel} | {f"scripts/{s}" for s in REQUIRED_BUNDLE_SCRIPTS}
     missing_req = required_entries - set(files_map.keys())
     if missing_req:
@@ -1273,7 +1291,7 @@ def _curl_resolve_latest_tag(repo: str) -> str:
     for line in proc.stdout.splitlines():
         if line.lower().startswith("location:"):
             loc = line.split(":", 1)[1].strip()
-            if loc.startswith(expected_prefix):
+            if loc[:len(expected_prefix)].lower() == expected_prefix.lower():
                 tag = loc[len(expected_prefix):].split("?", 1)[0].split("#", 1)[0]
                 if "/" not in tag and TAG_RE.match(tag):
                     return tag
@@ -1388,7 +1406,8 @@ def _prebuild_release_dir(
 
         venv_py = str(venv_dir / "bin" / "python")
         req_file = bundle_root / "requirements.txt"
-        wheel_file = bundle_root / "wheels" / f"gcmcp-{version}-py3-none-any.whl"
+        wheel_rel = manifest.get("wheel") or f"wheels/gcmcp-{version}-py3-none-any.whl"
+        wheel_file = bundle_root / wheel_rel
 
         # Install third-party locked requirements (allow empty requirements.txt gracefully if ever empty).
         req_has_entries = any(
@@ -1455,6 +1474,19 @@ def _prebuild_release_dir(
                 staging_parent.rmdir()
         except OSError:
             pass
+
+
+def _cleanup_empty_orphan_install_root(target_install_root: Path) -> None:
+    """Remove an empty orphan install_root ONLY while the caller holds its coordinator lock."""
+    if not target_install_root.is_dir() or target_install_root.is_symlink():
+        return
+    cur_exists = (target_install_root / "current").exists() or (target_install_root / "current").is_symlink()
+    rel_dir = target_install_root / "releases"
+    has_releases = rel_dir.is_dir() and any(rel_dir.iterdir())
+    stg_dir = target_install_root / ".staging"
+    has_staging = stg_dir.is_dir() and any(stg_dir.iterdir())
+    if not cur_exists and not has_releases and not has_staging:
+        shutil.rmtree(target_install_root, ignore_errors=True)
 
 
 def _cleanup_old_releases(install_root: Path, keep_release_dir: Path) -> None:
@@ -1935,6 +1967,19 @@ def _run_release_install_or_update(
     active_runtime_roots: list[Path] | None = None,
 ) -> int:
     """Prebuild immutable release dir (zero downtime), then atomically switch under offline maintenance locks."""
+    if _is_overly_broad_install_root(bus_dir):
+        _eprint(f"Refusing release maintenance on overly broad/sensitive GCMCP_BUS_DIR: {bus_dir}")
+        return 1
+    if _looks_like_source_repo(bus_dir):
+        _eprint(f"Refusing release maintenance: GCMCP_BUS_DIR ({bus_dir}) contains a GCmcp source repo.")
+        return 1
+    if _paths_overlap(install_root, bus_dir):
+        _eprint(f"Refusing release maintenance: overlapping install_root ({install_root}) and GCMCP_BUS_DIR ({bus_dir}).")
+        return 1
+    is_net, fs_type = _is_network_filesystem(bus_dir)
+    if is_net:
+        _eprint(f"Refusing release maintenance: GCMCP_BUS_DIR ({bus_dir}) is on a network filesystem ({fs_type}).")
+        return 1
     if not no_launchagent:
         ok_plist, _, plist_err = _verify_plist_bus_match(plist_path, bus_dir)
         if not ok_plist:
@@ -2264,6 +2309,13 @@ def _run_release_update(
             _curl_download(f"{base_url}/{tar_name}", bpath)
             _curl_download(f"{base_url}/SHA256SUMS.txt", cpath)
 
+        active_rts: list[Path] = [runtime_root]
+        cur_link = install_root / "current"
+        if cur_link.exists():
+            active_rts.append(_canonical_path(cur_link))
+        worker_rt = _detect_active_runtime_root(bus_dir)
+        if worker_rt is not None:
+            active_rts.append(worker_rt)
         return _run_release_install_or_update(
             install_root=install_root,
             bus_dir=bus_dir,
@@ -2277,6 +2329,7 @@ def _run_release_update(
             no_launchagent=no_launchagent,
             prev_install_root=install_root,
             active_runtime_root=runtime_root,
+            active_runtime_roots=active_rts,
         )
     except Exception as exc:
         _eprint(f"Release update failed: {exc}")
@@ -2679,12 +2732,13 @@ def main(argv: list[str] | None = None) -> None:
             coord_roots.append(prev_root)
         coord_fds = _acquire_ordered_locks([r / MAINT_COORD_LOCK_FILENAME for r in coord_roots], timeout=2.0)
         if coord_fds is None:
-            if not existed_before and target_install_root.is_dir():
-                cur_exists = (target_install_root / "current").exists() or (target_install_root / "current").is_symlink()
-                rel_dir = target_install_root / "releases"
-                has_releases = rel_dir.is_dir() and any(rel_dir.iterdir())
-                if not cur_exists and not has_releases:
-                    shutil.rmtree(target_install_root, ignore_errors=True)
+            if not existed_before and target_install_root.is_dir() and not target_install_root.is_symlink():
+                orphan_fd = _open_flock_ex(target_install_root / MAINT_COORD_LOCK_FILENAME, timeout=0.0)
+                if orphan_fd is not None:
+                    try:
+                        _cleanup_empty_orphan_install_root(target_install_root)
+                    finally:
+                        _close_flock(orphan_fd)
             _eprint("Another GCmcp maintenance operation already holds the coordinator lock.")
             sys.exit(75)
         rc = 1
@@ -2730,13 +2784,11 @@ def main(argv: list[str] | None = None) -> None:
             )
             sys.exit(rc)
         finally:
-            _release_locks(coord_fds)
-            if rc != 0 and not existed_before and target_install_root.is_dir():
-                cur_exists = (target_install_root / "current").exists() or (target_install_root / "current").is_symlink()
-                rel_dir = target_install_root / "releases"
-                has_releases = rel_dir.is_dir() and any(rel_dir.iterdir())
-                if not cur_exists and not has_releases:
-                    shutil.rmtree(target_install_root, ignore_errors=True)
+            try:
+                if rc != 0 and not existed_before:
+                    _cleanup_empty_orphan_install_root(target_install_root)
+            finally:
+                _release_locks(coord_fds)
 
     install_root, runtime_root, install_mode = _resolve_script_roots()
     bus_dir = _get_bus_dir(plist_path, explicit_bus_dir=getattr(args, "bus_dir", None))

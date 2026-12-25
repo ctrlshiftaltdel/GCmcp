@@ -43,7 +43,7 @@ def _format_bytes(num_bytes: int) -> str:
 def _is_outside_root(candidate: Path, root: Path) -> bool:
     try:
         return not config.paths_overlap(candidate, root)
-    except OSError:
+    except (OSError, RuntimeError):
         return False
 
 
