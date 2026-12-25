@@ -1251,3 +1251,67 @@ def test_round3_blind_review_regressions(
     )
     assert gate._curl_resolve_latest_tag("ctrlshiftaltdel/gcmcp") == "v1.1.0-RC.1"
 
+
+def test_round4_blind_review_regressions(tmp_path: Path, built_bundle_v1: dict[str, Any]) -> None:
+    """Regression suite for Round 4 blind-review P1/P2 findings."""
+    fake_home = tmp_path / "r4_home"
+    install_root = tmp_path / "r4_install"
+    bus_dir = tmp_path / "r4_bus"
+    r_inst = _install_offline_release(built_bundle_v1, fake_home=fake_home, install_root=install_root, bus_dir=bus_dir)
+    assert r_inst.returncode == 0, r_inst.stderr
+
+    gate_script = str(install_root / "current" / "scripts" / "maintenance_gate.py")
+
+    # P1-1: Non---purge-bus uninstall MUST reject source-repo, overly broad, overlapping, and mismatched bus_dir
+    src_repo_bus = tmp_path / "r4_src_repo"
+    (src_repo_bus / ".git").mkdir(parents=True)
+    (src_repo_bus / "scripts").mkdir(parents=True)
+    wait_script = src_repo_bus / "scripts" / "wait_pr_ci.sh"
+    wait_script.write_text("#!/bin/sh\necho keep\n", encoding="utf-8")
+
+    r_src = subprocess.run(
+        [sys.executable, "-I", "-S", gate_script, "uninstall", "--no-launchagent", "--bus-dir", str(src_repo_bus)],
+        env=_isolated_env(fake_home, bus_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_src.returncode != 0
+    assert wait_script.is_file()
+    assert not (src_repo_bus / "worker.lock").exists()
+    assert install_root.is_dir()
+
+    for bad_bus in (fake_home / "Documents", install_root / "sub_bus", tmp_path / "other_unrelated_bus"):
+        bad_bus.mkdir(parents=True, exist_ok=True)
+        r_bad = subprocess.run(
+            [sys.executable, "-I", "-S", gate_script, "uninstall", "--no-launchagent", "--bus-dir", str(bad_bus)],
+            env=_isolated_env(fake_home, bus_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_bad.returncode != 0, f"uninstall must reject bad bus_dir {bad_bus}"
+        assert not (bad_bus / "worker.lock").exists()
+        assert install_root.is_dir()
+
+    # P2-2: Editable mode `gcmcp update` rejects release-only options (--bundle-file, --checksums-file, --repo)
+    for extra in (
+        ["--bundle-file", str(built_bundle_v1["bundle_file"])],
+        ["--checksums-file", str(built_bundle_v1["checksums_file"])],
+        ["--repo", "ctrlshiftaltdel/GCmcp"],
+    ):
+        r_ed = subprocess.run(
+            [sys.executable, "-I", "-S", str(MAINT_GATE_SCRIPT), "update", *extra],
+            env=_isolated_env(fake_home, bus_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_ed.returncode != 0
+        assert "only supported in release mode" in r_ed.stderr
+
+    # P2-3: release.yml marks pre-release tags with prerelease: ${{ contains(github.ref_name, '-') }}
+    release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "prerelease: ${{ contains(github.ref_name, '-') }}" in release_yml
+
+

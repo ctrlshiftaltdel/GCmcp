@@ -2381,29 +2381,30 @@ def _run_uninstall(
             )
             return 1
 
+    if _is_overly_broad_install_root(bus_dir):
+        _eprint(f"Refusing uninstall on overly broad/sensitive GCMCP_BUS_DIR: {bus_dir}")
+        return 1
+    if _looks_like_source_repo(bus_dir):
+        _eprint(f"Refusing uninstall: GCMCP_BUS_DIR ({bus_dir}) contains a GCmcp source repo.")
+        return 1
+    if _paths_overlap(bus_dir, install_root):
+        _eprint(f"Refusing uninstall: GCMCP_BUS_DIR ({bus_dir}) overlaps install_root ({install_root}).")
+        return 1
+    manifest_bus = (
+        trusted_manifest.get("bus_dir")
+        if isinstance(trusted_manifest, dict) and isinstance(trusted_manifest.get("bus_dir"), str)
+        else None
+    )
+    if manifest_bus and manifest_bus.strip():
+        if _path_cmp_key(manifest_bus) != _path_cmp_key(bus_dir):
+            _eprint(
+                f"Refusing uninstall: requested bus_dir ({bus_dir}) does not match "
+                f"trusted install manifest bus_dir ({manifest_bus})."
+            )
+            return 1
+
     if purge_bus:
-        if _is_overly_broad_install_root(bus_dir):
-            _eprint(f"Refusing --purge-bus on overly broad/sensitive directory: {bus_dir}")
-            return 1
-        if _looks_like_source_repo(bus_dir):
-            _eprint(f"Refusing --purge-bus on directory containing a GCmcp source repo: {bus_dir}")
-            return 1
-        if _paths_overlap(bus_dir, install_root):
-            _eprint(f"Refusing --purge-bus: {bus_dir} overlaps install_root {install_root}")
-            return 1
-        manifest_bus = (
-            trusted_manifest.get("bus_dir")
-            if isinstance(trusted_manifest, dict) and isinstance(trusted_manifest.get("bus_dir"), str)
-            else None
-        )
-        if manifest_bus and manifest_bus.strip():
-            if _path_cmp_key(manifest_bus) != _path_cmp_key(bus_dir):
-                _eprint(
-                    f"Refusing --purge-bus: requested bus_dir ({bus_dir}) does not match "
-                    f"trusted install manifest bus_dir ({manifest_bus})."
-                )
-                return 1
-        elif bus_dir.exists():
+        if not (manifest_bus and manifest_bus.strip()) and bus_dir.exists():
             if not any((bus_dir / marker).exists() or (bus_dir / marker).is_symlink() for marker in BUS_MARKERS):
                 _eprint(
                     f"Refusing --purge-bus: {bus_dir} contains no GCmcp bus markers ({', '.join(BUS_MARKERS)})."
@@ -2743,6 +2744,16 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(75)
         rc = 1
         try:
+            cur_prev = _detect_active_install_root(bus_dir)
+            if (cur_prev is None) != (prev_root is None) or (
+                cur_prev is not None and prev_root is not None and _path_cmp_key(cur_prev) != _path_cmp_key(prev_root)
+            ):
+                _eprint(
+                    f"Active install_root for {bus_dir} changed concurrently "
+                    f"({prev_root} -> {cur_prev}); retry installation."
+                )
+                rc = 75
+                sys.exit(75)
             active_rt = None
             cur_link = target_install_root / "current"
             if cur_link.exists():
@@ -2794,9 +2805,10 @@ def main(argv: list[str] | None = None) -> None:
     bus_dir = _get_bus_dir(plist_path, explicit_bus_dir=getattr(args, "bus_dir", None))
 
     if args.action == "update" and install_mode == "editable":
-        if args.version:
+        if args.version or args.bundle_file or args.checksums_file or args.repo:
             _eprint(
-                "Error: `gcmcp update --version` is only supported in release mode. "
+                "Error: `gcmcp update` options --version, --bundle-file, --checksums-file, and --repo "
+                "are only supported in release mode. "
                 "In a local git clone, run `git checkout <tag> && ./install.sh`."
             )
             sys.exit(1)
@@ -2850,6 +2862,16 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(75)
 
     try:
+        if args.action == "install":
+            cur_prev = _detect_active_install_root(bus_dir)
+            if (cur_prev is None) != (prev_root is None) or (
+                cur_prev is not None and prev_root is not None and _path_cmp_key(cur_prev) != _path_cmp_key(prev_root)
+            ):
+                _eprint(
+                    f"Active install_root for {bus_dir} changed concurrently "
+                    f"({prev_root} -> {cur_prev}); retry `./install.sh`."
+                )
+                sys.exit(75)
         if args.action == "restart":
             rc = _run_restart(install_root, bus_dir, plist_path)
         elif args.action == "update":
