@@ -15,6 +15,23 @@
 
 ## 快速开始
 
+### 方式一：在线一键安装（纯运行时模式，推荐日常使用）
+
+仅落盘运行必需文件至 `~/.local/share/gcmcp`（不含 `src/`、`tests/`、`docs/`、`.git/` 与 `pytest` 等开发依赖），内置三层 SHA-256 供应链校验与安全解包，并与 `~/.gcmcp` 总线状态目录严格分离：
+
+```bash
+# 安装最新稳定版（从 GitHub Releases 下载冻结的 install-online.sh）
+REPO="ctrlshiftaltdel/GCmcp"
+curl -fsSL "https://github.com/${REPO}/releases/latest/download/install-online.sh" | bash
+
+# 安装指定版本或自定义路径
+VERSION="v1.1.0"
+curl -fsSL "https://github.com/${REPO}/releases/download/${VERSION}/install-online.sh" | \
+  bash -s -- --version "$VERSION" --install-root "$HOME/.local/share/gcmcp" --bus-dir "$HOME/.gcmcp"
+```
+
+### 方式二：本地 Clone 源码模式（开发者模式）
+
 ```bash
 uv sync
 .venv/bin/pytest -q
@@ -22,16 +39,20 @@ uv sync
 ./install.sh
 ```
 
-### 安装、升级与运维场景区分
+### 安装、升级、卸载与双模式切换
 
-> **前置提醒**：执行 `uv sync`、升级或任何版本变更前，请先关闭或断开驻留的 MCP 客户端（如 Gemini Desktop App），避免旧版 `gcmcp-mcp` 进程持有 `.gcmcp-maintenance.lock` 导致离线切换被拦截；同时严禁在 Worker 子进程（`GCMCP_WORKER_CHILD=1`）内执行 `./install.sh`、`gcmcp update` 或 `gcmcp restart`。
+> **前置提醒**：执行 `uv sync`、升级、卸载或任何版本变更前，请先关闭或断开驻留的 MCP 客户端（如 Gemini Desktop App），避免旧版 `gcmcp-mcp` 进程持有 `.gcmcp-maintenance.lock` 导致离线切换被拦截；同时严禁在 Worker 子进程（`GCMCP_WORKER_CHILD=1`）内执行 `./install.sh`、`install-online.sh`、`gcmcp update`、`gcmcp restart` 或 `gcmcp uninstall`。
 
-- **全新安装**：在宿主机外部终端执行 `uv sync && ./install.sh`，生成 `.gcmcp-install-id`、2 行 POSIX 启动器与 `~/.local/bin/gcmcp*` 软链并拉起 LaunchAgent。
-- **Phase 2 → Phase 3 首次切换**：在宿主机外部终端先关闭驻留 MCP 客户端，再手动执行 `./install.sh` 完成旧直连二进制到启动器架构的离线切换。
-- **日常代码/依赖升级**：在宿主机外部终端断开驻留 MCP 客户端后执行 `gcmcp update`（自动经 `maintenance_gate.py` 下发 `maintenance_drain`、等待排空并重建启动器与 Worker）。
+- **日常升级**：
+  - 纯运行时模式：`gcmcp update`（支持 `--check` 仅检查、`--version vX.Y.Z` 固定版本、`--force` 强制重装、`--no-restart`；先在 `releases/<tag>` 预构建通过后再离线切换，构建失败对旧 Worker 零中断）。
+  - 本地源码模式：`gcmcp update`（自动经 `maintenance_gate.py` 执行 `git pull --ff-only` + `uv sync`；支持 `--check` 查看当前分支/commit）。
+- **双模式安全切换**：若当前 `$BUS_DIR` 已由另一安装根管理（例如从本地源码仓切换到在线纯运行时，或反向切换），安装器会默认 fail-closed 拦截；显式传入 `--switch-install-root` 将通过双协调锁安全迁移，且**绝不删除原安装目录**。
 - **故障恢复重启**：在宿主机外部终端执行 `gcmcp restart`（不改代码与依赖，安全排空并重启 Worker 守护进程）。
+- **安全卸载**：
+  - `gcmcp uninstall`：卸载 LaunchAgent、清理 `$BUS_DIR/bin/gcmcp*` 与匹配的 `~/.local/bin/gcmcp*` 软链；纯运行时模式删除 `install_root`，本地源码模式仅清理 `.gcmcp-*` 控制锚点（永不删源码与 `.git`，加 `--remove-venv` 可额外清理 `.venv`）；默认保留 `~/.gcmcp` 历史任务数据。
+  - `gcmcp uninstall --purge-bus --yes`：额外清理 `$BUS_DIR`（`--purge-cache` 额外清理 `~/.cache/gcmcp`，绝不触碰 `~/.codex` 或 `~/.gemini/antigravity-cli`）。
 
-详细架构与分期实施计划见 [ARCHITECTURE.zh-CN.md](docs/ARCHITECTURE.zh-CN.md)、[PHASE1-PLAN.zh-CN.md](docs/PHASE1-PLAN.zh-CN.md)、[PHASE2-PLAN.zh-CN.md](docs/PHASE2-PLAN.zh-CN.md) 与 [PHASE3-PLAN.zh-CN.md](docs/PHASE3-PLAN.zh-CN.md)。
+详细架构与分期实施计划见 [ARCHITECTURE.zh-CN.md](docs/ARCHITECTURE.zh-CN.md)、[PHASE1-PLAN.zh-CN.md](docs/PHASE1-PLAN.zh-CN.md)、[PHASE2-PLAN.zh-CN.md](docs/PHASE2-PLAN.zh-CN.md)、[PHASE3-PLAN.zh-CN.md](docs/PHASE3-PLAN.zh-CN.md) 与 [ONLINE-INSTALL-PLAN.zh-CN.md](docs/ONLINE-INSTALL-PLAN.zh-CN.md)。
 
 ## 已知限制与排错
 

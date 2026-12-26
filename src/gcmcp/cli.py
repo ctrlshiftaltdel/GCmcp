@@ -1,25 +1,22 @@
-"""Unified CLI for GCmcp (`gcmcp doctor|status|logs|clean|restart|update|worker|mcp`)."""
+"""Unified CLI for GCmcp (`gcmcp doctor|status|logs|clean|restart|update|uninstall|worker|mcp`)."""
 
 from __future__ import annotations
 
 import argparse
 from collections import deque
-import fcntl
 import json
 import os
 from pathlib import Path
 import platform
-import plistlib
+import shlex
 import shutil
 import stat as stat_mod
 import subprocess
 import sys
-import time
+from typing import Any
 
-from gcmcp import config, db, isolation, mcp_server, worker
+from gcmcp import __version__, config, db, isolation, mcp_server, worker
 from gcmcp.runners import build_default_registry
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -43,46 +40,119 @@ def _format_bytes(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.2f} MB"
 
 
-def _is_worker_lock_free(bus_dir: Path) -> bool:
-    """Non-destructively probe whether `<bus_dir>/worker.lock` is free (without overwriting PID)."""
-    lock_path = bus_dir / "worker.lock"
-    if not lock_path.exists():
-        return True
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+def _is_outside_root(candidate: Path, root: Path) -> bool:
     try:
-        fd = os.open(str(lock_path), flags)
-    except FileNotFoundError:
-        return True
-    except OSError:
+        return not config.paths_overlap(candidate, root)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _probe_isolated_python(candidate: Path) -> bool:
+    """Verify candidate is a real executable Python >= 3.9 that runs cleanly with `-I -S` (rejects CLT stub)."""
+    if not candidate.is_file() or not os.access(str(candidate), os.X_OK):
         return False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        return True
-    except OSError:
+        proc = subprocess.run(
+            [str(candidate), "-I", "-S", "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
         return False
-    finally:
+
+
+def _resolve_external_base_python() -> str | None:
+    """Resolve an executable base Python strictly outside `<install_root>` and `<runtime_root>/.venv`."""
+    layout = config.resolve_install_layout()
+    candidates: list[Path] = []
+
+    pyvenv_cfg = Path(sys.prefix) / "pyvenv.cfg"
+    if pyvenv_cfg.is_file():
         try:
-            os.close(fd)
+            for line in pyvenv_cfg.read_text(encoding="utf-8").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    if k.strip().lower() == "home":
+                        candidates.append(Path(v.strip()) / "python3")
+                        break
         except OSError:
             pass
 
+    if sys.base_prefix and sys.base_prefix != sys.prefix:
+        candidates.append(Path(sys.base_prefix) / "bin" / "python3")
 
-def _wait_for_worker_exit(bus_dir: Path | None, *, timeout: float = 6.0) -> bool:
-    resolved_bus = db.get_bus_dir(bus_dir)
-    deadline = time.monotonic() + max(0.5, timeout)
-    while time.monotonic() < deadline:
-        if _is_worker_lock_free(resolved_bus):
-            return True
-        time.sleep(0.1)
-    return _is_worker_lock_free(resolved_bus)
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        try:
+            proc = subprocess.run([uv_bin, "python", "find", ">=3.11"], capture_output=True, text=True, timeout=5, check=False)
+            if proc.returncode == 0 and proc.stdout.strip():
+                candidates.append(Path(proc.stdout.strip()))
+        except Exception:
+            pass
+
+    candidates.append(Path("/usr/bin/python3"))
+
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not _is_outside_root(cand, layout.install_root):
+            continue
+        if not _is_outside_root(cand, layout.runtime_root):
+            continue
+        if _probe_isolated_python(cand):
+            return str(cand)
+    return None
+
+
+def _inspect_bus_wrappers(bus_dir: Path) -> dict[str, Any]:
+    """Check `$BUS_DIR/bin/gcmcp*` wrappers and their configured `base_python` executability."""
+    wrappers: dict[str, Any] = {}
+    detected_base_python: str | None = None
+    all_ok = True
+    for name in ("gcmcp", "gcmcp-worker", "gcmcp-mcp"):
+        p = bus_dir / "bin" / name
+        info: dict[str, Any] = {
+            "path": str(p),
+            "exists": p.is_file(),
+            "executable": p.is_file() and os.access(str(p), os.X_OK),
+            "base_python": None,
+            "base_python_ok": False,
+        }
+        if info["executable"]:
+            try:
+                lines = [ln.strip() for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                for ln in lines:
+                    if ln.startswith("exec "):
+                        parts = shlex.split(ln)
+                        if len(parts) >= 2:
+                            bp = parts[1]
+                            info["base_python"] = bp
+                            info["base_python_ok"] = Path(bp).is_file() and os.access(bp, os.X_OK)
+                            if detected_base_python is None:
+                                detected_base_python = bp
+                        break
+            except Exception:
+                pass
+        if not (info["exists"] and info["executable"] and info["base_python_ok"]):
+            all_ok = False
+        wrappers[name] = info
+    return {
+        "wrappers_ok": all_ok,
+        "base_python": detected_base_python,
+        "base_python_ok": bool(wrappers) and all(w["base_python_ok"] for w in wrappers.values()),
+        "wrappers": wrappers,
+    }
 
 
 def _cmd_doctor(as_json: bool = False) -> int:
     """Read-only health check (never mutates/creates bus.db as a side effect)."""
+    layout = config.resolve_install_layout()
     bus_dir = db.get_bus_dir()
     is_net_fs, fs_type = config.is_network_filesystem(bus_dir)
     db_path = db.get_db_path(bus_dir)
@@ -90,9 +160,19 @@ def _cmd_doctor(as_json: bool = False) -> int:
     caps = db.read_capabilities(bus_dir=bus_dir)
     worker_alive, hb_age = mcp_server.compute_worker_liveness(caps)
 
+    local_install_id = config.read_install_instance_id(layout.install_root)
+    worker_install_id = caps.get("install_instance_id") if isinstance(caps, dict) else None
+    install_id_mismatch = bool(
+        worker_alive
+        and local_install_id
+        and worker_install_id
+        and local_install_id != worker_install_id
+    )
+
     bus_mcp = bus_dir / "bin" / "gcmcp-mcp"
     mcp_path = str(bus_mcp)
     cli_in_path = shutil.which("gcmcp")
+    wrapper_check = _inspect_bus_wrappers(bus_dir)
 
     registry = build_default_registry()
     local_runners = {r.name: r.probe_capabilities(timeout=6.0).to_dict() for r in registry.all()}
@@ -112,11 +192,16 @@ def _cmd_doctor(as_json: bool = False) -> int:
     iso_source = "worker" if worker_iso is not None else "local_env"
     bus_size_bytes = _dir_size_bytes(bus_dir)
 
-    healthy = bool(not is_net_fs and effective_iso.get("valid", False))
+    healthy = bool(not is_net_fs and effective_iso.get("valid", False) and not install_id_mismatch)
 
     if as_json:
         payload = {
             "ok": healthy,
+            "version": __version__,
+            "install_mode": layout.install_mode,
+            "install_root": str(layout.install_root),
+            "runtime_root": str(layout.runtime_root),
+            "release_tag": layout.release_tag,
             "platform": platform.system(),
             "python_version": platform.python_version(),
             "bus_dir": str(bus_dir),
@@ -126,9 +211,15 @@ def _cmd_doctor(as_json: bool = False) -> int:
             "db_ok": db_exists,
             "cli_in_path": cli_in_path,
             "mcp_command": mcp_path,
+            "wrappers_ok": wrapper_check["wrappers_ok"],
+            "base_python": wrapper_check["base_python"],
+            "base_python_ok": wrapper_check["base_python_ok"],
+            "wrappers": wrapper_check["wrappers"],
             "worker_alive": worker_alive,
             "worker_pid": caps.get("worker_pid") if caps else None,
-            "install_instance_id": caps.get("install_instance_id") if caps else None,
+            "local_install_instance_id": local_install_id,
+            "install_instance_id": worker_install_id,
+            "install_id_mismatch": install_id_mismatch,
             "wake_mode": caps.get("wake_mode") if caps else None,
             "heartbeat_age_seconds": hb_age,
             "isolation_source": iso_source,
@@ -142,12 +233,23 @@ def _cmd_doctor(as_json: bool = False) -> int:
 
     print("gcmcp doctor")
     print("=" * 60)
+    print(f"Version        : {__version__} (mode={layout.install_mode}" + (f", tag={layout.release_tag})" if layout.release_tag else ")"))
+    print(f"Install root   : {layout.install_root}")
+    print(f"Runtime root   : {layout.runtime_root}")
     print(f"Platform       : {platform.system()} {platform.release()} (Python {platform.python_version()})")
     print(f"Bus directory  : {bus_dir} ({_format_bytes(bus_size_bytes)}, fs={fs_type or 'unknown'})")
     if is_net_fs:
         print("WARNING        : bus_dir is on a network filesystem; SQLite WAL requires local FS!")
     print(f"SQLite DB      : {db_path} ({'OK' if db_exists else 'NOT INITIALIZED YET'})")
     print(f"gcmcp in PATH  : {cli_in_path or 'NOT IN PATH'}")
+    print(
+        f"Bus wrappers   : {'OK' if wrapper_check['wrappers_ok'] else 'MISSING/BROKEN'} "
+        f"(base_python={wrapper_check['base_python'] or 'unknown'}, ok={wrapper_check['base_python_ok']})"
+    )
+    if install_id_mismatch:
+        print(
+            f"WARNING        : install_instance_id mismatch! local={local_install_id} vs active worker={worker_install_id}"
+        )
     for name, rinfo in local_runners.items():
         st_str = f"OK ({rinfo.get('version')})" if rinfo.get("available") else f"UNAVAILABLE ({rinfo.get('error')})"
         print(f"Runner [{name:<5}] : {rinfo.get('binary')} -> {st_str}")
@@ -260,65 +362,91 @@ def _cmd_clean(days: int, keep_min: int, dry_run: bool) -> int:
     return 0
 
 
-def _resolve_launchagent_bus_dir(plist_path: Path) -> Path | None:
-    if not plist_path.is_file():
-        return None
-    try:
-        with plist_path.open("rb") as fh:
-            data = plistlib.load(fh)
-        env_vars = data.get("EnvironmentVariables") if isinstance(data, dict) else None
-        raw = env_vars.get("GCMCP_BUS_DIR") if isinstance(env_vars, dict) else None
-        if isinstance(raw, str) and raw.strip():
-            return Path(os.path.expanduser(raw.strip())).resolve()
-    except Exception:
-        pass
-    return None
-
-
-def _check_no_running_tasks(bus_dir: Path | None = None) -> tuple[bool, str | None]:
-    resolved = db.get_bus_dir(bus_dir)
-    running = db.list_tasks(limit=200, status="running", bus_dir=resolved)
-    if running:
-        ids = ", ".join(t["id"] for t in running)
-        return False, f"Refusing restart while {len(running)} task(s) are running in {resolved}: {ids}"
-    return True, None
+def _run_maintenance_gate(subcmd: str, extra_args: list[str] | None = None) -> int:
+    if os.environ.get("GCMCP_WORKER_CHILD") == "1":
+        print(
+            f"Error: refusing `gcmcp {subcmd}` inside a Worker child process (GCMCP_WORKER_CHILD=1).",
+            file=sys.stderr,
+        )
+        return 2
+    gate = config.get_runtime_root() / "scripts" / "maintenance_gate.py"
+    if not gate.is_file():
+        print(f"Error: maintenance_gate.py not found at {gate}", file=sys.stderr)
+        return 1
+    base_python = _resolve_external_base_python()
+    if not base_python:
+        print(
+            "Error: unable to locate an external base Python outside the GCmcp virtual environment (fail-closed).",
+            file=sys.stderr,
+        )
+        return 1
+    cmd = [base_python, "-I", "-S", str(gate), subcmd, *(extra_args or [])]
+    config.release_adopted_maintenance_lock_fd()
+    os.execv(base_python, cmd)
+    return 1  # pragma: no cover
 
 
 def _cmd_restart() -> int:
-    if os.environ.get("GCMCP_WORKER_CHILD") == "1":
-        print("Error: refusing `gcmcp restart` inside a Worker child process (GCMCP_WORKER_CHILD=1).", file=sys.stderr)
-        return 2
-    gate = PROJECT_ROOT / "scripts" / "maintenance_gate.py"
-    if gate.is_file():
-        proc = subprocess.run([sys.executable, "-I", "-S", str(gate), "restart"], check=False)
-        return proc.returncode
-    plist = Path.home() / "Library" / "LaunchAgents" / f"{config.PLIST_LABEL}.plist"
-    if not plist.is_file():
-        print(f"macOS LaunchAgent plist not found: {plist}", file=sys.stderr)
-        return 1
-    bus_dir = _resolve_launchagent_bus_dir(plist)
-    ok, err = _check_no_running_tasks(bus_dir)
-    if not ok:
-        print(err, file=sys.stderr)
-        return 1
-    subprocess.run(["launchctl", "unload", "-w", str(plist)], capture_output=True, text=True, check=False)
-    _wait_for_worker_exit(bus_dir, timeout=6.0)
-    load = subprocess.run(["launchctl", "load", "-w", str(plist)], check=False)
-    return load.returncode
+    return _run_maintenance_gate("restart")
 
 
-def _cmd_update(no_restart: bool) -> int:
-    if os.environ.get("GCMCP_WORKER_CHILD") == "1":
-        print("Error: refusing `gcmcp update` inside a Worker child process (GCMCP_WORKER_CHILD=1).", file=sys.stderr)
-        return 2
-    gate = PROJECT_ROOT / "scripts" / "maintenance_gate.py"
-    if gate.is_file():
-        cmd = [sys.executable, "-I", "-S", str(gate), "update"]
-        if no_restart:
-            cmd.append("--no-restart")
-        proc = subprocess.run(cmd, check=False)
-        return proc.returncode
-    return 1
+def _cmd_update(
+    *,
+    version: str | None = None,
+    check: bool = False,
+    force: bool = False,
+    no_restart: bool = False,
+    no_launchagent: bool = False,
+    repo: str | None = None,
+    bundle_file: str | None = None,
+    checksums_file: str | None = None,
+) -> int:
+    extra: list[str] = []
+    if version:
+        extra.extend(["--version", version])
+    if check:
+        extra.append("--check")
+    if force:
+        extra.append("--force")
+    if no_restart:
+        extra.append("--no-restart")
+    if no_launchagent:
+        extra.append("--no-launchagent")
+    if repo:
+        extra.extend(["--repo", repo])
+    if bundle_file:
+        extra.extend(["--bundle-file", bundle_file])
+    if checksums_file:
+        extra.extend(["--checksums-file", checksums_file])
+    return _run_maintenance_gate("update", extra)
+
+
+def _cmd_uninstall(
+    *,
+    purge_bus: bool = False,
+    purge_cache: bool = False,
+    remove_venv: bool = False,
+    yes: bool = False,
+    force: bool = False,
+    no_launchagent: bool = False,
+    bus_dir: str | None = None,
+) -> int:
+    extra: list[str] = []
+    if purge_bus:
+        extra.append("--purge-bus")
+    if purge_cache:
+        extra.append("--purge-cache")
+    if remove_venv:
+        extra.append("--remove-venv")
+    if yes:
+        extra.append("--yes")
+    if force:
+        extra.append("--force")
+    if no_launchagent:
+        extra.append("--no-launchagent")
+    if bus_dir:
+        extra.extend(["--bus-dir", bus_dir])
+    return _run_maintenance_gate("uninstall", extra)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -344,8 +472,26 @@ def main(argv: list[str] | None = None) -> None:
     p_clean.add_argument("--dry-run", action="store_true")
 
     sub.add_parser("restart", help="Restart macOS LaunchAgent Worker.")
-    p_upd = sub.add_parser("update", help="Pull latest GCmcp, sync deps, and restart Worker.")
-    p_upd.add_argument("--no-restart", action="store_true")
+
+    p_upd = sub.add_parser("update", help="Update GCmcp (release bundle or editable git repo) and restart Worker.")
+    p_upd.add_argument("--version", default=None, help="Target release tag (e.g. v1.1.0 or latest; release mode only).")
+    p_upd.add_argument("--check", action="store_true", help="Check for available updates without modifying installation.")
+    p_upd.add_argument("--force", action="store_true", help="Force reinstall even if already on the target version.")
+    p_upd.add_argument("--no-restart", action="store_true", help="Complete update without starting/reloading LaunchAgent.")
+    p_upd.add_argument("--no-launchagent", action="store_true", help="Skip LaunchAgent operations (for isolated/CI installs).")
+    p_upd.add_argument("--repo", default=None, help="Override GitHub release repository slug (owner/repo).")
+    p_upd.add_argument("--bundle-file", default=None, help="Offline release bundle tar.gz (requires --checksums-file).")
+    p_upd.add_argument("--checksums-file", default=None, help="Offline SHA256SUMS.txt (requires --bundle-file).")
+
+    p_un = sub.add_parser("uninstall", help="Safely uninstall GCmcp LaunchAgent, wrappers, and runtime.")
+    p_un.add_argument("--purge-bus", action="store_true", help="Also delete GCMCP_BUS_DIR (bus.db, logs, etc.). Requires --yes or TTY.")
+    p_un.add_argument("--purge-cache", action="store_true", help="Also delete ~/.cache/gcmcp (never touches ~/.codex or ~/.gemini).")
+    p_un.add_argument("--remove-venv", action="store_true", help="In editable mode, also remove <repo>/.venv.")
+    p_un.add_argument("--yes", "-y", action="store_true", help="Confirm destructive flags like --purge-bus non-interactively.")
+    p_un.add_argument("--force", action="store_true", help="Proceed when LaunchAgent is not loaded or unresponsive.")
+    p_un.add_argument("--no-launchagent", action="store_true", help="Skip LaunchAgent unload/removal (for isolated/CI installs).")
+    p_un.add_argument("--bus-dir", default=None, help="Override GCmcp bus directory.")
+
     sub.add_parser("worker", help="Run Worker in foreground.")
     sub.add_parser("mcp", help="Run stdio MCP server.")
 
@@ -361,7 +507,30 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "restart":
         sys.exit(_cmd_restart())
     elif args.command == "update":
-        sys.exit(_cmd_update(args.no_restart))
+        sys.exit(
+            _cmd_update(
+                version=args.version,
+                check=args.check,
+                force=args.force,
+                no_restart=args.no_restart,
+                no_launchagent=args.no_launchagent,
+                repo=args.repo,
+                bundle_file=args.bundle_file,
+                checksums_file=args.checksums_file,
+            )
+        )
+    elif args.command == "uninstall":
+        sys.exit(
+            _cmd_uninstall(
+                purge_bus=args.purge_bus,
+                purge_cache=args.purge_cache,
+                remove_venv=args.remove_venv,
+                yes=args.yes,
+                force=args.force,
+                no_launchagent=args.no_launchagent,
+                bus_dir=args.bus_dir,
+            )
+        )
     elif args.command == "worker":
         worker.main()
     elif args.command == "mcp":
