@@ -256,12 +256,47 @@ def _verify_gh_readonly(argv: list[str]) -> tuple[bool, str | None]:
         if tok.startswith("-"):
             return False, f"gh global flag {tok!r} is not allowed in read-only mode"
         break
-    if idx + 1 < len(argv) and (argv[idx], argv[idx + 1]) in _GH_READONLY_PAIRS:
-        return True, None
-    if idx < len(argv):
-        pair_preview = " ".join(argv[idx : idx + 2])
-        return False, f"gh subcommand {pair_preview!r} is not in read-only allowlist"
-    return False, "gh missing read-only subcommand"
+    if idx + 1 >= len(argv) or (argv[idx], argv[idx + 1]) not in _GH_READONLY_PAIRS:
+        if idx < len(argv):
+            pair_preview = " ".join(argv[idx : idx + 2])
+            return False, f"gh subcommand {pair_preview!r} is not in read-only allowlist"
+        return False, "gh missing read-only subcommand"
+
+    rest = argv[idx + 2 :]
+    j = 0
+    while j < len(rest):
+        arg = rest[j]
+        if arg == "--":
+            break
+        if arg in ("-R", "--repo"):
+            if j + 1 >= len(rest):
+                return False, f"gh flag {arg!r} requires an owner/repo value"
+            repo_val = rest[j + 1]
+            if not _is_valid_gh_repo(repo_val):
+                return False, f"gh flag {arg!r} has invalid repository slug {repo_val!r}"
+            j += 2
+            continue
+        if arg.startswith("--repo="):
+            repo_val = arg.split("=", 1)[1]
+            if not _is_valid_gh_repo(repo_val):
+                return False, f"gh flag '--repo' has invalid repository slug {repo_val!r}"
+            j += 1
+            continue
+        if arg.startswith("-R") and len(arg) > 2:
+            repo_val = arg[2:]
+            if not _is_valid_gh_repo(repo_val):
+                return False, f"gh flag '-R' has invalid repository slug {repo_val!r}"
+            j += 1
+            continue
+        if (
+            arg == "--web"
+            or arg.startswith("--web=")
+            or arg == "-w"
+            or (arg.startswith("-") and not arg.startswith("--") and "w" in arg[1:])
+        ):
+            return False, f"gh flag {arg!r} is not allowed in read-only mode (launches external browser)"
+        j += 1
+    return True, None
 
 
 def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
@@ -290,9 +325,10 @@ def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
 
     # Inline env var assignments (e.g. XDG_CACHE_HOME=/tmp ...) are rejected with an actionable hint.
     if _ENV_ASSIGN_RE.match(raw_prog):
+        env_name = raw_prog.partition("=")[0]
         return (
             False,
-            f"inline environment assignment {raw_prog!r} is not allowed in read-only mode "
+            f"inline environment assignment {env_name}=<redacted> is not allowed in read-only mode "
             "(sandboxed tasks already get writable UV_CACHE_DIR/XDG_CACHE_HOME automatically; "
             "omit inline VAR=... prefixes for read-only commands)",
         )

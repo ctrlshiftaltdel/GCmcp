@@ -312,7 +312,7 @@ async def _handle_read_file_slice(args: ReadFileSliceArgs) -> dict[str, Any]:
         client_request_id=req_id,
     )
     waited = await _wait_for_task_async(task["id"], clamped_wait)
-    return _format_task_response(waited or task, deduplicated=dedup)
+    return await asyncio.to_thread(_format_task_response, waited or task, deduplicated=dedup)
 
 
 async def _handle_patch_file_atomic(args: PatchFileAtomicArgs) -> dict[str, Any]:
@@ -346,7 +346,7 @@ async def _handle_patch_file_atomic(args: PatchFileAtomicArgs) -> dict[str, Any]
         client_request_id=req_id,
     )
     waited = await _wait_for_task_async(task["id"], clamped_wait)
-    return _format_task_response(waited or task, deduplicated=dedup)
+    return await asyncio.to_thread(_format_task_response, waited or task, deduplicated=dedup)
 
 
 _STRICT_FILE_TOOL_DISPATCH["read_file_slice"] = _handle_read_file_slice
@@ -441,11 +441,17 @@ async def run_host_command(
         write_policy=write_policy,
         timeout_seconds=timeout_seconds,
     )
+    effective_read_only = bool(read_only) or bool(strict_read_only)
     ro_downgraded = False
     ro_reason: str | None = None
     clean_wp = write_policy.strip().lower()
+    if strict_read_only and clean_wp in ("workspace", "host"):
+        raise ValueError(
+            f"strict_read_only=True conflicts with write_policy={clean_wp!r}; "
+            "omit write_policy or use 'readonly'"
+        )
     effective_mode = "workspace"
-    if read_only:
+    if effective_read_only:
         ok, reason = verify_readonly_shell_command(command)
         if ok:
             effective_mode = "read_only"
@@ -463,7 +469,7 @@ async def run_host_command(
         prompt=command,
         cwd=cwd,
         mode=effective_mode,
-        read_only=read_only,
+        read_only=effective_read_only,
         read_only_downgraded=ro_downgraded,
         read_only_reason=ro_reason,
         write_policy=clean_wp,
@@ -471,7 +477,7 @@ async def run_host_command(
         client_request_id=client_request_id,
     )
     waited = await _wait_for_task_async(task["id"], wait_seconds)
-    return _format_task_response(waited or task, deduplicated=dedup)
+    return await asyncio.to_thread(_format_task_response, waited or task, deduplicated=dedup)
 
 
 @mcp.tool(
@@ -527,7 +533,7 @@ async def enqueue_task(
         timeout_seconds=timeout_seconds,
         client_request_id=client_request_id,
     )
-    return _format_task_response(task, deduplicated=dedup)
+    return await asyncio.to_thread(_format_task_response, task, deduplicated=dedup)
 
 
 @mcp.tool(

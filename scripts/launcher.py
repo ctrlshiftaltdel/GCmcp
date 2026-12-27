@@ -94,9 +94,10 @@ def main(argv: list[str] | None = None) -> None:
     readonly_cli = mode == "cli" and bool(rest) and rest[0] in READONLY_CLI_SUBCOMMANDS
     worker_child = os.environ.get("GCMCP_WORKER_CHILD") == "1"
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     if readonly_cli:
         try:
-            lock_fd = os.open(str(lock_path), os.O_RDONLY | nofollow)
+            lock_fd = os.open(str(lock_path), os.O_RDONLY | nofollow | nonblock)
         except FileNotFoundError:
             if worker_child:
                 _fail(f"Maintenance lock missing inside Worker child process: {lock_path}", code=75)

@@ -6,7 +6,6 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import fcntl
 import importlib.util
-import json
 import os
 from pathlib import Path
 import plistlib
@@ -15,6 +14,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import pytest
 
@@ -29,6 +29,18 @@ def _load_script_module(name: str, rel_path: str):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _seatbelt_available() -> bool:
+    if platform.system() != "Darwin" or not shutil.which("sandbox-exec"):
+        return False
+    probe = subprocess.run(
+        ["sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return probe.returncode == 0
 
 
 # ---------------------------------------------------------------------------
@@ -95,9 +107,10 @@ def test_prune_tasks_max_tasks_and_protections(tmp_path: Path) -> None:
     bus = tmp_path / "bus"
     proj = tmp_path / "proj"
     proj.mkdir()
+    (proj / ".git").mkdir()
     db.init_db(bus)
 
-    # Create 6 terminal tasks (recent) + 1 running task + 1 pending-cleanup file task
+    # Create 6 terminal tasks + 1 running task + 1 terminal pending-cleanup file task
     ids: list[str] = []
     for i in range(6):
         t, _ = db.enqueue_task(runner="shell", prompt=f"echo {i}", cwd=str(proj), bus_dir=bus)
@@ -106,23 +119,60 @@ def test_prune_tasks_max_tasks_and_protections(tmp_path: Path) -> None:
         db.complete_task(task_id=t["id"], status="done", exit_code=0, summary="ok", bus_dir=bus)
         ids.append(t["id"])
 
-    # Make the oldest 2 tasks 10 days old so keep_days=7 catches them too
-    old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat(timespec="milliseconds")
-    with db._db_conn(bus) as conn:
-        conn.execute("UPDATE tasks SET created_at = ? WHERE id IN (?, ?);", (old_ts, ids[0], ids[1]))
+    # Real terminal file task with cleanup_status='pending' (must NEVER be pruned)
+    t_pending_cleanup, _ = db.enqueue_file_task(
+        op="patch",
+        target_path=str(proj / "a.txt"),
+        request_payload={"op": "patch", "path": str(proj / "a.txt")},
+        dry_run=False,
+        bus_dir=bus,
+    )
+    db.complete_file_task(
+        t_pending_cleanup["id"],
+        status="failed",
+        file_state="failed",
+        exit_code=1,
+        failure_class="io_error",
+        summary="pending cleanup",
+        result_dict=db.build_default_file_result(
+            op="patch",
+            path=str(proj / "a.txt"),
+            dry_run=False,
+            file_state="failed",
+            cleanup_status="pending",
+            ok=False,
+            applied=False,
+        ),
+        cleanup_status="pending",
+        bus_dir=bus,
+    )
 
-    # Add a running task (older timestamp) - must NEVER be pruned
+    # Running task (older timestamp) - must NEVER be pruned
     t_run, _ = db.enqueue_task(runner="shell", prompt="sleep 10", cwd=str(proj), bus_dir=bus)
     db.claim_next_task(bus_dir=bus)
-    with db._db_conn(bus) as conn:
-        conn.execute("UPDATE tasks SET created_at = ? WHERE id = ?;", (old_ts, t_run["id"]))
 
-    # Dry-run with keep_min=2, max_tasks=3, keep_days=7
-    dry = db.prune_tasks(keep_days=7, keep_min=2, max_tasks=3, dry_run=True, bus_dir=bus)
-    assert dry["max_tasks"] == 3
-    assert dry["keep_days"] == 7
-    assert dry["keep_min"] == 2
-    assert dry["deleted_tasks"] == 3  # 6 done tasks + 1 running = 7 rows; idx>=3 and done => 3 tasks
+    # Make the oldest 2 done tasks, the running task, and the pending-cleanup task 10 days old
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat(timespec="milliseconds")
+    with db._db_conn(bus) as conn:
+        conn.execute(
+            "UPDATE tasks SET created_at = ? WHERE id IN (?, ?, ?, ?);",
+            (old_ts, ids[0], ids[1], t_run["id"], t_pending_cleanup["id"]),
+        )
+
+    # 1. Age-only with max_tasks=0: deletes only the 2 old done tasks; protects running & pending-cleanup
+    dry_age = db.prune_tasks(keep_days=7, keep_min=0, max_tasks=0, dry_run=True, bus_dir=bus)
+    assert dry_age["max_tasks"] == 0
+    assert dry_age["deleted_tasks"] == 2
+
+    # 2. keep_min > max_tasks: keep_min=5 protects the 5 newest rows even when max_tasks=2
+    dry_kmin = db.prune_tasks(keep_days=0, keep_min=5, max_tasks=2, dry_run=True, bus_dir=bus)
+    # Total rows = 8; newest 5 protected (ids[2..5] + one more); remaining 3 are old (ids[0], ids[1], running/pending)
+    # Only terminal non-pending-cleanup outside newest 5 are pruned: at most 1..2 done tasks
+    assert dry_kmin["deleted_tasks"] <= 2
+
+    # 3. Count-only (keep_days=0, keep_min=2, max_tasks=3): deletes oldest 3 done tasks, preserves running & pending-cleanup
+    dry_cnt = db.prune_tasks(keep_days=0, keep_min=2, max_tasks=3, dry_run=True, bus_dir=bus)
+    assert dry_cnt["deleted_tasks"] == 3
 
     real = db.prune_tasks(keep_days=7, keep_min=2, max_tasks=3, dry_run=False, bus_dir=bus)
     assert real["deleted_tasks"] == 3
@@ -130,10 +180,15 @@ def test_prune_tasks_max_tasks_and_protections(tmp_path: Path) -> None:
     remaining = db.list_tasks(limit=20, bus_dir=bus)
     rem_ids = {r["id"] for r in remaining}
     assert t_run["id"] in rem_ids
-    assert len(remaining) == 4
+    assert t_pending_cleanup["id"] in rem_ids
+    assert len(remaining) == 5
 
 
-def test_cli_clean_defaults_and_max_tasks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_clean_defaults_and_max_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     bus = tmp_path / "bus"
     db.init_db(bus)
     monkeypatch.setenv("GCMCP_BUS_DIR", str(bus))
@@ -155,15 +210,22 @@ def test_cli_clean_defaults_and_max_tasks(tmp_path: Path, monkeypatch: pytest.Mo
 # Batch 2: Sandbox Per-Task Cache Env Injection
 # ---------------------------------------------------------------------------
 
-def test_apply_sandbox_cache_env_policies(tmp_path: Path) -> None:
+def test_apply_sandbox_cache_env_policies_and_security(tmp_path: Path) -> None:
     task_tmp = tmp_path / "task_tmp"
-    task_tmp.mkdir()
+    task_tmp.mkdir(mode=0o700)
+    st = os.stat(task_tmp)
+    identity = (st.st_dev, st.st_ino)
     orig_os_env = dict(os.environ)
 
-    # 1. workspace / readonly -> injects UV_CACHE_DIR & XDG_CACHE_HOME
+    # 1. workspace / readonly -> injects UV_CACHE_DIR & XDG_CACHE_HOME with verified identity
     for pol in ("readonly", "workspace"):
         env = {"HOME": "/Users/fake", "PATH": "/usr/bin"}
-        worker._apply_sandbox_cache_env(env, effective_write_policy=pol, task_tmp_dir=task_tmp)
+        worker._apply_sandbox_cache_env(
+            env,
+            effective_write_policy=pol,
+            task_tmp_dir=task_tmp,
+            task_tmp_identity=identity,
+        )
         assert env["UV_CACHE_DIR"] == str(task_tmp / "uv-cache")
         assert env["XDG_CACHE_HOME"] == str(task_tmp / "xdg-cache")
         assert Path(env["UV_CACHE_DIR"]).is_dir()
@@ -175,7 +237,12 @@ def test_apply_sandbox_cache_env_policies(tmp_path: Path) -> None:
 
     # 2. explicit non-empty values are preserved; blank strings are overridden
     env_custom = {"UV_CACHE_DIR": "/custom/uv", "XDG_CACHE_HOME": "   "}
-    worker._apply_sandbox_cache_env(env_custom, effective_write_policy="workspace", task_tmp_dir=task_tmp)
+    worker._apply_sandbox_cache_env(
+        env_custom,
+        effective_write_policy="workspace",
+        task_tmp_dir=task_tmp,
+        task_tmp_identity=identity,
+    )
     assert env_custom["UV_CACHE_DIR"] == "/custom/uv"
     assert env_custom["XDG_CACHE_HOME"] == str(task_tmp / "xdg-cache")
 
@@ -185,7 +252,31 @@ def test_apply_sandbox_cache_env_policies(tmp_path: Path) -> None:
     assert "UV_CACHE_DIR" not in env_host
     assert "XDG_CACHE_HOME" not in env_host
 
-    # 4. never mutates os.environ
+    # 4. Identity mismatch (parent replaced) -> fail-closed IsolationError
+    with pytest.raises(isolation.IsolationError, match="identity mismatch"):
+        worker._apply_sandbox_cache_env(
+            {},
+            effective_write_policy="workspace",
+            task_tmp_dir=task_tmp,
+            task_tmp_identity=(st.st_dev, st.st_ino + 999999),
+        )
+
+    # 5. Missing parent dir is NOT recreated (fail-closed)
+    missing_dir = tmp_path / "missing_parent" / "task_tmp"
+    with pytest.raises(isolation.IsolationError):
+        worker._apply_sandbox_cache_env({}, effective_write_policy="workspace", task_tmp_dir=missing_dir)
+    assert not missing_dir.parent.exists()
+
+    # 6. Symlink cache subdir is rejected fail-closed
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.mkdir(mode=0o700)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (sym_parent / "uv-cache").symlink_to(elsewhere)
+    with pytest.raises(isolation.IsolationError, match="symlink"):
+        worker._apply_sandbox_cache_env({}, effective_write_policy="workspace", task_tmp_dir=sym_parent)
+
+    # 7. never mutates os.environ
     assert dict(os.environ) == orig_os_env
 
 
@@ -198,16 +289,11 @@ def test_worker_shell_task_gets_writable_cache_dirs(tmp_path: Path, monkeypatch:
     monkeypatch.delenv("UV_CACHE_DIR", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
 
-    monkeypatch.setattr(
-        isolation,
-        "wrap_command_with_isolation",
-        lambda argv, **kwargs: (list(argv), None),
-    )
-    monkeypatch.setattr(
-        isolation,
-        "check_isolation_backend_ready",
-        lambda policy, cfg: None,
-    )
+    use_real_seatbelt = _seatbelt_available()
+    if not use_real_seatbelt:
+        monkeypatch.setattr(isolation, "wrap_command_with_isolation", lambda argv, **kwargs: (list(argv), None))
+        monkeypatch.setattr(isolation, "check_isolation_backend_ready", lambda policy, cfg: None)
+
     cfg = config.WorkerConfig(bus_dir=bus)
     iso_cfg = isolation.IsolationConfig(
         default_policy="workspace",
@@ -216,23 +302,59 @@ def test_worker_shell_task_gets_writable_cache_dirs(tmp_path: Path, monkeypatch:
         allowed_project_roots=(str(proj),),
     )
     w = worker.GCmcpWorker(cfg, isolation_config=iso_cfg)
-    monkeypatch.setattr(w, "_reverify_runner_cwd_identity", lambda *a, **kw: None)
-    t, _ = db.enqueue_task(
-        runner="shell",
-        prompt='printf "%s|%s" "$UV_CACHE_DIR" "$XDG_CACHE_HOME" && touch "$UV_CACHE_DIR/ok" "$XDG_CACHE_HOME/ok"',
-        cwd=str(proj),
-        mode="workspace",
-        bus_dir=bus,
+    if not use_real_seatbelt:
+        monkeypatch.setattr(w, "_reverify_runner_cwd_identity", lambda *a, **kw: None)
+
+    # 1. workspace mode: cache dirs writable; under real Seatbelt bus_dir write is denied
+    probe_cmd = (
+        'printf "%s|%s" "$UV_CACHE_DIR" "$XDG_CACHE_HOME" '
+        '&& touch "$UV_CACHE_DIR/ok" "$XDG_CACHE_HOME/ok"'
     )
+    if use_real_seatbelt:
+        probe_cmd += f' && ! touch "{bus}/should_fail"'
+    t, _ = db.enqueue_task(runner="shell", prompt=probe_cmd, cwd=str(proj), mode="workspace", bus_dir=bus)
     claimed = db.claim_next_task(bus_dir=bus)
     assert claimed is not None and claimed["id"] == t["id"]
     w.execute_task(claimed)
     done = db.get_task(t["id"], bus_dir=bus)
-    assert done is not None and done["status"] == "done" and done["exit_code"] == 0
+    assert done is not None and done["status"] == "done" and done["exit_code"] == 0, f"done={done}"
     parts = (done["summary"] or "").split("|")
     assert len(parts) == 2
     assert parts[0].endswith("/uv-cache")
     assert parts[1].endswith("/xdg-cache")
+
+    # 2. readonly policy under real Seatbelt: cache dirs still writable, project write denied
+    if use_real_seatbelt:
+        ro_cmd = (
+            'touch "$UV_CACHE_DIR/ro_ok" "$XDG_CACHE_HOME/ro_ok" '
+            f'&& ! touch "{proj}/ro_blocked" && echo RO_CACHE_OK'
+        )
+        t_ro, _ = db.enqueue_task(
+            runner="shell",
+            prompt=ro_cmd,
+            cwd=str(proj),
+            mode="workspace",
+            write_policy="readonly",
+            bus_dir=bus,
+        )
+        c_ro = db.claim_next_task(bus_dir=bus)
+        assert c_ro is not None and c_ro["id"] == t_ro["id"]
+        w.execute_task(c_ro)
+        d_ro = db.get_task(t_ro["id"], bus_dir=bus)
+        assert d_ro is not None and d_ro["status"] == "done" and "RO_CACHE_OK" in (d_ro["summary"] or "")
+
+    # 3. Cache dir creation failure aborts fail-closed without launching subprocess
+    def _boom(*args, **kwargs):
+        raise isolation.IsolationError("simulated cache dir tamper")
+
+    monkeypatch.setattr(worker, "_apply_sandbox_cache_env", _boom)
+    t_fail, _ = db.enqueue_task(runner="shell", prompt="echo SHOULD_NOT_RUN", cwd=str(proj), mode="workspace", bus_dir=bus)
+    c_fail = db.claim_next_task(bus_dir=bus)
+    assert c_fail is not None
+    w.execute_task(c_fail)
+    d_fail = db.get_task(t_fail["id"], bus_dir=bus)
+    assert d_fail is not None and d_fail["status"] == "failed" and d_fail["failure_class"] == "policy_denied"
+    assert "SHOULD_NOT_RUN" not in (d_fail["summary"] or "")
 
 
 # ---------------------------------------------------------------------------
@@ -247,12 +369,13 @@ def test_gh_readonly_pre_flags_and_hints() -> None:
         "gh --repo ctrlshiftaltdel/GCmcp pr checks 42 --watch",
         "gh --repo=ctrlshiftaltdel/GCmcp issue list",
         "gh -R owner.name/repo_1.2 workflow view ci.yml",
+        "gh pr view 123 -R owner/repo",
     ):
         ok, reason = verify_readonly_shell_command(cmd)
         assert ok is True, f"expected ok for {cmd!r}, got {reason}"
         assert reason is None
 
-    # Rejected gh forms
+    # Rejected gh forms (including external-side-effect trailing flags --web / -w)
     for bad in (
         "gh -R",
         "gh -R badslug pr view 1",
@@ -262,15 +385,24 @@ def test_gh_readonly_pre_flags_and_hints() -> None:
         "gh --hostname github.com pr view 1",
         "gh -R owner/repo pr merge 1",
         "gh -R owner/repo",
+        "gh pr view 123 --web",
+        "gh -R owner/repo pr view 123 --web",
+        "gh -R owner/repo pr view 123 -w",
+        "gh pr list -w",
+        "gh pr view 123 --repo=owner/repo/extra",
+        "gh pr view 123 -Rbadslug",
     ):
         ok, reason = verify_readonly_shell_command(bad)
         assert ok is False, f"expected reject for {bad!r}"
         assert reason
 
-    # Actionable hint for inline env var prefix (even with slashes in path!)
-    ok_env, reason_env = verify_readonly_shell_command("XDG_CACHE_HOME=/tmp/x git status")
+    # Actionable hint for inline env var prefix with secret value REDACTED
+    secret = "ghp_SUPER_SECRET_TOKEN_987654"
+    ok_env, reason_env = verify_readonly_shell_command(f"GH_TOKEN={secret} git status")
     assert ok_env is False
     assert reason_env is not None
+    assert "GH_TOKEN=<redacted>" in reason_env
+    assert secret not in reason_env
     assert "UV_CACHE_DIR/XDG_CACHE_HOME" in reason_env
 
     # Actionable hint for shell operators
@@ -284,28 +416,44 @@ def test_run_host_command_strict_read_only(tmp_path: Path, monkeypatch: pytest.M
     bus = tmp_path / "bus"
     proj = tmp_path / "proj"
     proj.mkdir()
+    (proj / ".git").mkdir()
     db.init_db(bus)
     monkeypatch.setenv("GCMCP_BUS_DIR", str(bus))
 
-    # 1. strict_read_only=True rejects unverified command without enqueuing
-    with pytest.raises(ValueError, match="strict_read_only rejected command"):
+    # 1. strict_read_only=True ALONE (without read_only=True) rejects non-allowlisted command without enqueuing
+    secret = "sk-secret-value-xyz"
+    with pytest.raises(ValueError, match="strict_read_only rejected command") as exc_info:
         asyncio.run(
             mcp_server.run_host_command(
-                command="git status | head -n 1",
+                command=f"API_KEY={secret} git status",
                 cwd=str(proj),
-                read_only=True,
                 strict_read_only=True,
                 wait_seconds=0,
             )
         )
+    assert secret not in str(exc_info.value)
+    assert "API_KEY=<redacted>" in str(exc_info.value)
     assert db.list_tasks(limit=10, bus_dir=bus) == []
 
-    # 2. strict_read_only=True accepts verified command
+    # 2. strict_read_only=True conflicts with write_policy='workspace' or 'host' (no enqueue)
+    for bad_wp in ("workspace", "host"):
+        with pytest.raises(ValueError, match="conflicts with write_policy"):
+            asyncio.run(
+                mcp_server.run_host_command(
+                    command="git status",
+                    cwd=str(proj),
+                    strict_read_only=True,
+                    write_policy=bad_wp,
+                    wait_seconds=0,
+                )
+            )
+    assert db.list_tasks(limit=10, bus_dir=bus) == []
+
+    # 3. strict_read_only=True ALONE accepts allowlisted command and sets mode='read_only', read_only=True
     res_ok = asyncio.run(
         mcp_server.run_host_command(
             command="gh -R owner/repo pr view 1",
             cwd=str(proj),
-            read_only=True,
             strict_read_only=True,
             wait_seconds=0,
         )
@@ -314,10 +462,10 @@ def test_run_host_command_strict_read_only(tmp_path: Path, monkeypatch: pytest.M
     assert res_ok["read_only"] is True
     assert res_ok["read_only_downgraded"] is False
 
-    # 3. strict_read_only=False preserves downgrade behavior
+    # 4. strict_read_only=False preserves downgrade behavior and redacts inline env secret
     res_dg = asyncio.run(
         mcp_server.run_host_command(
-            command="XDG_CACHE_HOME=/tmp/x git status",
+            command=f"GH_TOKEN={secret} git status",
             cwd=str(proj),
             read_only=True,
             strict_read_only=False,
@@ -326,10 +474,11 @@ def test_run_host_command_strict_read_only(tmp_path: Path, monkeypatch: pytest.M
     )
     assert res_dg["mode"] == "workspace"
     assert res_dg["read_only_downgraded"] is True
-    assert "UV_CACHE_DIR/XDG_CACHE_HOME" in (res_dg["read_only_reason"] or "")
+    assert secret not in (res_dg["read_only_reason"] or "")
+    assert "GH_TOKEN=<redacted>" in (res_dg["read_only_reason"] or "")
 
 
-def test_queue_wait_run_seconds_and_blocking_diagnosis(tmp_path: Path) -> None:
+def test_queue_wait_run_seconds_and_blocking_diagnosis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bus = tmp_path / "bus"
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -374,7 +523,7 @@ def test_queue_wait_run_seconds_and_blocking_diagnosis(tmp_path: Path) -> None:
     db.cancel_task(t_w3["id"], bus_dir=bus)
     db.cancel_task(t_r2["id"], bus_dir=bus)
 
-    # 3. session_lock on separate projects/read_only
+    # 3. session_lock
     db.register_session_binding("sess-obs-1", "codex", str(proj), policy_domain="restricted", bus_dir=bus)
     t_s1, _ = db.enqueue_task(runner="codex", prompt="p1", cwd=str(proj), mode="read_only", session_id="sess-obs-1", bus_dir=bus)
     db.claim_next_task(bus_dir=bus)
@@ -383,7 +532,7 @@ def test_queue_wait_run_seconds_and_blocking_diagnosis(tmp_path: Path) -> None:
     db.complete_task(task_id=t_s1["id"], status="done", exit_code=0, summary="ok", bus_dir=bus)
     db.cancel_task(t_s2["id"], bus_dir=bus)
 
-    # 4. file_presolve & file_presolve_barrier
+    # 4. file_presolve & file_presolve_barrier (active non-expired)
     t_f1, _ = db.enqueue_file_task(
         op="patch",
         target_path=str(proj / "a.txt"),
@@ -394,6 +543,74 @@ def test_queue_wait_run_seconds_and_blocking_diagnosis(tmp_path: Path) -> None:
     t_after, _ = db.enqueue_task(runner="shell", prompt="ls", cwd=str(proj), mode="read_only", read_only=True, bus_dir=bus)
     assert db.inspect_pending_task_block(t_f1["id"], bus_dir=bus) == ("file_presolve", None)
     assert db.inspect_pending_task_block(t_after["id"], bus_dir=bus) == ("file_presolve_barrier", t_f1["id"])
+
+    # 5. Expired queued file task does NOT erect file_presolve_barrier (matches claim_next_task!)
+    past_ms = db.now_ms() - 5000
+    with db._db_conn(bus) as conn:
+        conn.execute("UPDATE file_tasks SET deadline_ms = ? WHERE task_id = ?;", (past_ms, t_f1["id"]))
+    assert db.inspect_pending_task_block(t_f1["id"], bus_dir=bus) == (None, None)
+    assert db.inspect_pending_task_block(t_after["id"], bus_dir=bus) == (None, None)
+    claimed_after = db.claim_next_task(bus_dir=bus)
+    assert claimed_after is not None and claimed_after["id"] == t_after["id"]
+    db.complete_task(task_id=t_after["id"], status="done", exit_code=0, summary="ok", bus_dir=bus)
+
+    # 6. Expired ready file write task does NOT erect writer_waiting (matches claim_next_task!)
+    t_f2, _ = db.enqueue_file_task(
+        op="patch",
+        target_path=str(proj / "b.txt"),
+        request_payload={"op": "patch", "path": str(proj / "b.txt")},
+        dry_run=False,
+        bus_dir=bus,
+    )
+    mkey = config.path_comparison_key(proj)
+    assert db.mark_file_task_ready(t_f2["id"], canonical_root=str(proj), mutex_key=mkey, bus_dir=bus)
+    t_after2, _ = db.enqueue_task(runner="shell", prompt="pwd", cwd=str(proj), mode="read_only", read_only=True, bus_dir=bus)
+    assert db.inspect_pending_task_block(t_after2["id"], bus_dir=bus) == ("writer_waiting", t_f2["id"])
+    with db._db_conn(bus) as conn:
+        conn.execute("UPDATE file_tasks SET deadline_ms = ? WHERE task_id = ?;", (past_ms, t_f2["id"]))
+    assert db.inspect_pending_task_block(t_after2["id"], bus_dir=bus) == (None, None)
+    claimed_after2 = db.claim_next_task(bus_dir=bus)
+    assert claimed_after2 is not None and claimed_after2["id"] == t_after2["id"]
+    db.complete_task(task_id=t_after2["id"], status="done", exit_code=0, summary="ok", bus_dir=bus)
+
+    # 7. Single-snapshot transaction consistency: concurrent claim between running/pending queries
+    t_snap1, _ = db.enqueue_task(runner="shell", prompt="echo s1", cwd=str(proj), mode="workspace", bus_dir=bus)
+    t_snap2, _ = db.enqueue_task(runner="shell", prompt="echo s2", cwd=str(proj), mode="workspace", bus_dir=bus)
+    orig_ro = db._db_conn_readonly
+    in_tx_states: list[bool] = []
+
+    class _SpyConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+            self._claimed_concurrent = False
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(self, sql: str, *args, **kwargs):
+            if "FROM tasks" in sql:
+                in_tx_states.append(self._inner.in_transaction)
+            res = self._inner.execute(sql, *args, **kwargs)
+            if "WHERE status = 'running'" in sql and not self._claimed_concurrent:
+                self._claimed_concurrent = True
+                # Mutate on a separate connection mid-inspection: snapshot isolation must still see t_snap1 as pending!
+                db.claim_next_task(bus_dir=bus)
+            return res
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _spy_ro(bdir, **kw):
+        with orig_ro(bdir, **kw) as c:
+            yield _SpyConn(c)
+
+    monkeypatch.setattr(db, "_db_conn_readonly", _spy_ro)
+    snap_reason, snap_blocker = db.inspect_pending_task_block(t_snap2["id"], bus_dir=bus)
+    assert all(in_tx_states) and len(in_tx_states) >= 3
+    # Because of BEGIN snapshot isolation, t_snap1 did NOT vanish between the two SELECTs!
+    assert snap_reason == "writer_waiting"
+    assert snap_blocker == t_snap1["id"]
 
 
 # ---------------------------------------------------------------------------
@@ -417,7 +634,10 @@ def test_launcher_readonly_shared_lock_and_fail_closed(tmp_path: Path) -> None:
     lock_file = inst_root / ".gcmcp-maintenance.lock"
     lock_file.write_text("", encoding="utf-8")
 
-    # Fake .venv/bin/python verifies that LOCK_EX fails (because LOCK_SH is inherited across exec!)
+    # Fake .venv/bin/python verifies:
+    # 1) Inherited lock FD is opened O_RDONLY (O_ACCMODE == O_RDONLY)
+    # 2) Inherited lock FD inode matches lock_file inode
+    # 3) LOCK_EX fails (because LOCK_SH is active & inherited across exec)
     _make_fake_target_script(
         inst_root / ".venv" / "bin" / "python",
         """
@@ -425,6 +645,11 @@ import fcntl, os, sys
 lock_path = sys.argv[-1]
 fd_env = os.environ.get("GCMCP_MAINT_LOCK_FD")
 assert fd_env and fd_env.isdigit(), f"missing lock fd env: {fd_env}"
+inherited_fd = int(fd_env)
+fl = fcntl.fcntl(inherited_fd, fcntl.F_GETFL)
+accmode = fl & os.O_ACCMODE
+assert accmode == os.O_RDONLY, f"expected O_RDONLY, got accmode={accmode}"
+assert os.fstat(inherited_fd).st_ino == os.stat(lock_path).st_ino, "lock inode mismatch"
 fd = os.open(lock_path, os.O_RDONLY)
 try:
     try:
@@ -432,14 +657,15 @@ try:
         print("LOCK_EX_UNEXPECTEDLY_SUCCEEDED")
         sys.exit(99)
     except BlockingIOError:
-        print("LOCK_SH_ACTIVE")
+        print("LOCK_SH_RDONLY_VERIFIED")
         sys.exit(0)
 finally:
     os.close(fd)
 """,
     )
 
-    # 1. Read-only subcommand succeeds even when install_root is 0o555 (no write perm!)
+    # 1. Read-only subcommand succeeds even when BOTH install_root (0o555) AND lock_file (0o444) are read-only!
+    os.chmod(lock_file, 0o444)
     os.chmod(inst_root, 0o555)
     try:
         env = dict(os.environ)
@@ -453,9 +679,10 @@ finally:
             check=False,
         )
         assert proc.returncode == 0, f"stdout={proc.stdout} stderr={proc.stderr}"
-        assert "LOCK_SH_ACTIVE" in proc.stdout
+        assert "LOCK_SH_RDONLY_VERIFIED" in proc.stdout
     finally:
         os.chmod(inst_root, 0o700)
+        os.chmod(lock_file, 0o600)
 
     # 2. When LOCK_EX is held, read-only subcommand exits 75 immediately without executing target
     ex_fd = os.open(str(lock_file), os.O_RDWR)
@@ -470,7 +697,7 @@ finally:
             check=False,
         )
         assert proc2.returncode == 75
-        assert "LOCK_SH_ACTIVE" not in proc2.stdout
+        assert "LOCK_SH_RDONLY_VERIFIED" not in proc2.stdout
     finally:
         os.close(ex_fd)
 
@@ -504,7 +731,23 @@ finally:
     assert proc4.returncode == 75
     lock_file.unlink()
 
-    # 5. Maintenance subcommand inside GCMCP_WORKER_CHILD=1 is still refused
+    # 5. FIFO at lock_path does NOT hang (O_NONBLOCK) and exits 75 fail-closed
+    os.mkfifo(str(lock_file))
+    try:
+        proc_fifo = subprocess.run(
+            [sys.executable, "-I", "-S", str(launcher_path), "cli", "doctor", str(lock_file)],
+            env=env_child,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        assert proc_fifo.returncode == 75
+        assert "LOCK_SH_RDONLY_VERIFIED" not in proc_fifo.stdout
+    finally:
+        lock_file.unlink()
+
+    # 6. Maintenance subcommand inside GCMCP_WORKER_CHILD=1 is still refused
     proc5 = subprocess.run(
         [sys.executable, "-I", "-S", str(launcher_path), "cli", "update"],
         env=env_child,
@@ -524,11 +767,20 @@ def test_readonly_sqlite_list_tasks_and_status_cli(
     bus = tmp_path / "bus"
     proj = tmp_path / "proj"
     proj.mkdir()
+    (proj / ".git").mkdir()
     db.init_db(bus)
     t, _ = db.enqueue_task(runner="shell", prompt="echo hi", cwd=str(proj), bus_dir=bus)
 
-    # Keep a live WAL connection open (simulating active Worker) so -shm exists
-    with db._db_conn(bus) as _live_conn:
+    # 1. Verify _db_conn_readonly sets PRAGMA query_only=1 and rejects writes
+    with db._db_conn_readonly(bus) as ro_conn:
+        assert int(ro_conn.execute("PRAGMA query_only;").fetchone()[0]) == 1
+        with pytest.raises(sqlite3.OperationalError):
+            ro_conn.execute("DELETE FROM tasks;")
+
+    # 2. Keepalive connection (as held by idle Worker) keeps WAL/SHM usable even when bus_dir=0555 & bus.db=0444
+    keepalive = db.open_wal_keepalive_conn(bus)
+    try:
+        os.chmod(bus / "bus.db", 0o444)
         os.chmod(bus, 0o555)
         try:
             tasks = db.list_tasks(limit=10, bus_dir=bus, read_only_conn=True)
@@ -541,34 +793,57 @@ def test_readonly_sqlite_list_tasks_and_status_cli(
             assert t["id"] in capsys.readouterr().out
         finally:
             os.chmod(bus, 0o700)
+            os.chmod(bus / "bus.db", 0o600)
+    finally:
+        keepalive.close()
 
-    # Verify _cmd_status handles sqlite3.OperationalError cleanly
-    def _raise_op(*args, **kwargs):
-        raise sqlite3.OperationalError("unable to open database file")
+    # 3. Real idle GCmcpWorker holds WAL/SHM alive so read-only status succeeds while bus_dir=0555
+    cfg = config.WorkerConfig(bus_dir=bus, heartbeat_interval=60.0, capabilities_interval=300.0)
+    iso_cfg = isolation.IsolationConfig(allowed_project_roots=(str(proj),))
+    w = worker.GCmcpWorker(cfg, isolation_config=iso_cfg)
+    th = threading.Thread(target=w.run_forever, daemon=True)
+    th.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while not (bus / "bus.db-shm").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (bus / "bus.db-shm").exists()
+        os.chmod(bus, 0o555)
+        try:
+            monkeypatch.setenv("GCMCP_BUS_DIR", str(bus))
+            rc_w = cli._cmd_status(10, None, None)
+            assert rc_w == 0
+            assert t["id"] in capsys.readouterr().out
+        finally:
+            os.chmod(bus, 0o700)
+    finally:
+        w.stop()
+        th.join(timeout=5.0)
 
-    monkeypatch.setenv("GCMCP_BUS_DIR", str(bus))
-    monkeypatch.setattr(db, "list_tasks", _raise_op)
-    rc_err = cli._cmd_status(10, None, None)
-    assert rc_err == 1
-    assert "Cannot read task database in read-only mode" in capsys.readouterr().err
+    # 4. After Worker stops and WAL/SHM are cleaned up, read-only bus_dir fails cleanly (exit 1, clear message)
+    assert not (bus / "bus.db-shm").exists()
+    os.chmod(bus, 0o555)
+    try:
+        monkeypatch.setenv("GCMCP_BUS_DIR", str(bus))
+        rc_no_shm = cli._cmd_status(10, None, None)
+        assert rc_no_shm == 1
+        assert "Cannot read task database in read-only mode" in capsys.readouterr().err
+    finally:
+        os.chmod(bus, 0o700)
 
 
 @pytest.mark.skipif(platform.system() != "Darwin" or not shutil.which("sandbox-exec"), reason="macOS sandbox-exec required")
 def test_readonly_cli_under_real_seatbelt_stage5(tmp_path: Path) -> None:
-    """Verify doctor/status/logs succeed under real macOS Seatbelt denying writes to bus_dir."""
-    # Skip if already inside a nested Seatbelt sandbox where sandbox-exec cannot nest
-    probe = subprocess.run(
-        ["sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if probe.returncode != 0:
+    """Verify doctor/status/logs succeed under production 5-stage SBPL denying writes to bus_dir & install_root."""
+    if not _seatbelt_available():
         pytest.skip("nested sandbox-exec unavailable in current environment")
 
     bus = tmp_path / "bus"
     proj = tmp_path / "proj"
     proj.mkdir()
+    (proj / ".git").mkdir()
+    task_tmp = tmp_path / "task_tmp"
+    task_tmp.mkdir(mode=0o700)
     db.init_db(bus)
     (bus / "logs" / "worker.log").write_text("worker started\n", encoding="utf-8")
     db.enqueue_task(runner="shell", prompt="echo sb", cwd=str(proj), bus_dir=bus)
@@ -579,32 +854,39 @@ def test_readonly_cli_under_real_seatbelt_stage5(tmp_path: Path) -> None:
     if not venv_python.is_file() or not (repo_root / ".gcmcp-maintenance.lock").is_file():
         pytest.skip("repo .venv or .gcmcp-maintenance.lock not present")
 
-    bus_real = os.path.realpath(str(bus))
-    repo_real = os.path.realpath(str(repo_root))
-    profile = (
-        f'(version 1)(allow default)'
-        f'(deny file-write* (subpath "{bus_real}"))'
-        f'(deny file-write* (subpath "{repo_real}"))'
+    iso_cfg = isolation.IsolationConfig(
+        default_policy="readonly",
+        max_policy="workspace",
+        allowed_project_roots=(str(proj),),
     )
+    protected = isolation.build_protected_paths(
+        bus_dir=bus,
+        runners=(),
+        allowed_project_roots=iso_cfg.allowed_project_roots,
+    )
+
+    bus_real = os.path.realpath(str(bus))
     env = dict(os.environ)
     env["GCMCP_BUS_DIR"] = bus_real
     env["GCMCP_WORKER_CHILD"] = "1"
+    env["TMPDIR"] = str(task_tmp)
 
-    # Keep a live WAL connection open (simulating active Worker)
-    with db._db_conn(bus) as _live_conn:
+    # Hold WAL keepalive connection (same as live idle Worker)
+    keepalive = db.open_wal_keepalive_conn(bus)
+    try:
         for subcmd in (["doctor", "--json"], ["status"], ["logs", "-n", "5"]):
+            raw_cmd = [sys.executable, "-I", "-S", str(launcher_path), "cli", *subcmd]
+            wrapped_cmd, _sbpl = isolation.wrap_command_with_isolation(
+                raw_cmd,
+                policy="readonly",
+                project_root=proj,
+                task_tmp_dir=task_tmp,
+                bus_dir=bus,
+                config=iso_cfg,
+                protected=protected,
+            )
             proc = subprocess.run(
-                [
-                    "sandbox-exec",
-                    "-p",
-                    profile,
-                    sys.executable,
-                    "-I",
-                    "-S",
-                    str(launcher_path),
-                    "cli",
-                    *subcmd,
-                ],
+                wrapped_cmd,
                 env=env,
                 capture_output=True,
                 text=True,
@@ -612,3 +894,5 @@ def test_readonly_cli_under_real_seatbelt_stage5(tmp_path: Path) -> None:
                 check=False,
             )
             assert proc.returncode == 0, f"subcmd={subcmd} rc={proc.returncode} out={proc.stdout} err={proc.stderr}"
+    finally:
+        keepalive.close()
