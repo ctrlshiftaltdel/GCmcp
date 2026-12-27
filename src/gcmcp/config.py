@@ -19,6 +19,9 @@ MAINT_LOCK_FILENAME = ".gcmcp-maintenance.lock"
 MAINT_COORD_LOCK_FILENAME = ".gcmcp-maint-coord.lock"
 INSTALL_MANIFEST_FILENAME = ".gcmcp-install-manifest.json"
 RELEASE_META_FILENAME = ".gcmcp-release-meta.json"
+DEFAULT_PRUNE_KEEP_DAYS = 7
+DEFAULT_PRUNE_KEEP_MIN = 50
+DEFAULT_PRUNE_MAX_TASKS = 5000
 
 VALID_WAKE_MODES = ("auto", "kqueue", "poll")
 NETWORK_FS_TYPES = frozenset({"smbfs", "nfs", "afpfs", "webdav", "cifs", "fuse.sshfs", "nfs4"})
@@ -704,8 +707,9 @@ class WorkerConfig:
     heartbeat_interval: float = 20.0
     capabilities_interval: float = 300.0
     prune_interval: float = 3600.0
-    prune_keep_days: int = 14
-    prune_keep_min: int = 50
+    prune_keep_days: int = DEFAULT_PRUNE_KEEP_DAYS
+    prune_keep_min: int = DEFAULT_PRUNE_KEEP_MIN
+    prune_max_tasks: int = DEFAULT_PRUNE_MAX_TASKS
     max_agent_workers: int = 3
     max_shell_workers: int = 4
     max_file_workers: int = 4
@@ -724,8 +728,9 @@ class WorkerConfig:
             heartbeat_interval=parse_env_float("GCMCP_HEARTBEAT_INTERVAL", 20.0, minimum=1.0, maximum=120.0),
             capabilities_interval=parse_env_float("GCMCP_CAPABILITIES_INTERVAL", 300.0, minimum=5.0, maximum=3600.0),
             prune_interval=parse_env_float("GCMCP_PRUNE_INTERVAL", 3600.0, minimum=60.0, maximum=86400.0),
-            prune_keep_days=parse_env_int("GCMCP_PRUNE_KEEP_DAYS", 14, minimum=1, maximum=365),
-            prune_keep_min=parse_env_int("GCMCP_PRUNE_KEEP_MIN", 50, minimum=10, maximum=10000),
+            prune_keep_days=parse_env_int("GCMCP_PRUNE_KEEP_DAYS", DEFAULT_PRUNE_KEEP_DAYS, minimum=1, maximum=365),
+            prune_keep_min=parse_env_int("GCMCP_PRUNE_KEEP_MIN", DEFAULT_PRUNE_KEEP_MIN, minimum=10, maximum=10000),
+            prune_max_tasks=parse_env_int("GCMCP_PRUNE_MAX_TASKS", DEFAULT_PRUNE_MAX_TASKS, minimum=0, maximum=100000),
             max_agent_workers=parse_env_int("GCMCP_MAX_AGENT_WORKERS", 3, minimum=1, maximum=16),
             max_shell_workers=parse_env_int("GCMCP_MAX_SHELL_WORKERS", 4, minimum=1, maximum=16),
             max_file_workers=parse_env_int("GCMCP_MAX_FILE_WORKERS", 4, minimum=1, maximum=16),

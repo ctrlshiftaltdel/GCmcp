@@ -18,6 +18,7 @@ import sys
 MAINT_LOCK_FILENAME = ".gcmcp-maintenance.lock"
 RELEASE_META_FILENAME = ".gcmcp-release-meta.json"
 MAINT_SUBCOMMANDS = ("update", "restart", "uninstall")
+READONLY_CLI_SUBCOMMANDS = frozenset({"doctor", "status", "logs"})
 MODE_TO_MODULE = {
     "cli": "gcmcp.cli",
     "worker": "gcmcp.worker",
@@ -90,11 +91,36 @@ def main(argv: list[str] | None = None) -> None:
 
     # Runtime entrypoints: acquire non-blocking shared lock on `.gcmcp-maintenance.lock` BEFORE loading `.venv`.
     lock_path = install_root / MAINT_LOCK_FILENAME
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    readonly_cli = mode == "cli" and bool(rest) and rest[0] in READONLY_CLI_SUBCOMMANDS
+    worker_child = os.environ.get("GCMCP_WORKER_CHILD") == "1"
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if readonly_cli:
+        try:
+            lock_fd = os.open(str(lock_path), os.O_RDONLY | nofollow)
+        except FileNotFoundError:
+            if worker_child:
+                _fail(f"Maintenance lock missing inside Worker child process: {lock_path}", code=75)
+            try:
+                lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | nofollow, 0o600)
+            except OSError as exc:
+                _fail(f"Unable to open maintenance lock {lock_path}: {exc}", code=75)
+        except OSError as exc:
+            _fail(f"Unable to open maintenance lock {lock_path}: {exc}", code=75)
+    else:
+        flags = os.O_RDWR | os.O_CREAT | nofollow
+        try:
+            lock_fd = os.open(str(lock_path), flags, 0o600)
+        except OSError as exc:
+            _fail(f"Unable to open maintenance lock {lock_path}: {exc}", code=75)
+
     try:
-        lock_fd = os.open(str(lock_path), flags, 0o600)
+        st = os.fstat(lock_fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            os.close(lock_fd)
+            _fail(f"Refusing non-regular or untrusted maintenance lock {lock_path}", code=75)
     except OSError as exc:
-        _fail(f"Unable to open maintenance lock {lock_path}: {exc}", code=75)
+        os.close(lock_fd)
+        _fail(f"Failed inspecting maintenance lock {lock_path}: {exc}", code=75)
 
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)

@@ -84,7 +84,7 @@ gcmcp doctor
 gcmcp doctor [--json]                  # 检查环境、Worker 心跳、沙盒隔离与 Runner 状态
 gcmcp status [--limit 10]              # 查看 Worker 状态与近期任务列表
 gcmcp logs [task_id] [-n 60]           # 查看 Worker 日志或指定任务日志
-gcmcp clean [--days 14] [--dry-run]    # 清理过期终态任务与日志文件
+gcmcp clean [--days 7] [--dry-run]     # 清理过期终态任务与日志文件
 gcmcp restart                          # 排空任务并重启 LaunchAgent Worker
 gcmcp update [--check] [--version TAG] # 安全离线升级（纯运行时自动拉取 Release，源码模式 git pull + uv sync）
 gcmcp uninstall                        # 卸载服务与运行时（默认保留 ~/.gcmcp 历史数据）

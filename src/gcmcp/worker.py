@@ -76,6 +76,29 @@ _GATE_EXEC_SCRIPT = (
 )
 
 
+def _apply_sandbox_cache_env(
+    task_env: dict[str, str],
+    *,
+    effective_write_policy: str,
+    task_tmp_dir: Path,
+) -> None:
+    """Inject writable per-task cache dirs for restricted sandbox tasks when unset or blank.
+
+    Preserves explicit non-empty UV_CACHE_DIR / XDG_CACHE_HOME values, leaves `host` policy
+    untouched, and never alters HOME, XDG_CONFIG_HOME, GH_CONFIG_DIR, or CODEX_HOME.
+    """
+    if effective_write_policy not in ("readonly", "workspace"):
+        return
+    for env_key, subdir in (
+        ("UV_CACHE_DIR", "uv-cache"),
+        ("XDG_CACHE_HOME", "xdg-cache"),
+    ):
+        if not str(task_env.get(env_key) or "").strip():
+            cache_dir = task_tmp_dir / subdir
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            task_env[env_key] = str(cache_dir)
+
+
 def _format_bounded_summary(prefix: str, body: str, max_chars: int = 4000) -> str:
     """Combine `prefix` + `body` within `max_chars` while preserving any trailing `[hint] ...` line."""
     combined = f"{prefix}{body}"
@@ -847,6 +870,7 @@ class GCmcpWorker:
                     db.prune_tasks(
                         keep_days=self.config.prune_keep_days,
                         keep_min=self.config.prune_keep_min,
+                        max_tasks=self.config.prune_max_tasks,
                         bus_dir=self.config.bus_dir,
                     )
                 except Exception as exc:
@@ -1507,6 +1531,11 @@ class GCmcpWorker:
                     "GOTMPDIR": str(task_tmp_dir),
                     "GCMCP_WORKER_CHILD": "1",
                 }
+                _apply_sandbox_cache_env(
+                    task_env,
+                    effective_write_policy=policy.effective_write_policy,
+                    task_tmp_dir=task_tmp_dir,
+                )
                 if policy.effective_write_policy == "readonly":
                     task_env["GIT_OPTIONAL_LOCKS"] = "0"
 

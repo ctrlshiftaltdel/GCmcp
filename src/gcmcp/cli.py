@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
+import sqlite3
 import stat as stat_mod
 import subprocess
 import sys
@@ -284,7 +285,17 @@ def _cmd_status(limit: int, status: str | None, runner: str | None) -> int:
     alive, hb_age = mcp_server.compute_worker_liveness(caps)
     print(f"Worker: {'ONLINE' if alive else 'OFFLINE'}" + (f" (heartbeat {hb_age}s ago)" if hb_age is not None else ""))
 
-    tasks = db.list_tasks(limit=limit, status=status or None, runner=runner or None, bus_dir=bus_dir)
+    try:
+        tasks = db.list_tasks(
+            limit=limit,
+            status=status or None,
+            runner=runner or None,
+            bus_dir=bus_dir,
+            read_only_conn=True,
+        )
+    except sqlite3.OperationalError as exc:
+        print(f"Cannot read task database in read-only mode: {exc}", file=sys.stderr)
+        return 1
     if not tasks:
         print("No tasks found.")
         return 0
@@ -352,12 +363,13 @@ def _cmd_logs(task_id: str | None, lines: int) -> int:
     return 0
 
 
-def _cmd_clean(days: int, keep_min: int, dry_run: bool) -> int:
-    res = db.prune_tasks(keep_days=days, keep_min=keep_min, dry_run=dry_run)
+def _cmd_clean(days: int, keep_min: int, max_tasks: int, dry_run: bool) -> int:
+    res = db.prune_tasks(keep_days=days, keep_min=keep_min, max_tasks=max_tasks, dry_run=dry_run)
     prefix = "[dry-run] Would prune" if dry_run else "Pruned"
     print(
         f"{prefix} {res['deleted_tasks']} task(s) and {res['deleted_logs']} log file(s) "
-        f"({_format_bytes(res['freed_bytes'])}; retention={res['keep_days']}d, keep_min={res['keep_min']})."
+        f"({_format_bytes(res['freed_bytes'])}; retention={res['keep_days']}d, "
+        f"keep_min={res['keep_min']}, max_tasks={res['max_tasks']})."
     )
     return 0
 
@@ -467,8 +479,9 @@ def main(argv: list[str] | None = None) -> None:
     p_log.add_argument("--lines", "-n", type=int, default=60)
 
     p_clean = sub.add_parser("clean", help="Prune old terminal tasks and log files.")
-    p_clean.add_argument("--days", type=int, default=14)
-    p_clean.add_argument("--keep-min", type=int, default=50)
+    p_clean.add_argument("--days", type=int, default=config.DEFAULT_PRUNE_KEEP_DAYS)
+    p_clean.add_argument("--keep-min", type=int, default=config.DEFAULT_PRUNE_KEEP_MIN)
+    p_clean.add_argument("--max-tasks", type=int, default=config.DEFAULT_PRUNE_MAX_TASKS)
     p_clean.add_argument("--dry-run", action="store_true")
 
     sub.add_parser("restart", help="Restart macOS LaunchAgent Worker.")
@@ -503,7 +516,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "logs":
         sys.exit(_cmd_logs(args.task_id, args.lines))
     elif args.command == "clean":
-        sys.exit(_cmd_clean(args.days, args.keep_min, args.dry_run))
+        sys.exit(_cmd_clean(args.days, args.keep_min, args.max_tasks, args.dry_run))
     elif args.command == "restart":
         sys.exit(_cmd_restart())
     elif args.command == "update":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 from typing import Literal, Mapping
@@ -25,6 +26,8 @@ from gcmcp.runners.base import (
 
 # Shell metacharacters/expansion triggers that disqualify a command from verified read-only mutex exemption.
 _UNSAFE_SHELL_TOKENS = (";", "&&", "||", "|", ">", "<", "`", "$(", "$", "{", "}", "\n", "\r", "&")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_GH_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 # Strictly read-only commands (NOTE: `env` is intentionally excluded because `env <cmd>` executes arbitrary commands).
 _SIMPLE_READONLY_CMDS = frozenset({
@@ -221,6 +224,46 @@ def _verify_git_readonly(argv: list[str]) -> tuple[bool, str | None]:
     return True, None
 
 
+def _is_valid_gh_repo(value: str) -> bool:
+    if not value or not _GH_REPO_SLUG_RE.fullmatch(value):
+        return False
+    owner, repo = value.split("/", 1)
+    if owner in (".", "..") or repo in (".", ".."):
+        return False
+    if owner.startswith("-") or repo.startswith("-"):
+        return False
+    return True
+
+
+def _verify_gh_readonly(argv: list[str]) -> tuple[bool, str | None]:
+    idx = 1
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok in ("-R", "--repo"):
+            if idx + 1 >= len(argv):
+                return False, f"gh flag {tok!r} requires an owner/repo value"
+            repo_val = argv[idx + 1]
+            if not _is_valid_gh_repo(repo_val):
+                return False, f"gh flag {tok!r} has invalid repository slug {repo_val!r}"
+            idx += 2
+            continue
+        if tok.startswith("--repo="):
+            repo_val = tok.split("=", 1)[1]
+            if not _is_valid_gh_repo(repo_val):
+                return False, f"gh flag '--repo' has invalid repository slug {repo_val!r}"
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            return False, f"gh global flag {tok!r} is not allowed in read-only mode"
+        break
+    if idx + 1 < len(argv) and (argv[idx], argv[idx + 1]) in _GH_READONLY_PAIRS:
+        return True, None
+    if idx < len(argv):
+        pair_preview = " ".join(argv[idx : idx + 2])
+        return False, f"gh subcommand {pair_preview!r} is not in read-only allowlist"
+    return False, "gh missing read-only subcommand"
+
+
 def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
     """Verify whether a single-line shell command is strictly read-only for mutex exemption.
 
@@ -231,7 +274,11 @@ def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
         return False, "empty command"
     for tok in _UNSAFE_SHELL_TOKENS:
         if tok in cmd:
-            return False, f"contains shell operator or multiline token {tok!r}"
+            return (
+                False,
+                f"contains shell operator or multiline token {tok!r} "
+                "(read_only allowlist only accepts a single command without pipes, redirects, or chaining)",
+            )
     try:
         argv = shlex.split(cmd)
     except ValueError as exc:
@@ -240,6 +287,15 @@ def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
         return False, "empty argv"
 
     raw_prog = argv[0]
+
+    # Inline env var assignments (e.g. XDG_CACHE_HOME=/tmp ...) are rejected with an actionable hint.
+    if _ENV_ASSIGN_RE.match(raw_prog):
+        return (
+            False,
+            f"inline environment assignment {raw_prog!r} is not allowed in read-only mode "
+            "(sandboxed tasks already get writable UV_CACHE_DIR/XDG_CACHE_HOME automatically; "
+            "omit inline VAR=... prefixes for read-only commands)",
+        )
 
     # Trusted installed wait_pr_ci.sh helper (absolute realpath match only).
     if Path(raw_prog).name == "wait_pr_ci.sh":
@@ -272,9 +328,7 @@ def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
         return _verify_git_readonly(argv)
 
     if prog == "gh":
-        if len(argv) >= 3 and (argv[1], argv[2]) in _GH_READONLY_PAIRS:
-            return True, None
-        return False, "gh subcommand is not in read-only allowlist"
+        return _verify_gh_readonly(argv)
 
     return False, f"command {prog!r} is not in the verified read-only allowlist"
 
