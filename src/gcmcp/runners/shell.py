@@ -326,8 +326,9 @@ def _verify_gh_readonly(argv: list[str]) -> tuple[bool, str | None]:
                         return False, f"gh flag '-R' has invalid repository slug {repo_val!r}"
                     break
                 if ch in value_flags:
-                    if pos + 1 == len(arg) and j + 1 < len(rest):
-                        j += 1
+                    # Remaining chars in this token are the attached flag value; do not skip
+                    # rest[j + 1] so value-taking long flags (e.g. `--search -S --web`) cannot
+                    # desynchronize scanning and hide a restricted flag in the next token.
                     break
                 if ch == "w" and has_short_web:
                     return False, f"gh flag {arg!r} is not allowed in read-only mode (launches external browser)"

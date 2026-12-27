@@ -442,6 +442,9 @@ def test_gh_readonly_pre_flags_and_hints() -> None:
         "gh pr view 123 -cRbadslug",
         "gh pr view 123 -cR badslug",
         "gh pr view 123 -cR",
+        "gh pr list --search -S --web",
+        "gh pr list --search -S -w",
+        "gh pr list --search -S -Rbadslug",
     ):
         ok, reason = verify_readonly_shell_command(bad)
         assert ok is False, f"expected reject for {bad!r}"
