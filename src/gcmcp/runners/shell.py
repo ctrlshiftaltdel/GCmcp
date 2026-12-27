@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 from typing import Literal, Mapping
@@ -25,6 +26,31 @@ from gcmcp.runners.base import (
 
 # Shell metacharacters/expansion triggers that disqualify a command from verified read-only mutex exemption.
 _UNSAFE_SHELL_TOKENS = (";", "&&", "||", "|", ">", "<", "`", "$(", "$", "{", "}", "\n", "\r", "&")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_GH_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# Per-(cmd, subcmd) short flags (excluding -R/--repo, handled explicitly) that consume a value.
+_GH_PAIR_SHORT_VALUE_FLAGS: dict[tuple[str, str], frozenset[str]] = {
+    ("pr", "view"): frozenset({"q", "t"}),
+    ("pr", "list"): frozenset({"a", "A", "B", "H", "q", "l", "L", "S", "s", "t"}),
+    ("pr", "checks"): frozenset({"i", "q", "t"}),
+    ("pr", "diff"): frozenset({"e"}),
+    ("pr", "status"): frozenset({"q", "t"}),
+    ("run", "view"): frozenset({"a", "j", "q", "t"}),
+    ("run", "list"): frozenset({"b", "c", "e", "q", "L", "s", "t", "u", "w"}),
+    ("run", "watch"): frozenset({"i"}),
+    ("issue", "view"): frozenset({"q", "t"}),
+    ("issue", "list"): frozenset({"a", "A", "q", "l", "L", "m", "S", "s", "t"}),
+    ("repo", "view"): frozenset({"b", "q", "t"}),
+    ("workflow", "list"): frozenset({"q", "L", "t"}),
+    ("workflow", "view"): frozenset({"r"}),
+}
+# Subcommands where short flag -w means --web (launches external browser).
+# Notably excludes ("run", "list") where -w means --workflow <string>.
+_GH_PAIRS_WITH_SHORT_WEB: frozenset[tuple[str, str]] = frozenset({
+    ("pr", "view"), ("pr", "list"), ("pr", "checks"), ("pr", "diff"),
+    ("run", "view"), ("issue", "view"), ("issue", "list"),
+    ("repo", "view"), ("workflow", "view"),
+})
 
 # Strictly read-only commands (NOTE: `env` is intentionally excluded because `env <cmd>` executes arbitrary commands).
 _SIMPLE_READONLY_CMDS = frozenset({
@@ -221,6 +247,95 @@ def _verify_git_readonly(argv: list[str]) -> tuple[bool, str | None]:
     return True, None
 
 
+def _is_valid_gh_repo(value: str) -> bool:
+    if not value or not _GH_REPO_SLUG_RE.fullmatch(value):
+        return False
+    owner, repo = value.split("/", 1)
+    if owner in (".", "..") or repo in (".", ".."):
+        return False
+    if owner.startswith("-") or repo.startswith("-"):
+        return False
+    return True
+
+
+def _verify_gh_readonly(argv: list[str]) -> tuple[bool, str | None]:
+    idx = 1
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok in ("-R", "--repo"):
+            if idx + 1 >= len(argv):
+                return False, f"gh flag {tok!r} requires an owner/repo value"
+            repo_val = argv[idx + 1]
+            if not _is_valid_gh_repo(repo_val):
+                return False, f"gh flag {tok!r} has invalid repository slug {repo_val!r}"
+            idx += 2
+            continue
+        if tok.startswith("--repo="):
+            repo_val = tok.split("=", 1)[1]
+            if not _is_valid_gh_repo(repo_val):
+                return False, f"gh flag '--repo' has invalid repository slug {repo_val!r}"
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            return False, f"gh global flag {tok!r} is not allowed in read-only mode"
+        break
+    pair = (argv[idx], argv[idx + 1]) if idx + 1 < len(argv) else None
+    if pair is None or pair not in _GH_READONLY_PAIRS:
+        if idx < len(argv):
+            pair_preview = " ".join(argv[idx : idx + 2])
+            return False, f"gh subcommand {pair_preview!r} is not in read-only allowlist"
+        return False, "gh missing read-only subcommand"
+
+    value_flags = _GH_PAIR_SHORT_VALUE_FLAGS.get(pair, frozenset())
+    has_short_web = pair in _GH_PAIRS_WITH_SHORT_WEB
+    rest = argv[idx + 2 :]
+    j = 0
+    while j < len(rest):
+        arg = rest[j]
+        if arg == "--":
+            return False, "gh '--' argument terminator is not allowed in read-only mode"
+        if arg == "--web" or arg.startswith("--web="):
+            return False, f"gh flag {arg!r} is not allowed in read-only mode (launches external browser)"
+        if arg == "--repo":
+            if j + 1 >= len(rest):
+                return False, "gh flag '--repo' requires an owner/repo value"
+            repo_val = rest[j + 1]
+            if not _is_valid_gh_repo(repo_val):
+                return False, f"gh flag '--repo' has invalid repository slug {repo_val!r}"
+            j += 2
+            continue
+        if arg.startswith("--repo="):
+            repo_val = arg.split("=", 1)[1]
+            if not _is_valid_gh_repo(repo_val):
+                return False, f"gh flag '--repo' has invalid repository slug {repo_val!r}"
+            j += 1
+            continue
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            for pos in range(1, len(arg)):
+                ch = arg[pos]
+                if ch == "R":
+                    attached = arg[pos + 1 :]
+                    if attached:
+                        repo_val = attached
+                    else:
+                        if j + 1 >= len(rest):
+                            return False, "gh flag '-R' requires an owner/repo value"
+                        repo_val = rest[j + 1]
+                        j += 1
+                    if not _is_valid_gh_repo(repo_val):
+                        return False, f"gh flag '-R' has invalid repository slug {repo_val!r}"
+                    break
+                if ch in value_flags:
+                    # Remaining chars in this token are the attached flag value; do not skip
+                    # rest[j + 1] so value-taking long flags (e.g. `--search -S --web`) cannot
+                    # desynchronize scanning and hide a restricted flag in the next token.
+                    break
+                if ch == "w" and has_short_web:
+                    return False, f"gh flag {arg!r} is not allowed in read-only mode (launches external browser)"
+        j += 1
+    return True, None
+
+
 def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
     """Verify whether a single-line shell command is strictly read-only for mutex exemption.
 
@@ -231,7 +346,11 @@ def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
         return False, "empty command"
     for tok in _UNSAFE_SHELL_TOKENS:
         if tok in cmd:
-            return False, f"contains shell operator or multiline token {tok!r}"
+            return (
+                False,
+                f"contains shell operator or multiline token {tok!r} "
+                "(read_only allowlist only accepts a single command without pipes, redirects, or chaining)",
+            )
     try:
         argv = shlex.split(cmd)
     except ValueError as exc:
@@ -240,6 +359,16 @@ def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
         return False, "empty argv"
 
     raw_prog = argv[0]
+
+    # Inline env var assignments (e.g. XDG_CACHE_HOME=/tmp ...) are rejected with an actionable hint.
+    if _ENV_ASSIGN_RE.match(raw_prog):
+        env_name = raw_prog.partition("=")[0]
+        return (
+            False,
+            f"inline environment assignment {env_name}=<redacted> is not allowed in read-only mode "
+            "(sandboxed tasks already get writable UV_CACHE_DIR/XDG_CACHE_HOME automatically; "
+            "omit inline VAR=... prefixes for read-only commands)",
+        )
 
     # Trusted installed wait_pr_ci.sh helper (absolute realpath match only).
     if Path(raw_prog).name == "wait_pr_ci.sh":
@@ -272,9 +401,7 @@ def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
         return _verify_git_readonly(argv)
 
     if prog == "gh":
-        if len(argv) >= 3 and (argv[1], argv[2]) in _GH_READONLY_PAIRS:
-            return True, None
-        return False, "gh subcommand is not in read-only allowlist"
+        return _verify_gh_readonly(argv)
 
     return False, f"command {prog!r} is not in the verified read-only allowlist"
 

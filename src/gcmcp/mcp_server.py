@@ -128,14 +128,12 @@ def compute_worker_liveness(caps: dict[str, Any] | None) -> tuple[bool, float | 
         return False, None
 
 
-def compute_elapsed_seconds(task: dict[str, Any]) -> float | None:
-    start = task.get("started_at")
-    if not start:
+def _iso_diff_seconds(start_iso: str | None, end_iso: str | None) -> float | None:
+    if not start_iso or not end_iso:
         return None
-    end = task.get("finished_at") or db.utc_now_iso()
     try:
-        s_dt = datetime.fromisoformat(start)
-        e_dt = datetime.fromisoformat(end)
+        s_dt = datetime.fromisoformat(start_iso)
+        e_dt = datetime.fromisoformat(end_iso)
         if s_dt.tzinfo is None:
             s_dt = s_dt.replace(tzinfo=timezone.utc)
         if e_dt.tzinfo is None:
@@ -143,6 +141,31 @@ def compute_elapsed_seconds(task: dict[str, Any]) -> float | None:
         return round(max(0.0, (e_dt - s_dt).total_seconds()), 2)
     except ValueError:
         return None
+
+
+def compute_queue_wait_seconds(task: dict[str, Any]) -> float | None:
+    created = task.get("created_at")
+    if not created:
+        return None
+    end = task.get("started_at")
+    if not end:
+        if task.get("status") in db.TERMINAL_STATUSES:
+            end = task.get("finished_at")
+        else:
+            end = db.utc_now_iso()
+    return _iso_diff_seconds(created, end)
+
+
+def compute_elapsed_seconds(task: dict[str, Any]) -> float | None:
+    start = task.get("started_at")
+    if not start:
+        return None
+    end = task.get("finished_at") or db.utc_now_iso()
+    return _iso_diff_seconds(start, end)
+
+
+def compute_run_seconds(task: dict[str, Any]) -> float | None:
+    return compute_elapsed_seconds(task)
 
 
 async def _wait_for_task_async(
@@ -190,6 +213,11 @@ def _format_task_response(
     bus_dir: Path | None = None,
 ) -> dict[str, Any]:
     is_file = task.get("runner") == "file"
+    blocked_reason: str | None = None
+    blocking_task_id: str | None = None
+    if task.get("status") == "pending":
+        blocked_reason, blocking_task_id = db.inspect_pending_task_block(task["id"], bus_dir=bus_dir)
+    run_secs = compute_run_seconds(task)
     res: dict[str, Any] = {
         "found": True,
         "task_id": task["id"],
@@ -208,7 +236,11 @@ def _format_task_response(
         "read_only_reason": task.get("read_only_reason"),
         "exit_code": task.get("exit_code"),
         "failure_class": task.get("failure_class"),
-        "elapsed_seconds": compute_elapsed_seconds(task),
+        "elapsed_seconds": run_secs,
+        "queue_wait_seconds": compute_queue_wait_seconds(task),
+        "run_seconds": run_secs,
+        "blocked_reason": blocked_reason,
+        "blocking_task_id": blocking_task_id,
         "live_activity": task.get("live_activity"),
         "summary": task.get("summary"),
         "git_diff_stat": task.get("git_diff_stat"),
@@ -280,7 +312,7 @@ async def _handle_read_file_slice(args: ReadFileSliceArgs) -> dict[str, Any]:
         client_request_id=req_id,
     )
     waited = await _wait_for_task_async(task["id"], clamped_wait)
-    return _format_task_response(waited or task, deduplicated=dedup)
+    return await asyncio.to_thread(_format_task_response, waited or task, deduplicated=dedup)
 
 
 async def _handle_patch_file_atomic(args: PatchFileAtomicArgs) -> dict[str, Any]:
@@ -314,7 +346,7 @@ async def _handle_patch_file_atomic(args: PatchFileAtomicArgs) -> dict[str, Any]
         client_request_id=req_id,
     )
     waited = await _wait_for_task_async(task["id"], clamped_wait)
-    return _format_task_response(waited or task, deduplicated=dedup)
+    return await asyncio.to_thread(_format_task_response, waited or task, deduplicated=dedup)
 
 
 _STRICT_FILE_TOOL_DISPATCH["read_file_slice"] = _handle_read_file_slice
@@ -390,13 +422,14 @@ async def patch_file_atomic(
         "Run a deterministic shell command directly on the host Worker (0 LLM tokens, ~1-5s). "
         "Prefer this for pytest/builds/linters/git/gh CLI. Only single-line commands verified by the "
         "read-only allowlist bypass same-project serialization (and enforce OS readonly write policy); "
-        "unverified commands serialize safely."
+        "unverified commands serialize safely unless strict_read_only=True (which fails closed without enqueuing)."
     )
 )
 async def run_host_command(
     command: str,
     cwd: str,
     read_only: bool = False,
+    strict_read_only: bool = False,
     write_policy: str = "",
     timeout_seconds: int = 120,
     wait_seconds: int = DEFAULT_WAIT_SECONDS,
@@ -408,15 +441,23 @@ async def run_host_command(
         write_policy=write_policy,
         timeout_seconds=timeout_seconds,
     )
+    effective_read_only = bool(read_only) or bool(strict_read_only)
     ro_downgraded = False
     ro_reason: str | None = None
     clean_wp = write_policy.strip().lower()
+    if strict_read_only and clean_wp in ("workspace", "host"):
+        raise ValueError(
+            f"strict_read_only=True conflicts with write_policy={clean_wp!r}; "
+            "omit write_policy or use 'readonly'"
+        )
     effective_mode = "workspace"
-    if read_only:
+    if effective_read_only:
         ok, reason = verify_readonly_shell_command(command)
         if ok:
             effective_mode = "read_only"
         else:
+            if strict_read_only:
+                raise ValueError(f"strict_read_only rejected command: {reason}")
             ro_downgraded = True
             ro_reason = reason
     elif clean_wp == "host":
@@ -428,7 +469,7 @@ async def run_host_command(
         prompt=command,
         cwd=cwd,
         mode=effective_mode,
-        read_only=read_only,
+        read_only=effective_read_only,
         read_only_downgraded=ro_downgraded,
         read_only_reason=ro_reason,
         write_policy=clean_wp,
@@ -436,7 +477,7 @@ async def run_host_command(
         client_request_id=client_request_id,
     )
     waited = await _wait_for_task_async(task["id"], wait_seconds)
-    return _format_task_response(waited or task, deduplicated=dedup)
+    return await asyncio.to_thread(_format_task_response, waited or task, deduplicated=dedup)
 
 
 @mcp.tool(
@@ -492,7 +533,7 @@ async def enqueue_task(
         timeout_seconds=timeout_seconds,
         client_request_id=client_request_id,
     )
-    return _format_task_response(task, deduplicated=dedup)
+    return await asyncio.to_thread(_format_task_response, task, deduplicated=dedup)
 
 
 @mcp.tool(

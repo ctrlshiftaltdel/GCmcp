@@ -32,6 +32,10 @@
         <string>0</string>
         <key>GCMCP_ALLOWED_PROJECT_ROOTS</key>
         <string>__HOME__/Projects</string>
+        <key>GCMCP_PRUNE_KEEP_DAYS</key>
+        <string>7</string>
+        <key>GCMCP_PRUNE_MAX_TASKS</key>
+        <string>5000</string>
     </dict>
     <key>RunAtLoad</key>
     <true/>

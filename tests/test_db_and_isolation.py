@@ -163,6 +163,17 @@ def test_prune_tasks_dry_run_and_db_first_deletion(tmp_path: Path) -> None:
     assert not log_path.exists()
 
 
+def test_default_prune_keep_days_is_7(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from gcmcp import config
+
+    monkeypatch.delenv("GCMCP_PRUNE_KEEP_DAYS", raising=False)
+    assert config.WorkerConfig(bus_dir=tmp_path).prune_keep_days == 7
+    assert config.WorkerConfig.from_env(bus_dir=tmp_path).prune_keep_days == 7
+
+    monkeypatch.setenv("GCMCP_PRUNE_KEEP_DAYS", "14")
+    assert config.WorkerConfig.from_env(bus_dir=tmp_path).prune_keep_days == 14
+
+
 def test_crash_recovery_marks_orphaned_running_tasks_failed(tmp_path: Path) -> None:
     bus = tmp_path / "bus"
     proj = tmp_path / "proj"

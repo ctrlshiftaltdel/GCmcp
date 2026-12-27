@@ -84,7 +84,7 @@ Configure your MCP client (e.g. Gemini Desktop App) to launch `~/.gcmcp/bin/gcmc
 gcmcp doctor [--json]                  # Check environment, Worker health, sandbox, and runners
 gcmcp status [--limit 10]              # Show Worker status and recent tasks
 gcmcp logs [task_id] [-n 60]           # View Worker logs or a specific task log
-gcmcp clean [--days 14] [--dry-run]    # Prune old terminal tasks and log files
+gcmcp clean [--days 7] [--dry-run]     # Prune old terminal tasks and log files
 gcmcp restart                          # Drain active tasks and restart the LaunchAgent Worker
 gcmcp update [--check] [--version TAG] # Offline-safe upgrade (release bundle or editable git pull)
 gcmcp uninstall                        # Uninstall service & runtime (preserves ~/.gcmcp by default)

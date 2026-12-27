@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import threading
 import time
+from urllib.parse import quote as url_quote
 import uuid
 from typing import Any, Iterator
 
@@ -314,6 +315,43 @@ def _db_conn(
         yield conn
     finally:
         conn.close()
+
+
+@contextmanager
+def _db_conn_readonly(
+    bus_dir: str | Path | None = None,
+    *,
+    timeout: float = 5.0,
+    busy_timeout_ms: int = 5000,
+) -> Iterator[sqlite3.Connection]:
+    """Open an existing bus.db strictly read-only via SQLite URI mode=ro (no mkdir, no write PRAGMAs, never immutable=1)."""
+    resolved_bus = get_bus_dir(bus_dir)
+    db_path = resolved_bus / "bus.db"
+    uri = f"file:{url_quote(str(db_path), safe='/')}?mode=ro"
+    eff_timeout = max(0.05, min(float(timeout), max(0.05, float(busy_timeout_ms) / 1000.0 + 1.0)))
+    conn = sqlite3.connect(uri, uri=True, timeout=eff_timeout, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(f"PRAGMA busy_timeout={max(1, int(busy_timeout_ms))};")
+        conn.execute("PRAGMA query_only=ON;")
+        yield conn
+    finally:
+        conn.close()
+
+
+def open_wal_keepalive_conn(bus_dir: str | Path | None = None) -> sqlite3.Connection:
+    """Open a long-lived read-only connection to keep WAL/SHM files present while Worker is idle."""
+    resolved_bus = get_bus_dir(bus_dir)
+    db_path = resolved_bus / "bus.db"
+    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA query_only=ON;")
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
+    except Exception:
+        conn.close()
+        raise
+    return conn
 
 
 def _infer_legacy_policy_domain(
@@ -2487,6 +2525,7 @@ def list_tasks(
     runner: str | None = None,
     group_id: str | None = None,
     bus_dir: str | Path | None = None,
+    read_only_conn: bool = False,
 ) -> list[dict[str, Any]]:
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
@@ -2505,12 +2544,152 @@ def list_tasks(
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     safe_limit = max(1, min(int(limit), 200))
     params.append(safe_limit)
-    with _db_conn(resolved_bus) as conn:
+    conn_ctx = _db_conn_readonly(resolved_bus) if read_only_conn else _db_conn(resolved_bus)
+    with conn_ctx as conn:
         rows = conn.execute(
             f"SELECT * FROM tasks {where} ORDER BY created_at DESC LIMIT ?;",
             params,
         ).fetchall()
     return [d for d in (_row_to_dict(r) for r in rows) if d is not None]
+
+
+def inspect_pending_task_block(
+    task_id: str,
+    *,
+    bus_dir: str | Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Inspect why a pending task is currently blocked in the FIFO queue.
+
+    Returns (blocked_reason, blocking_task_id). Runs in a single read-only SQLite snapshot
+    transaction mirroring claim_next_task (including expired file-task skipping).
+    """
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return None, None
+    try:
+        with _db_conn_readonly(resolved_bus) as conn:
+            conn.execute("BEGIN;")
+            try:
+                target_pos = conn.execute(
+                    "SELECT created_at, rowid FROM tasks WHERE id = ? AND status = 'pending' LIMIT 1;",
+                    (task_id,),
+                ).fetchone()
+                if target_pos is None:
+                    return None, None
+                target_created = target_pos["created_at"]
+                target_rowid = int(target_pos["rowid"])
+                running_rows = conn.execute(
+                    """
+                    SELECT id, runner, mutex_key, mode, write_policy, read_only, read_only_downgraded, session_id
+                    FROM tasks
+                    WHERE status = 'running'
+                    ORDER BY created_at ASC, rowid ASC;
+                    """
+                ).fetchall()
+                pending_rows = conn.execute(
+                    """
+                    SELECT t.id, t.runner, t.mutex_key, t.mode, t.write_policy, t.read_only,
+                           t.read_only_downgraded, t.session_id,
+                           f.file_state AS ft_file_state, f.deadline_ms AS ft_deadline_ms
+                    FROM tasks t
+                    LEFT JOIN file_tasks f ON f.task_id = t.id
+                    WHERE t.status = 'pending'
+                      AND (t.created_at < ? OR (t.created_at = ? AND t.rowid <= ?))
+                    ORDER BY t.created_at ASC, t.rowid ASC;
+                    """,
+                    (target_created, target_created, target_rowid),
+                ).fetchall()
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+    except sqlite3.Error:
+        return None, None
+
+    cur_ms = now_ms()
+    read_busy: list[tuple[str, str]] = []
+    write_busy: list[tuple[str, str]] = []
+    active_sessions: dict[tuple[str, str], str] = {}
+    global_barrier_id: str | None = None
+
+    for r in running_rows:
+        rid = str(r["id"])
+        mkey = r["mutex_key"]
+        if not mkey:
+            if global_barrier_id is None:
+                global_barrier_id = rid
+        elif is_read_only_task(r):
+            read_busy.append((str(mkey), rid))
+        else:
+            write_busy.append((str(mkey), rid))
+        sid = r["session_id"]
+        if sid:
+            active_sessions.setdefault((str(r["runner"]), str(sid)), rid)
+
+    barrier_watermark_id: str | None = None
+    writer_waiting: list[tuple[str, str]] = []
+
+    for cand in pending_rows:
+        cid = str(cand["id"])
+        cand_runner = str(cand["runner"])
+        is_file = cand_runner == "file"
+        ft_state = cand["ft_file_state"]
+        ft_deadline = cand["ft_deadline_ms"]
+        is_expired_file = (
+            is_file
+            and ft_state in ("queued", "ready")
+            and ft_deadline is not None
+            and cur_ms >= int(ft_deadline)
+        )
+
+        if cid == task_id:
+            if is_expired_file:
+                return None, None
+            if is_file and ft_state == "queued":
+                return "file_presolve", None
+            proj_key = cand["mutex_key"]
+            if not proj_key:
+                return "legacy_mutex_barrier", None
+            proj_key_s = str(proj_key)
+            if global_barrier_id is not None:
+                return "global_write_barrier", global_barrier_id
+            if barrier_watermark_id is not None:
+                return "file_presolve_barrier", barrier_watermark_id
+            cand_sid = cand["session_id"]
+            if cand_sid:
+                blocker = active_sessions.get((cand_runner, str(cand_sid)))
+                if blocker is not None:
+                    return "session_lock", blocker
+            for wk, wid in write_busy:
+                if config.paths_overlap_keys(proj_key_s, wk):
+                    return "project_write_lock", wid
+            for wk, wid in writer_waiting:
+                if config.paths_overlap_keys(proj_key_s, wk):
+                    return "writer_waiting", wid
+            if not is_read_only_task(cand):
+                for rk, rid in read_busy:
+                    if config.paths_overlap_keys(proj_key_s, rk):
+                        return "project_read_lock", rid
+            return None, None
+
+        if is_file:
+            if is_expired_file:
+                continue
+            if ft_state == "queued":
+                if not is_read_only_task(cand) and barrier_watermark_id is None:
+                    barrier_watermark_id = cid
+                continue
+            if ft_state != "ready":
+                continue
+
+        ekey = cand["mutex_key"]
+        if not ekey:
+            if global_barrier_id is None:
+                global_barrier_id = cid
+            continue
+        if not is_read_only_task(cand):
+            writer_waiting.append((str(ekey), cid))
+
+    return None, None
 
 
 # --- Trusted log file I/O (A5 symlink/path-escape hardening) ---
@@ -2726,9 +2905,9 @@ def read_capabilities(*, bus_dir: str | Path | None = None) -> dict[str, Any] | 
 
 def prune_tasks(
     *,
-    keep_days: int = 14,
-    keep_min: int = 50,
-    max_tasks: int = 500,
+    keep_days: int = config.DEFAULT_PRUNE_KEEP_DAYS,
+    keep_min: int = config.DEFAULT_PRUNE_KEEP_MIN,
+    max_tasks: int = config.DEFAULT_PRUNE_MAX_TASKS,
     dry_run: bool = False,
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -2741,6 +2920,7 @@ def prune_tasks(
             "freed_bytes": 0,
             "keep_days": keep_days,
             "keep_min": keep_min,
+            "max_tasks": max_tasks,
         }
     cutoff = (datetime.now(timezone.utc) - timedelta(days=max(0, keep_days))).isoformat(timespec="milliseconds")
     with _db_conn(resolved_bus) as conn:
@@ -2778,6 +2958,7 @@ def prune_tasks(
             "freed_bytes": 0,
             "keep_days": keep_days,
             "keep_min": keep_min,
+            "max_tasks": max_tasks,
         }
 
     if dry_run:
@@ -2805,6 +2986,7 @@ def prune_tasks(
             "freed_bytes": freed_bytes,
             "keep_days": keep_days,
             "keep_min": keep_min,
+            "max_tasks": max_tasks,
         }
 
     actually_deleted = 0
@@ -2859,4 +3041,5 @@ def prune_tasks(
         "freed_bytes": freed_bytes,
         "keep_days": keep_days,
         "keep_min": keep_min,
+        "max_tasks": max_tasks,
     }

@@ -76,6 +76,75 @@ _GATE_EXEC_SCRIPT = (
 )
 
 
+def _apply_sandbox_cache_env(
+    task_env: dict[str, str],
+    *,
+    effective_write_policy: str,
+    task_tmp_dir: Path,
+    task_tmp_identity: tuple[int, int] | None = None,
+) -> None:
+    """Inject writable per-task cache dirs for restricted sandbox tasks when unset or blank.
+
+    Verifies `task_tmp_dir` via O_DIRECTORY | O_NOFOLLOW (and optional `(st_dev, st_ino)`
+    identity), creates cache subdirs via `dir_fd` with mode 0o700 (rejecting symlinks and
+    never reconstructing missing parents), preserves explicit non-empty values, leaves `host`
+    policy untouched, and never alters HOME, XDG_CONFIG_HOME, GH_CONFIG_DIR, or CODEX_HOME.
+    """
+    if effective_write_policy not in ("readonly", "workspace"):
+        return
+    needed = [
+        (env_key, subdir)
+        for env_key, subdir in (("UV_CACHE_DIR", "uv-cache"), ("XDG_CACHE_HOME", "xdg-cache"))
+        if not str(task_env.get(env_key) or "").strip()
+    ]
+    if not needed:
+        return
+
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        parent_fd = os.open(str(task_tmp_dir), dir_flags)
+    except OSError as exc:
+        raise isolation.IsolationError(f"Unable to open private task_tmp_dir securely: {exc}") from exc
+    try:
+        st = os.fstat(parent_fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            raise isolation.IsolationError(f"Untrusted task_tmp_dir owner/type: {task_tmp_dir}")
+        if task_tmp_identity is not None and (st.st_dev, st.st_ino) != task_tmp_identity:
+            raise isolation.IsolationError(
+                f"task_tmp_dir identity mismatch (possible replacement): {task_tmp_dir}"
+            )
+        for env_key, subdir in needed:
+            try:
+                os.mkdir(subdir, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                try:
+                    sub_fd = os.open(subdir, dir_flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    raise isolation.IsolationError(
+                        f"Refusing untrusted/symlink cache subdir {subdir!r} in {task_tmp_dir}: {exc}"
+                    ) from exc
+                try:
+                    sub_st = os.fstat(sub_fd)
+                    if not stat.S_ISDIR(sub_st.st_mode) or sub_st.st_uid != os.geteuid():
+                        raise isolation.IsolationError(
+                            f"Untrusted cache subdir owner/type: {task_tmp_dir / subdir}"
+                        )
+                finally:
+                    os.close(sub_fd)
+            except OSError as exc:
+                raise isolation.IsolationError(
+                    f"Failed creating cache subdir {subdir!r} in {task_tmp_dir}: {exc}"
+                ) from exc
+            task_env[env_key] = str(task_tmp_dir / subdir)
+    finally:
+        os.close(parent_fd)
+
+
 def _format_bounded_summary(prefix: str, body: str, max_chars: int = 4000) -> str:
     """Combine `prefix` + `body` within `max_chars` while preserving any trailing `[hint] ...` line."""
     combined = f"{prefix}{body}"
@@ -847,6 +916,7 @@ class GCmcpWorker:
                     db.prune_tasks(
                         keep_days=self.config.prune_keep_days,
                         keep_min=self.config.prune_keep_min,
+                        max_tasks=self.config.prune_max_tasks,
                         bus_dir=self.config.bus_dir,
                     )
                 except Exception as exc:
@@ -1507,6 +1577,12 @@ class GCmcpWorker:
                     "GOTMPDIR": str(task_tmp_dir),
                     "GCMCP_WORKER_CHILD": "1",
                 }
+                _apply_sandbox_cache_env(
+                    task_env,
+                    effective_write_policy=policy.effective_write_policy,
+                    task_tmp_dir=task_tmp_dir,
+                    task_tmp_identity=task_tmp_identity,
+                )
                 if policy.effective_write_policy == "readonly":
                     task_env["GIT_OPTIONAL_LOCKS"] = "0"
 
@@ -2400,10 +2476,14 @@ class GCmcpWorker:
         probe_thread: threading.Thread | None = None
         executor: ThreadPoolExecutor | None = None
         presolve_executor: ThreadPoolExecutor | None = None
+        wal_keepalive_conn: Any = None
         force_exit_needed = False
 
         try:
             db.init_db(self.config.bus_dir, enforce_local_fs=not self.config.allow_network_fs)
+            # Hold a read-only WAL keepalive connection so bus.db-wal/-shm stay available
+            # for sandboxed read-only `gcmcp status` while the Worker is idle.
+            wal_keepalive_conn = db.open_wal_keepalive_conn(self.config.bus_dir)
             # Clear any stale maintenance_drain targeting a previous Worker instance.
             self._check_maintenance_drain()
             self._recover_orphans_on_startup()
@@ -2560,6 +2640,11 @@ class GCmcpWorker:
                     except OSError:
                         pass
 
+            if wal_keepalive_conn is not None and not (force_exit_needed and self._allow_force_os_exit):
+                try:
+                    wal_keepalive_conn.close()
+                except Exception:
+                    pass
             self._watcher = None
             watcher.close()
             if not (force_exit_needed and self._allow_force_os_exit):
