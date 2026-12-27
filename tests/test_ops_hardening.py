@@ -399,7 +399,7 @@ def test_worker_shell_task_gets_writable_cache_dirs_real_seatbelt(
 # ---------------------------------------------------------------------------
 
 def test_gh_readonly_pre_flags_and_hints() -> None:
-    # Allowed gh forms (including short-flag attached values like -Sworkflow)
+    # Allowed gh forms (including subcommand-specific & bundled short flags)
     for cmd in (
         "gh pr view 123",
         "gh -R ctrlshiftaltdel/GCmcp run watch 12345",
@@ -408,6 +408,12 @@ def test_gh_readonly_pre_flags_and_hints() -> None:
         "gh -R owner.name/repo_1.2 workflow view ci.yml",
         "gh pr view 123 -R owner/repo",
         "gh pr list -Sworkflow",
+        "gh run list -w ci.yml",
+        "gh run list -wci.yml",
+        "gh run list -aw ci.yml",
+        "gh workflow view ci.yml -rnew",
+        "gh pr list -dSworkflow",
+        "gh pr view 123 -cRowner/web",
     ):
         ok, reason = verify_readonly_shell_command(cmd)
         assert ok is True, f"expected ok for {cmd!r}, got {reason}"
@@ -428,9 +434,14 @@ def test_gh_readonly_pre_flags_and_hints() -> None:
         "gh -R owner/repo pr view 123 -w",
         "gh pr list -w",
         "gh pr view 123 -cw",
+        "gh run list --web",
+        "gh workflow view ci.yml -yw",
         "gh pr list --search -- --web",
         "gh pr view 123 --repo=owner/repo/extra",
         "gh pr view 123 -Rbadslug",
+        "gh pr view 123 -cRbadslug",
+        "gh pr view 123 -cR badslug",
+        "gh pr view 123 -cR",
     ):
         ok, reason = verify_readonly_shell_command(bad)
         assert ok is False, f"expected reject for {bad!r}"

@@ -28,9 +28,28 @@ from gcmcp.runners.base import (
 _UNSAFE_SHELL_TOKENS = (";", "&&", "||", "|", ">", "<", "`", "$(", "$", "{", "}", "\n", "\r", "&")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _GH_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-# Short flags in gh read-only subcommands that take an attached value (e.g. -Sworkflow, -L10, -q.title).
-_GH_SHORT_VALUE_FLAGS = frozenset({
-    "R", "S", "L", "q", "t", "B", "H", "a", "A", "l", "s", "j", "i", "e", "b", "m", "u", "n", "f", "F",
+# Per-(cmd, subcmd) short flags (excluding -R/--repo, handled explicitly) that consume a value.
+_GH_PAIR_SHORT_VALUE_FLAGS: dict[tuple[str, str], frozenset[str]] = {
+    ("pr", "view"): frozenset({"q", "t"}),
+    ("pr", "list"): frozenset({"a", "A", "B", "H", "q", "l", "L", "S", "s", "t"}),
+    ("pr", "checks"): frozenset({"i", "q", "t"}),
+    ("pr", "diff"): frozenset({"e"}),
+    ("pr", "status"): frozenset({"q", "t"}),
+    ("run", "view"): frozenset({"a", "j", "q", "t"}),
+    ("run", "list"): frozenset({"b", "c", "e", "q", "L", "s", "t", "u", "w"}),
+    ("run", "watch"): frozenset({"i"}),
+    ("issue", "view"): frozenset({"q", "t"}),
+    ("issue", "list"): frozenset({"a", "A", "q", "l", "L", "m", "S", "s", "t"}),
+    ("repo", "view"): frozenset({"b", "q", "t"}),
+    ("workflow", "list"): frozenset({"q", "L", "t"}),
+    ("workflow", "view"): frozenset({"r"}),
+}
+# Subcommands where short flag -w means --web (launches external browser).
+# Notably excludes ("run", "list") where -w means --workflow <string>.
+_GH_PAIRS_WITH_SHORT_WEB: frozenset[tuple[str, str]] = frozenset({
+    ("pr", "view"), ("pr", "list"), ("pr", "checks"), ("pr", "diff"),
+    ("run", "view"), ("issue", "view"), ("issue", "list"),
+    ("repo", "view"), ("workflow", "view"),
 })
 
 # Strictly read-only commands (NOTE: `env` is intentionally excluded because `env <cmd>` executes arbitrary commands).
@@ -260,24 +279,29 @@ def _verify_gh_readonly(argv: list[str]) -> tuple[bool, str | None]:
         if tok.startswith("-"):
             return False, f"gh global flag {tok!r} is not allowed in read-only mode"
         break
-    if idx + 1 >= len(argv) or (argv[idx], argv[idx + 1]) not in _GH_READONLY_PAIRS:
+    pair = (argv[idx], argv[idx + 1]) if idx + 1 < len(argv) else None
+    if pair is None or pair not in _GH_READONLY_PAIRS:
         if idx < len(argv):
             pair_preview = " ".join(argv[idx : idx + 2])
             return False, f"gh subcommand {pair_preview!r} is not in read-only allowlist"
         return False, "gh missing read-only subcommand"
 
+    value_flags = _GH_PAIR_SHORT_VALUE_FLAGS.get(pair, frozenset())
+    has_short_web = pair in _GH_PAIRS_WITH_SHORT_WEB
     rest = argv[idx + 2 :]
     j = 0
     while j < len(rest):
         arg = rest[j]
         if arg == "--":
             return False, "gh '--' argument terminator is not allowed in read-only mode"
-        if arg in ("-R", "--repo"):
+        if arg == "--web" or arg.startswith("--web="):
+            return False, f"gh flag {arg!r} is not allowed in read-only mode (launches external browser)"
+        if arg == "--repo":
             if j + 1 >= len(rest):
-                return False, f"gh flag {arg!r} requires an owner/repo value"
+                return False, "gh flag '--repo' requires an owner/repo value"
             repo_val = rest[j + 1]
             if not _is_valid_gh_repo(repo_val):
-                return False, f"gh flag {arg!r} has invalid repository slug {repo_val!r}"
+                return False, f"gh flag '--repo' has invalid repository slug {repo_val!r}"
             j += 2
             continue
         if arg.startswith("--repo="):
@@ -286,20 +310,27 @@ def _verify_gh_readonly(argv: list[str]) -> tuple[bool, str | None]:
                 return False, f"gh flag '--repo' has invalid repository slug {repo_val!r}"
             j += 1
             continue
-        if arg.startswith("-R") and len(arg) > 2:
-            repo_val = arg[2:]
-            if not _is_valid_gh_repo(repo_val):
-                return False, f"gh flag '-R' has invalid repository slug {repo_val!r}"
-            j += 1
-            continue
-        is_short_web_bundle = (
-            arg.startswith("-")
-            and not arg.startswith("--")
-            and len(arg) > 1
-            and (arg[1] == "w" or (arg[1] not in _GH_SHORT_VALUE_FLAGS and "w" in arg[1:]))
-        )
-        if arg == "--web" or arg.startswith("--web=") or is_short_web_bundle:
-            return False, f"gh flag {arg!r} is not allowed in read-only mode (launches external browser)"
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            for pos in range(1, len(arg)):
+                ch = arg[pos]
+                if ch == "R":
+                    attached = arg[pos + 1 :]
+                    if attached:
+                        repo_val = attached
+                    else:
+                        if j + 1 >= len(rest):
+                            return False, "gh flag '-R' requires an owner/repo value"
+                        repo_val = rest[j + 1]
+                        j += 1
+                    if not _is_valid_gh_repo(repo_val):
+                        return False, f"gh flag '-R' has invalid repository slug {repo_val!r}"
+                    break
+                if ch in value_flags:
+                    if pos + 1 == len(arg) and j + 1 < len(rest):
+                        j += 1
+                    break
+                if ch == "w" and has_short_web:
+                    return False, f"gh flag {arg!r} is not allowed in read-only mode (launches external browser)"
         j += 1
     return True, None
 
