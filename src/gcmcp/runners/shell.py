@@ -28,6 +28,10 @@ from gcmcp.runners.base import (
 _UNSAFE_SHELL_TOKENS = (";", "&&", "||", "|", ">", "<", "`", "$(", "$", "{", "}", "\n", "\r", "&")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _GH_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# Short flags in gh read-only subcommands that take an attached value (e.g. -Sworkflow, -L10, -q.title).
+_GH_SHORT_VALUE_FLAGS = frozenset({
+    "R", "S", "L", "q", "t", "B", "H", "a", "A", "l", "s", "j", "i", "e", "b", "m", "u", "n", "f", "F",
+})
 
 # Strictly read-only commands (NOTE: `env` is intentionally excluded because `env <cmd>` executes arbitrary commands).
 _SIMPLE_READONLY_CMDS = frozenset({
@@ -267,7 +271,7 @@ def _verify_gh_readonly(argv: list[str]) -> tuple[bool, str | None]:
     while j < len(rest):
         arg = rest[j]
         if arg == "--":
-            break
+            return False, "gh '--' argument terminator is not allowed in read-only mode"
         if arg in ("-R", "--repo"):
             if j + 1 >= len(rest):
                 return False, f"gh flag {arg!r} requires an owner/repo value"
@@ -288,12 +292,13 @@ def _verify_gh_readonly(argv: list[str]) -> tuple[bool, str | None]:
                 return False, f"gh flag '-R' has invalid repository slug {repo_val!r}"
             j += 1
             continue
-        if (
-            arg == "--web"
-            or arg.startswith("--web=")
-            or arg == "-w"
-            or (arg.startswith("-") and not arg.startswith("--") and "w" in arg[1:])
-        ):
+        is_short_web_bundle = (
+            arg.startswith("-")
+            and not arg.startswith("--")
+            and len(arg) > 1
+            and (arg[1] == "w" or (arg[1] not in _GH_SHORT_VALUE_FLAGS and "w" in arg[1:]))
+        )
+        if arg == "--web" or arg.startswith("--web=") or is_short_web_bundle:
             return False, f"gh flag {arg!r} is not allowed in read-only mode (launches external browser)"
         j += 1
     return True, None
