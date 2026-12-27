@@ -90,11 +90,62 @@ gcmcp update [--check] [--version TAG] # 安全离线升级（纯运行时自动
 gcmcp uninstall                        # 卸载服务与运行时（默认保留 ~/.gcmcp 历史数据）
 ```
 
-彻底清理数据（会删除任务数据库与日志，绝不触碰源码及 `~/.codex` / `~/.gemini`）：
+## 升级、重启与卸载指南
+
+所有维护命令（`gcmcp update`、`gcmcp uninstall`、`./install.sh`）均须在**外部终端**执行（严禁在 Worker 子进程 `GCMCP_WORKER_CHILD=1` 内调用），且**执行前必须先关闭或断开驻留的 MCP 客户端（如 Gemini Desktop App）**，以释放 `.gcmcp-maintenance.lock` 维护锁。
+
+### 升级
+
+1. 关闭或断开所有连接 GCmcp 的 MCP 客户端。
+2. 在外部终端执行升级：
+   - **纯运行时模式（`release`）**：
+     ```bash
+     gcmcp update --check            # 可选：检查是否有新版本
+     gcmcp update                    # 升级到最新版（或通过 --version vX.Y.Z 指定版本）
+     ```
+     升级器会先在不停机状态下下载并三层 SHA-256 校验新版本、预构建隔离 `.venv`，再原子切换、自动保留自定义 LaunchAgent 环境变量、重启并校验新 Worker 心跳。
+   - **本地源码模式（`editable`）**：
+     由于 `gcmcp update` 内部会执行 `git pull --ff-only` 与 `uv sync`，升级前请确保本地仓库处于 `main`（或跟踪有效远端的分支）且工作区干净：
+     ```bash
+     cd /path/to/GCmcp
+     git checkout main               # 若当前停在已合并/删除的特性分支，必须先切回 main
+     gcmcp update
+     ```
+     源码模式如需切换到指定 tag，请使用 `git checkout <tag> && ./install.sh`（`--version` 仅支持纯运行时模式）。
+3. 升级完成后重新打开 MCP 客户端，可运行 `gcmcp doctor` 确认状态正常。
+
+### 重启
+
+修改 `~/Library/LaunchAgents/com.local.gcmcp.worker.plist` 中的环境变量后，执行以下命令排空任务并重载 LaunchAgent：
 
 ```bash
-gcmcp uninstall --purge-bus --purge-cache --yes
+gcmcp restart
 ```
+
+### 切换安装模式
+
+在“在线纯运行时（`~/.local/share/gcmcp`）”与“本地源码仓”之间切换时，安装器默认拦截防误操作。关闭 MCP 客户端后显式追加 `--switch-install-root` 即可安全迁移（不会删除原安装目录）：
+
+```bash
+./install.sh --switch-install-root
+# 或切换为在线纯运行时：
+curl -fsSL https://github.com/ctrlshiftaltdel/GCmcp/releases/latest/download/install-online.sh | \
+  bash -s -- --switch-install-root
+```
+
+### 卸载
+
+1. 关闭或断开所有 MCP 客户端。
+2. 在外部终端执行：
+   ```bash
+   # 标准卸载：停止 LaunchAgent 并移除启动器与运行时（默认保留 ~/.gcmcp 历史数据，源码模式不触碰源码与 .git）
+   gcmcp uninstall
+
+   # 彻底清理：同时删除 ~/.gcmcp 任务库/日志与 ~/.cache/gcmcp
+   # （源码模式可额外加 --remove-venv 清理 .venv；绝不触碰源码仓、~/.codex 或 ~/.gemini）
+   gcmcp uninstall --purge-bus --purge-cache --yes
+   ```
+3. 如不再使用，手动从 MCP 客户端配置中移除 `gcmcp` 条目即可。
 
 ## 关键配置
 
@@ -107,11 +158,11 @@ Worker 环境变量由 `~/Library/LaunchAgents/com.local.gcmcp.worker.plist` 管
 | `GCMCP_MAX_WRITE_POLICY` | `workspace` | 允许的最高写隔离策略 |
 | `GCMCP_BUS_DIR` | `~/.gcmcp` | 总线数据库与日志目录（需位于本地文件系统，不支持网络盘） |
 | `GCMCP_ALLOW_HOST_POLICY` | `0` | 是否允许 `host` 策略（需同时配置 `GCMCP_HOST_ALLOWED_ROOTS`） |
+| `GCMCP_PRUNE_KEEP_DAYS` | `7` | 终态任务与日志保留天数（配套 `GCMCP_PRUNE_KEEP_MIN=50`、`GCMCP_PRUNE_MAX_TASKS=5000`） |
 
-## 运维提醒与排错
+## 常见排错
 
-- **升级/卸载前先断开 MCP 客户端**：执行 `gcmcp update`、`gcmcp uninstall` 或 `./install.sh` 前，请先关闭或断开驻留的 MCP 客户端（如 Gemini Desktop App），避免旧进程持有维护锁；严禁在 Worker 子进程（`GCMCP_WORKER_CHILD=1`）内执行维护命令。
-- **双模式切换**：在“在线纯运行时”与“本地源码仓”之间切换时，安装器默认拦截防误操作；显式追加 `--switch-install-root` 可安全迁移，且不会删除原目录。
+- **升级/卸载被维护锁拦截**：先关闭或断开驻留的 MCP 客户端（如 Gemini Desktop App）再重试；若提示存在未恢复的文件任务，先执行 `gcmcp restart` 完成恢复后再升级/卸载。
 - **macOS 沙盒与 SSH `ControlMaster` 冲突**：`workspace`/`readonly` 策略禁止写入 `~/.ssh/`。若 `~/.ssh/config` 开启了 `ControlMaster auto`，执行 `ssh`/`git` 可能报 `unix_listener: cannot bind ... Operation not permitted`。请在 `~/.ssh/config` 中为常用 Host 关闭 `ControlMaster`，或在命令中显式禁用：
   ```bash
   GIT_SSH_COMMAND="ssh -o ControlMaster=no -o ControlPath=none" git fetch

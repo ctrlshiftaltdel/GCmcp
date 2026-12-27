@@ -90,11 +90,62 @@ gcmcp update [--check] [--version TAG] # Offline-safe upgrade (release bundle or
 gcmcp uninstall                        # Uninstall service & runtime (preserves ~/.gcmcp by default)
 ```
 
-Remove all bus state and cache as well (never touches source repos, `~/.codex`, or `~/.gemini`):
+## Upgrade, Restart & Uninstall
+
+All maintenance commands (`gcmcp update`, `gcmcp uninstall`, `./install.sh`) must be run from an **external terminal** (never inside a Worker child process where `GCMCP_WORKER_CHILD=1`), and **all resident MCP clients (e.g. Gemini Desktop App) must be closed/disconnected first** so they release `.gcmcp-maintenance.lock`.
+
+### Upgrade
+
+1. Close or disconnect all MCP clients using GCmcp.
+2. Run the upgrade from an external terminal:
+   - **Pure-Runtime (`release` mode)**:
+     ```bash
+     gcmcp update --check            # Optional: check for a newer release
+     gcmcp update                    # Upgrade to latest (or pass --version vX.Y.Z)
+     ```
+     Prebuilds and SHA-256 verifies the new isolated runtime before stopping the Worker, switches atomically, preserves custom LaunchAgent env vars, restarts, and verifies the new Worker heartbeat.
+   - **Local Source Clone (`editable` mode)**:
+     Make sure the repo is on `main` (or a branch with a valid upstream) and has a clean working tree—`gcmcp update` runs `git pull --ff-only` and `uv sync`:
+     ```bash
+     cd /path/to/GCmcp
+     git checkout main               # Required if currently on a merged/deleted feature branch
+     gcmcp update
+     ```
+     To pin a specific tag in source mode, run `git checkout <tag> && ./install.sh` (`--version` is release-mode only).
+3. Reopen your MCP client and run `gcmcp doctor` to verify.
+
+### Restart
+
+After editing Worker settings in `~/Library/LaunchAgents/com.local.gcmcp.worker.plist`, drain active tasks and reload the LaunchAgent:
 
 ```bash
-gcmcp uninstall --purge-bus --purge-cache --yes
+gcmcp restart
 ```
+
+### Switch Install Modes
+
+Migrating between pure-runtime (`~/.local/share/gcmcp`) and a local source clone is blocked by default to prevent accidental takeover. Close all MCP clients first, then pass `--switch-install-root` (the previous directory is preserved):
+
+```bash
+./install.sh --switch-install-root
+# or for pure-runtime:
+curl -fsSL https://github.com/ctrlshiftaltdel/GCmcp/releases/latest/download/install-online.sh | \
+  bash -s -- --switch-install-root
+```
+
+### Uninstall
+
+1. Close or disconnect all MCP clients.
+2. Run from an external terminal:
+   ```bash
+   # Standard: unload LaunchAgent and remove wrappers/runtime (preserves ~/.gcmcp data)
+   gcmcp uninstall
+
+   # Full cleanup: also delete ~/.gcmcp task DB/logs and ~/.cache/gcmcp
+   # (add --remove-venv in source mode to remove .venv; never touches source repos, ~/.codex, or ~/.gemini)
+   gcmcp uninstall --purge-bus --purge-cache --yes
+   ```
+3. Remove the `gcmcp` entry from your MCP client configuration if no longer needed.
 
 ## Key Configuration
 
@@ -107,11 +158,11 @@ Worker environment variables live in `~/Library/LaunchAgents/com.local.gcmcp.wor
 | `GCMCP_MAX_WRITE_POLICY` | `workspace` | Maximum allowed write policy |
 | `GCMCP_BUS_DIR` | `~/.gcmcp` | SQLite task bus and logs directory (must be on a local filesystem) |
 | `GCMCP_ALLOW_HOST_POLICY` | `0` | Enable `host` write policy (also requires `GCMCP_HOST_ALLOWED_ROOTS`) |
+| `GCMCP_PRUNE_KEEP_DAYS` | `7` | Retention window in days for terminal tasks and logs (`GCMCP_PRUNE_KEEP_MIN=50`, `GCMCP_PRUNE_MAX_TASKS=5000`) |
 
-## Operations & Troubleshooting
+## Troubleshooting
 
-- **Disconnect MCP clients before maintenance**: Close resident MCP clients (e.g. Gemini Desktop App) before running `gcmcp update`, `gcmcp uninstall`, or `./install.sh`. Never invoke maintenance commands from inside a Worker child process (`GCMCP_WORKER_CHILD=1`).
-- **Switching install modes**: Pass `--switch-install-root` to migrate safely between pure-runtime and local source installs without deleting the previous directory.
+- **Maintenance refused due to lock holder**: Close/disconnect resident MCP clients (e.g. Gemini Desktop App) before running `gcmcp update`, `gcmcp uninstall`, or `./install.sh`. If unrecovered file tasks block maintenance, run `gcmcp restart` first.
 - **macOS Seatbelt & SSH `ControlMaster` conflict**: `workspace`/`readonly` policies block writes to `~/.ssh/`. If `~/.ssh/config` enables `ControlMaster auto`, `ssh`/`git` may fail with `unix_listener: cannot bind ... Operation not permitted`. Disable `ControlMaster` for agent hosts or pass:
   ```bash
   GIT_SSH_COMMAND="ssh -o ControlMaster=no -o ControlPath=none" git fetch
