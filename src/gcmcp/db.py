@@ -101,6 +101,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     token_usage_json TEXT,
     denied_actions_json TEXT,
     failure_class TEXT,
+    timeout_reason TEXT,
     log_path TEXT NOT NULL,
     live_activity TEXT,
     created_at TEXT NOT NULL,
@@ -428,6 +429,8 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
                 conn.execute("ALTER TABLE tasks ADD COLUMN request_digest TEXT;")
             if "mutex_key" not in task_cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN mutex_key TEXT;")
+            if "timeout_reason" not in task_cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN timeout_reason TEXT;")
 
             conn.execute("COMMIT;")
         except Exception:
@@ -1327,6 +1330,7 @@ def claim_next_task(
                             """
                             UPDATE tasks
                             SET status = 'failed', exit_code = 124, failure_class = 'timeout',
+                                timeout_reason = 'execution_budget',
                                 summary = 'File task timed out before execution.',
                                 updated_at = ?, finished_at = ?
                             WHERE id = ? AND status = 'pending';
@@ -1488,6 +1492,7 @@ def complete_task(
     token_usage: dict[str, int] | None = None,
     denied_actions: list[str] | None = None,
     failure_class: str | None = None,
+    timeout_reason: str | None = None,
     effective_write_policy: str | None = None,
     policy_domain: str | None = None,
     bus_dir: str | Path | None = None,
@@ -1499,6 +1504,7 @@ def complete_task(
     clean_summary = _sanitize_utf8_text(summary) or ""
     clean_diff = _sanitize_utf8_text(git_diff_stat)
     clean_fc = _sanitize_utf8_text(failure_class)
+    clean_timeout_reason = _sanitize_utf8_text(timeout_reason)
     clean_sid = None if clear_session_id else _sanitize_utf8_text(session_id)
     clean_usage: str | None = None
     if token_usage:
@@ -1535,6 +1541,7 @@ def complete_task(
                         clean_usage,
                         clean_denied,
                         clean_fc,
+                        clean_timeout_reason,
                         effective_write_policy,
                         now,
                         now,
@@ -1552,6 +1559,7 @@ def complete_task(
                         token_usage_json = ?,
                         denied_actions_json = ?,
                         failure_class = ?,
+                        timeout_reason = ?,
                         effective_write_policy = COALESCE(?, effective_write_policy),
                         updated_at = ?,
                         finished_at = ?
@@ -1959,6 +1967,7 @@ def complete_file_task(
     failure_class: str,
     summary: str,
     result_dict: dict[str, Any],
+    timeout_reason: str | None = None,
     cleanup_status: str | None = None,
     effective_write_policy: str | None = None,
     bus_dir: str | Path | None = None,
@@ -1968,6 +1977,7 @@ def complete_file_task(
     now_iso = utc_now_iso()
     cur_ms = now_ms()
     clean_summary = _sanitize_utf8_text(summary) or ""
+    clean_timeout_reason = _sanitize_utf8_text(timeout_reason) or ("execution_budget" if failure_class == "timeout" else None)
     res_copy = dict(result_dict)
     res_copy["file_state"] = file_state
     if cleanup_status is not None:
@@ -1983,13 +1993,14 @@ def complete_file_task(
                 SET status = ?,
                     exit_code = ?,
                     failure_class = ?,
+                    timeout_reason = ?,
                     summary = ?,
                     effective_write_policy = COALESCE(?, effective_write_policy),
                     updated_at = ?,
                     finished_at = ?
                 WHERE id = ? AND status IN ('pending', 'running');
                 """,
-                (status, int(exit_code), failure_class, clean_summary[:4000], effective_write_policy, now_iso, now_iso, task_id),
+                (status, int(exit_code), failure_class, clean_timeout_reason, clean_summary[:4000], effective_write_policy, now_iso, now_iso, task_id),
             )
             if cur_t.rowcount != 1:
                 conn.execute("ROLLBACK;")
@@ -2099,6 +2110,7 @@ def sweep_expired_file_tasks(
                     """
                     UPDATE tasks
                     SET status = 'failed', exit_code = 124, failure_class = 'timeout',
+                        timeout_reason = 'execution_budget',
                         summary = 'File task timed out before execution.',
                         updated_at = ?, finished_at = ?
                     WHERE id = ? AND status = 'pending';
@@ -2553,19 +2565,26 @@ def list_tasks(
     return [d for d in (_row_to_dict(r) for r in rows) if d is not None]
 
 
-def inspect_pending_task_block(
+def inspect_pending_task_block_details(
     task_id: str,
     *,
     bus_dir: str | Path | None = None,
-) -> tuple[str | None, str | None]:
+) -> dict[str, Any]:
     """Inspect why a pending task is currently blocked in the FIFO queue.
 
-    Returns (blocked_reason, blocking_task_id). Runs in a single read-only SQLite snapshot
-    transaction mirroring claim_next_task (including expired file-task skipping).
+    Returns {'blocked_reason', 'blocking_task_id', 'blocked_snapshot_at'}.
+    Runs in a single read-only SQLite snapshot transaction mirroring claim_next_task
+    (including expired file-task skipping), then checks per-pool capacity saturation
+    only when no lock/barrier reason applies.
     """
+    empty: dict[str, Any] = {
+        "blocked_reason": None,
+        "blocking_task_id": None,
+        "blocked_snapshot_at": None,
+    }
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
-        return None, None
+        return empty
     try:
         with _db_conn_readonly(resolved_bus) as conn:
             conn.execute("BEGIN;")
@@ -2575,7 +2594,7 @@ def inspect_pending_task_block(
                     (task_id,),
                 ).fetchone()
                 if target_pos is None:
-                    return None, None
+                    return empty
                 target_created = target_pos["created_at"]
                 target_rowid = int(target_pos["rowid"])
                 running_rows = conn.execute(
@@ -2599,20 +2618,29 @@ def inspect_pending_task_block(
                     """,
                     (target_created, target_created, target_rowid),
                 ).fetchall()
+                snapshot_now = utc_now_iso()
             finally:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")
     except sqlite3.Error:
-        return None, None
+        return empty
 
     cur_ms = now_ms()
     read_busy: list[tuple[str, str]] = []
     write_busy: list[tuple[str, str]] = []
     active_sessions: dict[tuple[str, str], str] = {}
     global_barrier_id: str | None = None
+    running_by_pool = {"agent": 0, "shell": 0, "file": 0}
 
     for r in running_rows:
         rid = str(r["id"])
+        r_runner = str(r["runner"])
+        if r_runner == "file":
+            running_by_pool["file"] += 1
+        elif r_runner == "shell":
+            running_by_pool["shell"] += 1
+        else:
+            running_by_pool["agent"] += 1
         mkey = r["mutex_key"]
         if not mkey:
             if global_barrier_id is None:
@@ -2623,10 +2651,17 @@ def inspect_pending_task_block(
             write_busy.append((str(mkey), rid))
         sid = r["session_id"]
         if sid:
-            active_sessions.setdefault((str(r["runner"]), str(sid)), rid)
+            active_sessions.setdefault((r_runner, str(sid)), rid)
 
     barrier_watermark_id: str | None = None
     writer_waiting: list[tuple[str, str]] = []
+
+    def _ret(reason: str | None, blocker: str | None = None, snap_at: str | None = None) -> dict[str, Any]:
+        return {
+            "blocked_reason": reason,
+            "blocking_task_id": blocker,
+            "blocked_snapshot_at": snap_at,
+        }
 
     for cand in pending_rows:
         cid = str(cand["id"])
@@ -2643,33 +2678,68 @@ def inspect_pending_task_block(
 
         if cid == task_id:
             if is_expired_file:
-                return None, None
+                return empty
             if is_file and ft_state == "queued":
-                return "file_presolve", None
+                return _ret("file_presolve")
             proj_key = cand["mutex_key"]
             if not proj_key:
-                return "legacy_mutex_barrier", None
+                return _ret("legacy_mutex_barrier")
             proj_key_s = str(proj_key)
             if global_barrier_id is not None:
-                return "global_write_barrier", global_barrier_id
+                return _ret("global_write_barrier", global_barrier_id)
             if barrier_watermark_id is not None:
-                return "file_presolve_barrier", barrier_watermark_id
+                return _ret("file_presolve_barrier", barrier_watermark_id)
             cand_sid = cand["session_id"]
             if cand_sid:
                 blocker = active_sessions.get((cand_runner, str(cand_sid)))
                 if blocker is not None:
-                    return "session_lock", blocker
+                    return _ret("session_lock", blocker)
             for wk, wid in write_busy:
                 if config.paths_overlap_keys(proj_key_s, wk):
-                    return "project_write_lock", wid
+                    return _ret("project_write_lock", wid)
             for wk, wid in writer_waiting:
                 if config.paths_overlap_keys(proj_key_s, wk):
-                    return "writer_waiting", wid
+                    return _ret("writer_waiting", wid)
             if not is_read_only_task(cand):
                 for rk, rid in read_busy:
                     if config.paths_overlap_keys(proj_key_s, rk):
-                        return "project_read_lock", rid
-            return None, None
+                        return _ret("project_read_lock", rid)
+
+            pool = "file" if is_file else ("shell" if cand_runner == "shell" else "agent")
+            default_cfg = config.WorkerConfig(bus_dir=resolved_bus)
+            default_limits = {
+                "agent": default_cfg.max_agent_workers,
+                "shell": default_cfg.max_shell_workers,
+                "file": default_cfg.max_file_workers,
+            }
+            caps = read_capabilities(bus_dir=resolved_bus)
+            fresh_caps: dict[str, Any] | None = None
+            fresh_hb_raw: str | None = None
+            if isinstance(caps, dict):
+                hb_raw = caps.get("heartbeat_at")
+                if isinstance(hb_raw, str):
+                    try:
+                        hb_dt = datetime.fromisoformat(hb_raw.replace("Z", "+00:00"))
+                        if hb_dt.tzinfo is None:
+                            hb_dt = hb_dt.replace(tzinfo=timezone.utc)
+                        if abs((datetime.now(timezone.utc) - hb_dt).total_seconds()) <= 60.0:
+                            fresh_caps = caps
+                            fresh_hb_raw = hb_raw
+                    except ValueError:
+                        pass
+            raw_limit = fresh_caps.get(f"max_{pool}_workers") if fresh_caps is not None else None
+            max_workers = (
+                raw_limit
+                if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit > 0
+                else default_limits[pool]
+            )
+            if running_by_pool[pool] >= max_workers:
+                return _ret("pool_capacity_exhausted", None, snapshot_now)
+            if fresh_caps is not None and fresh_hb_raw is not None:
+                active_cap = fresh_caps.get(f"active_{pool}_workers")
+                if isinstance(active_cap, int) and not isinstance(active_cap, bool) and active_cap >= max_workers:
+                    return _ret("pool_capacity_exhausted", None, fresh_hb_raw)
+            return empty
 
         if is_file:
             if is_expired_file:
@@ -2689,7 +2759,17 @@ def inspect_pending_task_block(
         if not is_read_only_task(cand):
             writer_waiting.append((str(ekey), cid))
 
-    return None, None
+    return empty
+
+
+def inspect_pending_task_block(
+    task_id: str,
+    *,
+    bus_dir: str | Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Return (blocked_reason, blocking_task_id) for backward compatibility."""
+    details = inspect_pending_task_block_details(task_id, bus_dir=bus_dir)
+    return details["blocked_reason"], details["blocking_task_id"]
 
 
 # --- Trusted log file I/O (A5 symlink/path-escape hardening) ---
