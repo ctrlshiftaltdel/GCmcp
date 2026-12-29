@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable, Coroutine, Sequence
 
@@ -25,6 +26,7 @@ DEFAULT_WAIT_SECONDS = 10
 WORKER_STALE_SECONDS = 60.0
 KNOWN_RUNNERS = frozenset(build_default_registry().names())
 AGENT_RUNNERS = frozenset(build_default_registry().names(pool_type="agent"))
+_ZERO_PERCENT_RE = re.compile(r"^0+(?:\.0+)?%$")
 
 
 # --- Strict Pydantic v2 Schemas for Controlled File Tools (bypass FastMCP pre_parse_json) ---
@@ -202,6 +204,90 @@ def _validate_common_inputs(
         raise ValueError(f"timeout_seconds must be a positive integer (>= 1), got {timeout_seconds!r}")
 
 
+def _normalize_model_key(value: str) -> str:
+    return re.sub(r"[\s_-]+", " ", value.strip().lower()).strip()
+
+
+def _match_model_usage_group(model: str, group: str) -> bool:
+    norm_m = _normalize_model_key(model)
+    norm_g = _normalize_model_key(group)
+    if not norm_m or not norm_g:
+        return False
+    if norm_m == norm_g:
+        return True
+    is_claude = "claude" in norm_m
+    is_gpt = "gpt" in norm_m or bool(re.match(r"^o[134](?:\b|$)", norm_m))
+    is_gemini = "gemini" in norm_m
+    if norm_g in ("claude and gpt models", "claude & gpt models", "claude and gpt", "claude & gpt"):
+        return is_claude or is_gpt
+    if norm_g in ("gemini models", "gemini"):
+        return is_gemini
+    if norm_g in ("claude models", "claude"):
+        return is_claude
+    if norm_g in ("gpt models", "gpt", "openai models"):
+        return is_gpt
+    return False
+
+
+def check_cached_model_quota_warning(
+    runner: str,
+    model: str | None,
+    *,
+    bus_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Return a non-blocking soft warning if cached capabilities report 0% remaining for target model.
+
+    Strictly read-only against cached capabilities.json; NEVER invokes runner CLIs synchronously.
+    """
+    if not model or not isinstance(model, str) or not model.strip():
+        return None
+    caps = db.read_capabilities(bus_dir=bus_dir)
+    if not isinstance(caps, dict):
+        return None
+    runners_map = caps.get("runners")
+    if not isinstance(runners_map, dict):
+        return None
+    runner_info = runners_map.get(runner)
+    if not isinstance(runner_info, dict):
+        return None
+    usage_rows = runner_info.get("usage")
+    if not isinstance(usage_rows, list):
+        return None
+
+    clean_model = model.strip()
+    snapshot_at = caps.get("capabilities_refreshed_at") or caps.get("heartbeat_at")
+    for entry in usage_rows:
+        if not isinstance(entry, dict):
+            continue
+        group = str(entry.get("group") or "").strip()
+        remaining = str(entry.get("remaining") or "").strip()
+        if not group or not _ZERO_PERCENT_RE.fullmatch(remaining):
+            continue
+        if not _match_model_usage_group(clean_model, group):
+            continue
+        metric = str(entry.get("metric") or "").strip() or None
+        reset_at = str(entry.get("reset_at") or "").strip() or None
+        detail_parts = [f"group={group!r}"]
+        if metric:
+            detail_parts.append(f"metric={metric!r}")
+        if reset_at:
+            detail_parts.append(f"reset_at={reset_at}")
+        return {
+            "runner": runner,
+            "model": clean_model,
+            "group": group,
+            "metric": metric,
+            "remaining": remaining,
+            "reset_at": reset_at,
+            "snapshot_at": snapshot_at,
+            "message": (
+                f"Cached quota snapshot indicates {remaining} remaining for {runner} model {clean_model!r} "
+                f"({', '.join(detail_parts)}). Task was enqueued without blocking or switching models."
+            ),
+        }
+    return None
+
+
 def _format_task_response(
     task: dict[str, Any],
     *,
@@ -215,8 +301,12 @@ def _format_task_response(
     is_file = task.get("runner") == "file"
     blocked_reason: str | None = None
     blocking_task_id: str | None = None
+    blocked_snapshot_at: str | None = None
     if task.get("status") == "pending":
-        blocked_reason, blocking_task_id = db.inspect_pending_task_block(task["id"], bus_dir=bus_dir)
+        block_info = db.inspect_pending_task_block_details(task["id"], bus_dir=bus_dir)
+        blocked_reason = block_info["blocked_reason"]
+        blocking_task_id = block_info["blocking_task_id"]
+        blocked_snapshot_at = block_info["blocked_snapshot_at"]
     run_secs = compute_run_seconds(task)
     res: dict[str, Any] = {
         "found": True,
@@ -236,11 +326,13 @@ def _format_task_response(
         "read_only_reason": task.get("read_only_reason"),
         "exit_code": task.get("exit_code"),
         "failure_class": task.get("failure_class"),
+        "timeout_reason": task.get("timeout_reason"),
         "elapsed_seconds": run_secs,
         "queue_wait_seconds": compute_queue_wait_seconds(task),
         "run_seconds": run_secs,
         "blocked_reason": blocked_reason,
         "blocking_task_id": blocking_task_id,
+        "blocked_snapshot_at": blocked_snapshot_at,
         "live_activity": task.get("live_activity"),
         "summary": task.get("summary"),
         "git_diff_stat": task.get("git_diff_stat"),
@@ -533,7 +625,11 @@ async def enqueue_task(
         timeout_seconds=timeout_seconds,
         client_request_id=client_request_id,
     )
-    return await asyncio.to_thread(_format_task_response, task, deduplicated=dedup)
+    resp = await asyncio.to_thread(_format_task_response, task, deduplicated=dedup)
+    quota_warning = await asyncio.to_thread(check_cached_model_quota_warning, clean_runner, model)
+    if quota_warning is not None:
+        resp["quota_warning"] = quota_warning
+    return resp
 
 
 @mcp.tool(

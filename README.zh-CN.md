@@ -160,6 +160,38 @@ Worker 环境变量由 `~/Library/LaunchAgents/com.local.gcmcp.worker.plist` 管
 | `GCMCP_ALLOW_HOST_POLICY` | `0` | 是否允许 `host` 策略（需同时配置 `GCMCP_HOST_ALLOWED_ROOTS`） |
 | `GCMCP_PRUNE_KEEP_DAYS` | `7` | 终态任务与日志保留天数（配套 `GCMCP_PRUNE_KEEP_MIN=50`、`GCMCP_PRUNE_MAX_TASKS=5000`） |
 
+## 沙盒与 CI 使用约定
+
+### `read_only`、`strict_read_only` 与 `write_policy="readonly"` 语义差异
+
+| 参数（`run_host_command`） | 白名单校验 | 项目锁行为 | OS Seatbelt 写策略 |
+| --- | --- | --- | --- |
+| `read_only=true` | 校验单条只读白名单；未命中时**自动降级**（`read_only_downgraded=true`，`mode="workspace"`） | 命中白名单走共享读锁；降级后按项目写锁串行 | 命中白名单为 `readonly`；降级后遵循显式 `write_policy` 或 Worker 默认策略（默认配置下为 `workspace`） |
+| `strict_read_only=true` | 校验单条只读白名单；未命中时**直接 fail-closed 拒绝且不入队**（且与 `write_policy="workspace"`/`"host"` 冲突） | 仅走共享读锁 | `readonly` |
+| `write_policy="readonly"` | 不要求命中白名单（支持管道、脚本与任意命令） | 未命中只读白名单时仍按项目写锁串行 | 强制启用 OS 级 Seatbelt `readonly` 写隔离 |
+
+### 使用 `wait_pr_ci.sh` 轮询 PR CI
+
+- **可信路径**：通过 `read_only=true` 调用已安装的可信路径 `~/.gcmcp/scripts/wait_pr_ci.sh`（或 `<runtime_root>/scripts/wait_pr_ci.sh`）；相对路径（如 `./wait_pr_ci.sh`）不会被只读白名单放行。
+- **配合 `run_host_command` 默认 120s 超时**：`run_host_command` 默认 `timeout_seconds=120`，请合理设置 `--interval` 与 `--max-polls`，确保总轮询时间与 `gh` 请求耗时之和低于 `timeout_seconds`（例如 `--interval 10 --max-polls 8`），或按需显式调高 `timeout_seconds`。
+- **长 CI 轮询与写操作拆分**：对于超过 100s 的长耗时 CI，建议由调用方分次发起短查询（如分批 `--max-polls` 或定期执行 `gh pr checks`），避免单次长阻塞；同时将 `gh run rerun`（远端写/触发操作）与本地工作区写操作拆分执行，不要拼在同一条命令中。
+
+### SwiftPM 与 Cargo 沙盒适配示例
+
+GCmcp 不会全局覆盖 `HOME` / `CARGO_HOME`，也不放开 `~/.cache`、`~/Library/Caches` 或 `~/.cargo` 写权限。请在项目侧命令中显式指定沙盒可写路径：
+
+- **SwiftPM**：Seatbelt 沙盒内禁止嵌套沙盒，请传入 `--disable-sandbox` 并将缓存/配置/安全状态目录指向 `$TMPDIR` 或项目内临时目录：
+  ```bash
+  swift build --disable-sandbox \
+    --cache-path "$TMPDIR/swiftpm-cache" \
+    --config-path "$TMPDIR/swiftpm-config" \
+    --security-path "$TMPDIR/swiftpm-security"
+  ```
+- **Cargo**：在项目侧显式设置 `CARGO_HOME`（项目目录内或 `$TMPDIR`）：
+  ```bash
+  CARGO_HOME="$PWD/.cargo-home" cargo test
+  ```
+
 ## 常见排错
 
 - **升级/卸载被维护锁拦截**：先关闭或断开驻留的 MCP 客户端（如 Gemini Desktop App）再重试；若提示存在未恢复的文件任务，先执行 `gcmcp restart` 完成恢复后再升级/卸载。
@@ -167,6 +199,7 @@ Worker 环境变量由 `~/Library/LaunchAgents/com.local.gcmcp.worker.plist` 管
   ```bash
   GIT_SSH_COMMAND="ssh -o ControlMaster=no -o ControlPath=none" git fetch
   ```
+- **macOS `/bin/bash` 3.2 heredoc（`<<`）/ here-string（`<<<`）报错**：macOS 自带 `/bin/bash 3.2.57` 在创建 heredoc 临时文件时硬编码写入 `/tmp`（忽略 `TMPDIR`），会触发 Seatbelt `Operation not permitted`。请改用 `python3 -c '...'`、单行参数或 `$TMPDIR` 下的临时文件。
 
 ## 开发测试与设计文档
 

@@ -106,6 +106,15 @@ _SSH_CONTROLMASTER_HINT = (
     '请显式传入 -o ControlMaster=no -o ControlPath=none，或为 git 设置 '
     'GIT_SSH_COMMAND="ssh -o ControlMaster=no -o ControlPath=none"。'
 )
+_BASH_HEREDOC_SANDBOX_HINT = (
+    "[hint] macOS /bin/bash 3.2 在处理 heredoc (<<) / here-string (<<<) 时会硬编码写入 /tmp，"
+    "触发 Seatbelt 沙盒禁止写入 /tmp（Operation not permitted）。"
+    "请改用 `python3 -c '...'`、单行参数或 `$TMPDIR` 临时文件，避免使用 heredoc / here-string。"
+)
+_GCMCP_STATUS_ALLOWED_STATUSES = frozenset({"", "pending", "running", "done", "failed", "cancelled"})
+_GCMCP_STATUS_RUNNER_RE = re.compile(r"^[A-Za-z0-9_-]{0,32}$")
+
+
 def _is_trusted_wait_pr_ci_script(arg0: str) -> bool:
     """Verify arg0 points to the installed trusted wait_pr_ci.sh script (not arbitrary ./wait_pr_ci.sh)."""
     candidate = Path(os.path.expanduser(arg0))
@@ -122,6 +131,121 @@ def _is_trusted_wait_pr_ci_script(arg0: str) -> bool:
         Path(os.path.realpath(str(config.get_runtime_root() / "scripts" / "wait_pr_ci.sh"))),
     }
     return real_cand in trusted_locations
+
+
+def _resolve_trusted_gcmcp_binary(arg0: str) -> Path | None:
+    """Resolve arg0 to a verified canonical installed gcmcp CLI entrypoint, or None if untrusted.
+
+    Each trusted anchor (`<bus_dir>/bin/gcmcp`, `<runtime_root>/.venv/bin/gcmcp`) must itself
+    resolve to an executable regular file strictly inside its trusted directory (blocking symlink
+    escapes), and the candidate must reside in one of those trusted directories.
+    """
+    candidate = Path(os.path.expanduser(arg0))
+    if not candidate.is_absolute() or candidate.name != "gcmcp":
+        return None
+    try:
+        cand_parent_real = Path(os.path.realpath(str(candidate.parent)))
+        real_cand = Path(os.path.realpath(str(candidate)))
+    except OSError:
+        return None
+    if not real_cand.is_file() or not os.access(str(real_cand), os.X_OK):
+        return None
+
+    bus_root = config.get_bus_dir()
+    runtime_root = config.get_runtime_root()
+    anchors = (
+        (bus_root, bus_root / "bin", bus_root / "bin" / "gcmcp"),
+        (runtime_root, runtime_root / ".venv" / "bin", runtime_root / ".venv" / "bin" / "gcmcp"),
+    )
+    for trusted_root, anchor_dir, anchor_bin in anchors:
+        try:
+            real_root = Path(os.path.realpath(str(trusted_root)))
+            real_dir = Path(os.path.realpath(str(anchor_dir)))
+            real_anchor = Path(os.path.realpath(str(anchor_bin)))
+        except OSError:
+            continue
+        if not real_root.is_dir() or not real_dir.is_dir():
+            continue
+        if not real_anchor.is_file() or not os.access(str(real_anchor), os.X_OK):
+            continue
+        try:
+            if os.path.commonpath([str(real_root), str(real_dir)]) != str(real_root):
+                continue
+            if os.path.commonpath([str(real_dir), str(real_anchor)]) != str(real_dir):
+                continue
+        except ValueError:
+            continue
+        if cand_parent_real == real_dir and real_cand == real_anchor:
+            return real_anchor
+    return None
+
+
+def _is_trusted_gcmcp_binary(arg0: str) -> bool:
+    return _resolve_trusted_gcmcp_binary(arg0) is not None
+
+
+def _is_valid_gcmcp_limit(val: str) -> bool:
+    return val.isascii() and val.isdigit() and 1 <= len(val) <= 4 and 1 <= int(val) <= 500
+
+
+def _verify_gcmcp_readonly(argv: list[str]) -> tuple[bool, str | None]:
+    if len(argv) < 2:
+        return False, "gcmcp requires a read-only subcommand ('status' or 'doctor')"
+    sub = argv[1]
+    rest = argv[2:]
+    if sub == "doctor":
+        if not rest or rest == ["--json"]:
+            return True, None
+        return False, f"gcmcp doctor only allows no arguments or '--json' in read-only mode (got {rest!r})"
+    if sub == "status":
+        j = 0
+        while j < len(rest):
+            arg = rest[j]
+            if arg == "--limit":
+                if j + 1 >= len(rest):
+                    return False, "gcmcp status --limit requires a positive integer"
+                val = rest[j + 1]
+                if not _is_valid_gcmcp_limit(val):
+                    return False, f"gcmcp status --limit has invalid value {val!r}"
+                j += 2
+                continue
+            if arg.startswith("--limit="):
+                val = arg.split("=", 1)[1]
+                if not _is_valid_gcmcp_limit(val):
+                    return False, f"gcmcp status --limit has invalid value {val!r}"
+                j += 1
+                continue
+            if arg == "--status":
+                if j + 1 >= len(rest):
+                    return False, "gcmcp status --status requires a status value"
+                val = rest[j + 1]
+                if val not in _GCMCP_STATUS_ALLOWED_STATUSES:
+                    return False, f"gcmcp status --status has invalid value {val!r}"
+                j += 2
+                continue
+            if arg.startswith("--status="):
+                val = arg.split("=", 1)[1]
+                if val not in _GCMCP_STATUS_ALLOWED_STATUSES:
+                    return False, f"gcmcp status --status has invalid value {val!r}"
+                j += 1
+                continue
+            if arg == "--runner":
+                if j + 1 >= len(rest):
+                    return False, "gcmcp status --runner requires a runner name"
+                val = rest[j + 1]
+                if not _GCMCP_STATUS_RUNNER_RE.fullmatch(val):
+                    return False, f"gcmcp status --runner has invalid value {val!r}"
+                j += 2
+                continue
+            if arg.startswith("--runner="):
+                val = arg.split("=", 1)[1]
+                if not _GCMCP_STATUS_RUNNER_RE.fullmatch(val):
+                    return False, f"gcmcp status --runner has invalid value {val!r}"
+                j += 1
+                continue
+            return False, f"gcmcp status argument {arg!r} is not allowed in read-only mode"
+        return True, None
+    return False, f"gcmcp subcommand {sub!r} is not allowed in read-only mode"
 
 
 def _verify_git_readonly(argv: list[str]) -> tuple[bool, str | None]:
@@ -376,6 +500,12 @@ def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
             return True, None
         return False, f"untrusted wait_pr_ci.sh path {raw_prog!r}"
 
+    # Trusted installed gcmcp CLI entrypoint (absolute realpath match + strict read-only subcommands only).
+    if Path(raw_prog).name == "gcmcp":
+        if not _is_trusted_gcmcp_binary(raw_prog):
+            return False, f"untrusted gcmcp path {raw_prog!r}"
+        return _verify_gcmcp_readonly(argv)
+
     # Disallow arbitrary path-based executables (e.g. ./ls, /tmp/git) in read-only allowlist.
     if "/" in raw_prog or "\\" in raw_prog:
         return False, f"path-qualified executable {raw_prog!r} is not allowed in read-only mode"
@@ -425,12 +555,18 @@ class ShellStreamParser:
         self._stdout_len = 0
         self._stderr_len = 0
         self._saw_ssh_controlmaster_bind_err = False
+        self._saw_bash_heredoc_sandbox_err = False
 
     def feed_line(self, line: str, *, stream: Literal["stdout", "stderr"]) -> StreamUpdate:
         if stream == "stderr":
             low = line.lower()
             if "unix_listener: cannot bind" in low and "operation not permitted" in low:
                 self._saw_ssh_controlmaster_bind_err = True
+            if (
+                "cannot create temp file for here-document" in low
+                or "cannot create temp file for here document" in low
+            ) and "operation not permitted" in low:
+                self._saw_bash_heredoc_sandbox_err = True
             self._stderr_len = _append_bounded(self._stderr, self._stderr_len, line)
             return StreamUpdate(log_text=f"[stderr] {line}", is_progress=True)
         self._stdout_len = _append_bounded(self._stdout, self._stdout_len, line)
@@ -450,9 +586,13 @@ class ShellStreamParser:
         else:
             combined = out or err or "(no output)"
 
-        hint_suffix = ""
-        if exit_code not in (None, 0) and self._saw_ssh_controlmaster_bind_err:
-            hint_suffix = f"\n{_SSH_CONTROLMASTER_HINT}"
+        hints: list[str] = []
+        if exit_code not in (None, 0):
+            if self._saw_ssh_controlmaster_bind_err:
+                hints.append(_SSH_CONTROLMASTER_HINT)
+            if self._saw_bash_heredoc_sandbox_err:
+                hints.append(_BASH_HEREDOC_SANDBOX_HINT)
+        hint_suffix = ("\n" + "\n".join(hints)) if hints else ""
 
         max_body = MAX_SHELL_SUMMARY_CHARS - len(hint_suffix)
         if len(combined) > max_body:
@@ -532,8 +672,14 @@ class ShellRunner:
             # Execute verified read-only commands directly as argv without /bin/bash -lc
             # to eliminate any shell parsing/expansion divergence (P0-R2-1).
             argv = shlex.split(task.prompt.strip())
-            if argv and argv[0].startswith("~"):
-                argv[0] = os.path.expanduser(argv[0])
+            if argv:
+                if argv[0].startswith("~"):
+                    argv[0] = os.path.expanduser(argv[0])
+                if Path(argv[0]).name == "gcmcp":
+                    trusted_bin = _resolve_trusted_gcmcp_binary(argv[0])
+                    if trusted_bin is None:
+                        raise PermissionError(f"Refusing untrusted gcmcp executable: {argv[0]!r}")
+                    argv[0] = str(trusted_bin)
             return BuiltCommand(
                 argv=argv,
                 env_overrides={},

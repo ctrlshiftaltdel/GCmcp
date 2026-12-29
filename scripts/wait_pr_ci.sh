@@ -33,6 +33,31 @@ is_non_negative_int() {
   [[ "$1" =~ ^[0-9]+$ ]]
 }
 
+# Split $1 on ASCII Unit Separator (0x1F) into named variables ($2, $3, ...); last variable receives remainder.
+# Uses pure Bash parameter expansion so macOS /bin/bash 3.2 never writes /tmp heredoc files
+# and workflow/job names containing '|' remain intact.
+split_delim_vars() {
+  local _sep=$'\x1f'
+  local _str="$1"
+  shift
+  local _var _head
+  while [[ $# -gt 1 ]]; do
+    _var="$1"
+    shift
+    if [[ "$_str" == *"$_sep"* ]]; then
+      _head="${_str%%"$_sep"*}"
+      _str="${_str#*"$_sep"}"
+    else
+      _head="$_str"
+      _str=""
+    fi
+    printf -v "$_var" '%s' "$_head"
+  done
+  if [[ $# -eq 1 ]]; then
+    printf -v "$1" '%s' "$_str"
+  fi
+}
+
 add_pr_arg() {
   local raw="$1"
   local added=0
@@ -223,29 +248,33 @@ if [[ ${#RUN_IDS[@]} -gt 0 || -n "$WORKFLOW_NAME" ]]; then
     if [[ -n "$WORKFLOW_NAME" && ${#REMAINING_RUNS[@]} -eq 0 ]]; then
       LIST_OUT="$(gh run list "${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}" --workflow "$WORKFLOW_NAME" --limit 1 --json databaseId,status,conclusion,name,url 2>&1)"
       LIST_RC=$?
-      RESOLVED_ID="$(RAW_JSON="$LIST_OUT" GH_RC="$LIST_RC" python3 - <<'PY'
+      RESOLVED_ID="$(RAW_JSON="$LIST_OUT" GH_RC="$LIST_RC" python3 -c '
 import json, os, sys
+SEP = "\x1f"
+def clean(s):
+    return str(s).replace(SEP, " ").replace("\r", " ").replace("\n", " ")
 raw = os.environ.get("RAW_JSON", "").strip()
 gh_rc = int(os.environ.get("GH_RC", "0"))
 if gh_rc != 0 or not raw:
-    print(f"ERROR|{gh_rc}|{raw.splitlines()[0][:200] if raw else 'empty output'}")
+    msg = raw.splitlines()[0][:200] if raw else "empty output"
+    print(SEP.join(["ERROR", str(gh_rc), clean(msg)]))
     sys.exit(0)
 try:
     data = json.loads(raw)
 except json.JSONDecodeError:
-    print(f"ERROR|{gh_rc}|{raw.splitlines()[0][:200]}")
+    print(SEP.join(["ERROR", str(gh_rc), clean(raw.splitlines()[0][:200])]))
     sys.exit(0)
 if not isinstance(data, list) or len(data) == 0:
-    print("EMPTY|0|")
+    print(SEP.join(["EMPTY", "0", ""]))
     sys.exit(0)
 rid = data[0].get("databaseId")
 if not rid:
-    print("EMPTY|0|")
+    print(SEP.join(["EMPTY", "0", ""]))
     sys.exit(0)
-print(f"OK|{rid}|{data[0].get('name') or ''}")
-PY
-)"
-      IFS='|' read -r R_STATUS R_VAL R_NAME <<< "$RESOLVED_ID"
+name = data[0].get("name") or ""
+print(SEP.join(["OK", clean(rid), clean(name)]))
+')"
+      split_delim_vars "$RESOLVED_ID" R_STATUS R_VAL R_NAME
       if [[ "$R_STATUS" == "OK" ]]; then
         REMAINING_RUNS=("$R_VAL")
         RUN_IDS=("$R_VAL")
@@ -282,32 +311,36 @@ PY
       RAW_OUT="$(gh run view "$RUN_ID" "${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"}" --json status,conclusion,name,url,jobs 2>&1)"
       GH_RC=$?
 
-      PARSE_OUT="$(RAW_JSON="$RAW_OUT" GH_RC="$GH_RC" python3 - <<'PY'
+      PARSE_OUT="$(RAW_JSON="$RAW_OUT" GH_RC="$GH_RC" python3 -c '
 import json, os, sys
+
+SEP = "\x1f"
+def clean(s):
+    return str(s).replace(SEP, " ").replace("\r", " ").replace("\n", " ")
 
 raw = os.environ.get("RAW_JSON", "").strip()
 gh_rc = int(os.environ.get("GH_RC", "0"))
 
 if gh_rc != 0 or not raw:
     first_line = raw.splitlines()[0][:200] if raw else "empty output"
-    print(f"ERROR|{gh_rc}|{first_line}")
+    print(SEP.join(["ERROR", str(gh_rc), clean(first_line)]))
     sys.exit(0)
 
 try:
     data = json.loads(raw)
 except json.JSONDecodeError:
     first_line = raw.splitlines()[0][:200] if raw else ""
-    print(f"ERROR|{gh_rc}|{first_line}")
+    print(SEP.join(["ERROR", str(gh_rc), clean(first_line)]))
     sys.exit(0)
 
 if not isinstance(data, dict):
-    print(f"ERROR|{gh_rc}|unexpected JSON payload")
+    print(SEP.join(["ERROR", str(gh_rc), "unexpected JSON payload"]))
     sys.exit(0)
 
 status = str(data.get("status") or "").lower()
 conclusion = str(data.get("conclusion") or "").lower()
-name = str(data.get("name") or "workflow")
-url = str(data.get("url") or "")
+name = clean(data.get("name") or "workflow")
+url = clean(data.get("url") or "")
 jobs = data.get("jobs") if isinstance(data.get("jobs"), list) else []
 
 failed_jobs = []
@@ -315,31 +348,35 @@ pending_jobs = []
 for job in jobs:
     if not isinstance(job, dict):
         continue
-    jname = str(job.get("name") or "job")
+    jname = clean(job.get("name") or "job")
     jst = str(job.get("status") or "").lower()
     jconc = str(job.get("conclusion") or "").lower()
-    jurl = str(job.get("url") or "")
+    jurl = clean(job.get("url") or "")
     if jst != "completed":
         pending_jobs.append(jname)
     elif jconc not in ("success", "neutral", "skipped", ""):
-        failed_jobs.append(f"{jname} ({jconc}){': ' + jurl if jurl else ''}")
+        suffix = ": " + jurl if jurl else ""
+        failed_jobs.append(f"{jname} ({jconc}){suffix}")
 
 if status == "completed":
     if conclusion in ("success", "neutral", "skipped"):
-        print(f"PASS|{name}|{conclusion}|{url}")
+        print(SEP.join(["PASS", name, clean(conclusion), url]))
     else:
-        detail = "; ".join(failed_jobs) if failed_jobs else f"{name} ({conclusion or 'failed'}){': ' + url if url else ''}"
-        print(f"FAIL|{name}|{conclusion or 'failed'}|{detail}")
+        conc = clean(conclusion or "failed")
+        suffix = ": " + url if url else ""
+        detail = "; ".join(failed_jobs) if failed_jobs else f"{name} ({conc}){suffix}"
+        print(SEP.join(["FAIL", name, conc, clean(detail)]))
 else:
     if failed_jobs:
-        print(f"FAIL|{name}|job_failed|{'; '.join(failed_jobs)}")
+        joined = "; ".join(failed_jobs)
+        print(SEP.join(["FAIL", name, "job_failed", clean(joined)]))
     else:
         pdetail = ", ".join(pending_jobs[:6]) + (f" (+{len(pending_jobs)-6} more)" if len(pending_jobs) > 6 else "")
-        print(f"PENDING|{name}|{status or 'pending'}|{pdetail}")
-PY
-)"
+        st_val = clean(status or "pending")
+        print(SEP.join(["PENDING", name, st_val, clean(pdetail)]))
+')"
 
-      IFS='|' read -r R_STATE R_NAME R_SUB R_DETAIL <<< "$PARSE_OUT"
+      split_delim_vars "$PARSE_OUT" R_STATE R_NAME R_SUB R_DETAIL
       RUN_TAG=" run ${RUN_ID}"
 
       case "$R_STATE" in
@@ -441,30 +478,34 @@ for ((i = 1; i <= MAX_POLLS; i++)); do
     RAW_OUT="$(gh "${GH_ARGS[@]}" 2>&1)"
     GH_RC=$?
 
-    PARSE_OUT="$(RAW_JSON="$RAW_OUT" GH_RC="$GH_RC" python3 - <<'PY'
+    PARSE_OUT="$(RAW_JSON="$RAW_OUT" GH_RC="$GH_RC" python3 -c '
 import json, os, sys
+
+SEP = "\x1f"
+def clean(s):
+    return str(s).replace(SEP, " ").replace("\r", " ").replace("\n", " ")
 
 raw = os.environ.get("RAW_JSON", "").strip()
 gh_rc = int(os.environ.get("GH_RC", "0"))
 
 if not raw:
-    print(f"EMPTY|{gh_rc}|")
+    print(SEP.join(["EMPTY", str(gh_rc), ""]))
     sys.exit(0)
 
 try:
     data = json.loads(raw)
 except json.JSONDecodeError:
     first_line = raw.splitlines()[0][:200] if raw else ""
-    print(f"ERROR|{gh_rc}|{first_line}")
+    print(SEP.join(["ERROR", str(gh_rc), clean(first_line)]))
     sys.exit(0)
 
 if not isinstance(data, list):
-    print(f"ERROR|{gh_rc}|unexpected JSON payload")
+    print(SEP.join(["ERROR", str(gh_rc), "unexpected JSON payload"]))
     sys.exit(0)
 
 total = len(data)
 if total == 0:
-    print(f"EMPTY|{gh_rc}|")
+    print(SEP.join(["EMPTY", str(gh_rc), ""]))
     sys.exit(0)
 
 passed = []
@@ -473,16 +514,17 @@ failed = []
 skipped = []
 
 for item in data:
-    name = str(item.get("name") or "unknown")
+    name = clean(item.get("name") or "unknown")
     bucket = str(item.get("bucket") or "").lower()
     state = str(item.get("state") or "").upper()
-    link = str(item.get("link") or "")
+    link = clean(item.get("link") or "")
     if bucket == "pass":
         passed.append(name)
     elif bucket == "skipping":
         skipped.append(name)
     elif bucket in ("fail", "cancel"):
-        failed.append(f"{name} ({state}){': ' + link if link else ''}")
+        suffix = ": " + link if link else ""
+        failed.append(f"{name} ({state}){suffix}")
     else:
         pending.append(name)
 
@@ -496,11 +538,10 @@ else:
     status = "PASS"
     detail = ""
 
-print(f"{status}|{total}|{len(passed)}|{len(skipped)}|{len(pending)}|{len(failed)}|{detail}")
-PY
-)"
+print(SEP.join([status, str(total), str(len(passed)), str(len(skipped)), str(len(pending)), str(len(failed)), clean(detail)]))
+')"
 
-    IFS='|' read -r STATUS F1 F2 F3 F4 F5 F6 <<< "$PARSE_OUT"
+    split_delim_vars "$PARSE_OUT" STATUS F1 F2 F3 F4 F5 F6
     PR_TAG=""
     if [[ ${#PR_NUMS[@]} -gt 1 ]]; then
       PR_TAG=" PR #${PR_NUM}"

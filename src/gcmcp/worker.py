@@ -827,13 +827,17 @@ class GCmcpWorker:
             return MAIN_LOOP_BUSY_TIMEOUT_MS
         return max(1, min(500, rem_ms))
 
-    def _active_task_count(self) -> int:
+    def _active_pool_counts(self) -> tuple[int, int, int]:
         with self._lock:
             return (
-                len(self._active_agent_futures)
-                + len(self._active_shell_futures)
-                + len(self._active_file_futures)
+                len(self._active_agent_futures),
+                len(self._active_shell_futures),
+                len(self._active_file_futures),
             )
+
+    def _active_task_count(self) -> int:
+        active_agent, active_shell, active_file = self._active_pool_counts()
+        return active_agent + active_shell + active_file
 
     def stop(self) -> None:
         """Signal graceful shutdown and wake main loop + background threads immediately."""
@@ -853,6 +857,7 @@ class GCmcpWorker:
             runners_snapshot = dict(self._cached_runners_caps)
             refreshed_at = self._capabilities_refreshed_at
         watcher = self._watcher
+        active_agent, active_shell, active_file = self._active_pool_counts()
         return {
             "worker_pid": os.getpid(),
             "worker_started_at": self._started_at,
@@ -863,7 +868,10 @@ class GCmcpWorker:
             "wake_mode": watcher.effective_mode if watcher else self.config.wake_mode,
             "wake_degraded_reason": watcher.degraded_reason if watcher else None,
             "draining": self._draining,
-            "active_tasks": self._active_task_count(),
+            "active_tasks": active_agent + active_shell + active_file,
+            "active_agent_workers": active_agent,
+            "active_shell_workers": active_shell,
+            "active_file_workers": active_file,
             "max_agent_workers": self.config.max_agent_workers,
             "max_shell_workers": self.config.max_shell_workers,
             "max_file_workers": self.config.max_file_workers,
@@ -1438,6 +1446,7 @@ class GCmcpWorker:
                     "file_state": fstate,
                     "exit_code": exit_code,
                     "failure_class": failure_class,
+                    "timeout_reason": "execution_budget" if failure_class == "timeout" else None,
                     "summary": str(summary_text)[:4000],
                     "result_dict": res_dict,
                     "effective_write_policy": eff_wp,
@@ -1484,6 +1493,7 @@ class GCmcpWorker:
         token_usage: dict[str, int] | None = None
         denied_actions: list[str] = []
         failure_class: str | None = None
+        timeout_reason: str | None = None
         effective_wp: str | None = None
         policy_domain: str | None = None
         note: str | None = None
@@ -1998,6 +2008,12 @@ class GCmcpWorker:
                     status = "failed"
                     exit_code = 124
                     failure_class = "timeout"
+                    if timed_out:
+                        timeout_reason = "execution_budget"
+                    elif root_idle_timed_out:
+                        timeout_reason = "root_idle_timeout"
+                    else:
+                        timeout_reason = "idle_timeout"
                     note = "Task timed out or stalled."
                     summary = _format_bounded_summary(f"{note}\n", parsed.summary) if parsed.summary != "(no output)" else note
                 elif resume_session_mismatch:
@@ -2060,6 +2076,8 @@ class GCmcpWorker:
                             f"{task.runner} exited with code {exit_code}.\n",
                             parsed.summary,
                         )
+                    if failure_class == "timeout" and timeout_reason is None:
+                        timeout_reason = "runner_timeout"
                     if classification.invalidate_capabilities:
                         self.invalidate_capabilities()
 
@@ -2132,6 +2150,7 @@ class GCmcpWorker:
                     "token_usage": token_usage,
                     "denied_actions": denied_actions or None,
                     "failure_class": failure_class,
+                    "timeout_reason": timeout_reason,
                     "effective_write_policy": effective_wp,
                     "policy_domain": policy_domain,
                 }
@@ -2159,6 +2178,8 @@ class GCmcpWorker:
                         footer.append(f"effective_write_policy: {effective_wp}")
                     if failure_class:
                         footer.append(f"failure_class: {failure_class}")
+                    if timeout_reason:
+                        footer.append(f"timeout_reason: {timeout_reason}")
                     if note:
                         footer.append(f"note: {note}")
                     if git_diff_stat:

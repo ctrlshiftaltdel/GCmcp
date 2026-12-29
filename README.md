@@ -160,6 +160,38 @@ Worker environment variables live in `~/Library/LaunchAgents/com.local.gcmcp.wor
 | `GCMCP_ALLOW_HOST_POLICY` | `0` | Enable `host` write policy (also requires `GCMCP_HOST_ALLOWED_ROOTS`) |
 | `GCMCP_PRUNE_KEEP_DAYS` | `7` | Retention window in days for terminal tasks and logs (`GCMCP_PRUNE_KEEP_MIN=50`, `GCMCP_PRUNE_MAX_TASKS=5000`) |
 
+## Sandbox & CI Usage Conventions
+
+### `read_only` vs `strict_read_only` vs `write_policy="readonly"`
+
+| Parameter (`run_host_command`) | Allowlist Check | Project Lock Behavior | OS Seatbelt Write Policy |
+| --- | --- | --- | --- |
+| `read_only=true` | Checked; unallowlisted commands **downgrade** (`read_only_downgraded=true`, `mode="workspace"`) | Shared read lock if allowlisted; serializes on project write lock if downgraded | `readonly` if allowlisted; follows explicit `write_policy` or Worker default (`workspace` by default) if downgraded |
+| `strict_read_only=true` | Checked; unallowlisted commands **fail closed** (rejected without enqueuing; conflicts with `write_policy="workspace"`/`"host"`) | Shared read lock only | `readonly` |
+| `write_policy="readonly"` | Not required (supports pipes/scripts/arbitrary commands) | Serializes on project write lock unless also allowlisted `read_only=true` | Always enforces OS Seatbelt `readonly` |
+
+### Polling PR CI with `wait_pr_ci.sh`
+
+- **Trusted installed path**: Invoke `~/.gcmcp/scripts/wait_pr_ci.sh` (or `<runtime_root>/scripts/wait_pr_ci.sh`) with `read_only=true` (arbitrary relative paths like `./wait_pr_ci.sh` are rejected by the allowlist).
+- **Coordinate with `run_host_command` default 120s timeout**: `run_host_command` defaults to `timeout_seconds=120`. Size `--interval` and `--max-polls` so total poll time plus `gh` latency stays comfortably below `timeout_seconds` (for example, `--interval 10 --max-polls 8`), or raise `timeout_seconds` explicitly when appropriate.
+- **Long CI polling & write separation**: For long-running workflows (>100s), prefer caller-driven repeated short queries (e.g. bounded `--max-polls` chunks or periodic `gh pr checks`) instead of one long-blocking shell call. Keep `gh run rerun` (mutation) separate from local workspace write operations rather than chaining them in a single command.
+
+### SwiftPM & Cargo Sandbox Adaptation
+
+GCmcp intentionally does not globally override `HOME` or `CARGO_HOME` and does not grant write access to `~/.cache`, `~/Library/Caches`, or `~/.cargo`. Adapt build commands explicitly inside the task:
+
+- **SwiftPM**: Pass `--disable-sandbox` (nested sandboxes are blocked inside Seatbelt) and redirect cache/config/security state to `$TMPDIR` or a project-local directory:
+  ```bash
+  swift build --disable-sandbox \
+    --cache-path "$TMPDIR/swiftpm-cache" \
+    --config-path "$TMPDIR/swiftpm-config" \
+    --security-path "$TMPDIR/swiftpm-security"
+  ```
+- **Cargo**: Set an explicit project-local (or `$TMPDIR`) `CARGO_HOME`:
+  ```bash
+  CARGO_HOME="$PWD/.cargo-home" cargo test
+  ```
+
 ## Troubleshooting
 
 - **Maintenance refused due to lock holder**: Close/disconnect resident MCP clients (e.g. Gemini Desktop App) before running `gcmcp update`, `gcmcp uninstall`, or `./install.sh`. If unrecovered file tasks block maintenance, run `gcmcp restart` first.
@@ -167,6 +199,7 @@ Worker environment variables live in `~/Library/LaunchAgents/com.local.gcmcp.wor
   ```bash
   GIT_SSH_COMMAND="ssh -o ControlMaster=no -o ControlPath=none" git fetch
   ```
+- **macOS `/bin/bash` 3.2 heredoc (`<<`) / here-string (`<<<`) error**: macOS `/bin/bash` 3.2.57 hardcodes `/tmp` for heredoc temp files (ignoring `TMPDIR`), which triggers `Operation not permitted` under Seatbelt. Use `python3 -c '...'`, single-line arguments, or files under `$TMPDIR` instead.
 
 ## Development & Documentation
 
