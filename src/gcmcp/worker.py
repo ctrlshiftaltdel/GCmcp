@@ -2164,7 +2164,16 @@ class GCmcpWorker:
                                         f"Pre-start hard gate blocked auto-routed task "
                                         f"({task.runner}/{task.model or 'default'}): {gate_reason or 'gate_failed'}"
                                     )
-                            if self._shutdown.is_set() or cancel_evt.is_set() or db_cancel_requested:
+                            if (
+                                self._shutdown.is_set()
+                                or cancel_evt.is_set()
+                                or db_cancel_requested
+                                or db.is_cancel_requested(
+                                    task.task_id,
+                                    bus_dir=self.config.bus_dir,
+                                    busy_timeout_ms=self._current_busy_timeout_ms(),
+                                )
+                            ):
                                 cancelled = True
                                 prestart_blocked = False
                             elif not prestart_blocked:

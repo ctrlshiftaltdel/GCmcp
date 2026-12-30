@@ -24,7 +24,10 @@ _RETRY_AFTER_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _RETRY_DURATION_TOKEN_RE = re.compile(r"[ \t]*(\d+(?:\.\d+)?)(?:[ \t]*([a-zA-Z_]+))?")
-_RETRY_NEXT_DIGIT_RE = re.compile(r"^[ \t]*\d")
+_RETRY_SEP_NEXT_DIGIT_RE = re.compile(
+    r"^(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+|[ \t]*)(?=\d)",
+    re.IGNORECASE,
+)
 _RETRY_UNIT_MULTIPLIERS: dict[str, float] = {
     "": 1.0,
     "s": 1.0,
@@ -191,7 +194,7 @@ def format_utc_iso(dt: datetime) -> str:
 
 
 def parse_retry_after_seconds(text: str | None, *, minimum: float = 1.0, maximum: float = 86400.0) -> float | None:
-    """Extract a bounded single-line Retry-After duration (including compound durations like '1m30s' or '1 minute 30 seconds')."""
+    """Extract a bounded single-line Retry-After duration (including compound durations like '1m30s', '2h 0m 30s', '1 hour, 30 minutes')."""
     if not text or not isinstance(text, str):
         return None
     for prefix_match in _RETRY_AFTER_PREFIX_RE.finditer(text):
@@ -210,7 +213,7 @@ def parse_retry_after_seconds(text: str | None, *, minimum: float = 1.0, maximum
             except (ValueError, TypeError):
                 valid = False
                 break
-            if not math.isfinite(num) or num <= 0:
+            if not math.isfinite(num) or num < 0:
                 valid = False
                 break
             unit = (tok.group(2) or "").lower()
@@ -223,9 +226,11 @@ def parse_retry_after_seconds(text: str | None, *, minimum: float = 1.0, maximum
             total += num * mult
             tokens += 1
             pos = tok.end()
-            if not _RETRY_NEXT_DIGIT_RE.match(tail[pos:]):
+            sep = _RETRY_SEP_NEXT_DIGIT_RE.match(tail[pos:])
+            if not sep:
                 break
-        if valid and tokens > 0 and not (tokens > 1 and saw_bare):
+            pos += sep.end()
+        if valid and tokens > 0 and total > 0.0 and not (tokens > 1 and saw_bare):
             return max(minimum, min(maximum, total))
     return None
 

@@ -518,7 +518,8 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
                 init_future_cutoff = now_init_dt + timedelta(seconds=quota.MAX_TELEMETRY_FUTURE_SKEW_SECONDS)
                 q_rows = conn.execute(
                     """
-                    SELECT provider, account_scope, limit_id, window_seconds, observed_at, updated_at
+                    SELECT provider, account_scope, limit_id, window_seconds,
+                           observed_at, updated_at, last_known_exhausted, exhausted_at
                     FROM quota_snapshots
                     WHERE source != 'quarantined_future_telemetry';
                     """
@@ -538,6 +539,15 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
                             if (upd_dt is not None and upd_dt <= init_future_cutoff)
                             else quota.format_utc_iso(now_init_dt)
                         )
+                        new_exh_at = qr["exhausted_at"]
+                        if int(qr["last_known_exhausted"] or 0) == 1:
+                            exh_dt = quota.parse_utc_iso(qr["exhausted_at"]) if qr["exhausted_at"] else None
+                            if (
+                                exh_dt is None
+                                or exh_dt > init_future_cutoff
+                                or (upd_dt is not None and exh_dt > upd_dt + timedelta(seconds=quota.MAX_TELEMETRY_FUTURE_SKEW_SECONDS))
+                            ):
+                                new_exh_at = safe_obs
                         conn.execute(
                             """
                             UPDATE quota_snapshots
@@ -546,11 +556,13 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
                                 reset_at = NULL,
                                 source = 'quarantined_future_telemetry',
                                 observed_at = ?,
+                                exhausted_at = ?,
                                 updated_at = ?
                             WHERE provider = ? AND account_scope = ? AND limit_id = ? AND window_seconds = ?;
                             """,
                             (
                                 safe_obs,
+                                new_exh_at,
                                 safe_obs,
                                 qr["provider"],
                                 qr["account_scope"],
@@ -3838,6 +3850,13 @@ def upsert_quota_snapshots(
                         else None
                     )
                     prev_exh_dt = quota.parse_utc_iso(prev_exh_at) if prev_exh_at else None
+                    # Normalize implausible future exhausted_at so quarantined rows can recover on genuine observations (R5-P2-03).
+                    if prev_exh_dt is not None and (
+                        prev_exh_dt > future_cutoff
+                        or (old_upd_dt is not None and prev_exh_dt > old_upd_dt + timedelta(seconds=quota.MAX_TELEMETRY_FUTURE_SKEW_SECONDS))
+                    ):
+                        prev_exh_dt = old_upd_dt if (old_upd_dt is not None and old_upd_dt <= future_cutoff) else None
+                        prev_exh_at = quota.format_utc_iso(prev_exh_dt) if prev_exh_dt is not None else None
                     if win.state == "disabled" or (win.state == "known" and win.remaining_pct is not None and win.remaining_pct <= floor):
                         last_known_exhausted = 1
                         cand_exh_at = win.observed_at or ts
@@ -4291,8 +4310,8 @@ def _apply_task_routing_outcome_conn(
 
     if failure_class == "ok":
         if existing is not None:
-            # Causal guard (P1-07 / R4-P1-01): when auth_error is active, only clear auth_error
-            # while preserving any still-active layered timed cooldown.
+            # Causal guard (P1-07 / R4-P1-01 / R5-P1-01): when auth_error is active, clear auth_error
+            # while preserving any still-active layered timed cooldown; never erase an unexpired timed cooldown on success.
             started_dt = quota.parse_utc_iso(task_started_at) if task_started_at else None
             if cur_auth_active:
                 auth_upd_dt = quota.parse_utc_iso(cur_auth_upd) if cur_auth_upd else existing_updated_dt
@@ -4300,11 +4319,7 @@ def _apply_task_routing_outcome_conn(
                     _clear_auth_error_preserving_timed_conn(
                         conn, provider, account_scope, limit_id, now_utc, ts
                     )
-            elif not existing_active or (
-                started_dt is not None
-                and existing_updated_dt is not None
-                and started_dt > existing_updated_dt
-            ):
+            elif not existing_active:
                 conn.execute(
                     """
                     DELETE FROM route_cooldowns
@@ -4317,7 +4332,7 @@ def _apply_task_routing_outcome_conn(
     if failure_class not in ("rate_limited", "quota_exhausted", "auth_error"):
         return
 
-    # Always persist durable per-window exhaustion history + monotonic exhausted_at (P1-08 / R2-P1-03 / R3-P1-03).
+    # Always persist durable per-window exhaustion history + invalidate disproven healthy percentages (P1-08 / R4-P1-02 / R5-P2-01).
     if failure_class == "quota_exhausted":
         if exhausted_window_seconds is not None:
             conn.execute(
@@ -4328,6 +4343,9 @@ def _apply_task_routing_outcome_conn(
                     observation_version, last_known_exhausted, exhausted_at, updated_at
                 ) VALUES (?, ?, ?, ?, NULL, NULL, ?, 'unknown', 'runner_quota_exhausted', 1, 1, ?, ?)
                 ON CONFLICT(provider, account_scope, limit_id, window_seconds) DO UPDATE SET
+                    state = 'unknown',
+                    remaining_pct = NULL,
+                    source = 'runner_quota_exhausted',
                     last_known_exhausted = 1,
                     exhausted_at = CASE
                         WHEN exhausted_at IS NULL OR excluded.exhausted_at > exhausted_at
@@ -4351,7 +4369,10 @@ def _apply_task_routing_outcome_conn(
                 conn.execute(
                     """
                     UPDATE quota_snapshots
-                    SET last_known_exhausted = 1,
+                    SET state = 'unknown',
+                        remaining_pct = NULL,
+                        source = 'runner_quota_exhausted',
+                        last_known_exhausted = 1,
                         exhausted_at = CASE
                             WHEN exhausted_at IS NULL OR ? > exhausted_at THEN ? ELSE exhausted_at
                         END,

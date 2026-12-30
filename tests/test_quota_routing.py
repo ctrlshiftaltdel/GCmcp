@@ -1291,6 +1291,10 @@ def test_p1_12_and_p2_07_malformed_reset_preserves_zero_pct_and_retry_after_unit
     assert quota.parse_retry_after_seconds("retry in 1m30s") == pytest.approx(90.0)
     assert quota.parse_retry_after_seconds("retry in 1 minute 30 seconds") == pytest.approx(90.0)
     assert quota.parse_retry_after_seconds("Retry-After: 1h 2m 3s") == pytest.approx(3723.0)
+    assert quota.parse_retry_after_seconds("retry in 1h0m") == pytest.approx(3600.0)
+    assert quota.parse_retry_after_seconds("retry in 2h 0m 30s") == pytest.approx(7230.0)
+    assert quota.parse_retry_after_seconds("retry in 1 hour, 30 minutes") == pytest.approx(5400.0)
+    assert quota.parse_retry_after_seconds("retry in 0s") is None
     assert quota.parse_retry_after_seconds("Retry-After: 5 bananas") is None
     assert quota.parse_retry_after_seconds("Retry-After: 10 20") is None
 
@@ -2131,6 +2135,17 @@ def test_r4_p1_01_ok_task_auth_recovery_preserves_layered_timed_cooldown(tmp_pat
     assert until_dt is not None
     assert (until_dt - now).total_seconds() >= 7000.0
 
+    # 3. A second explicit successful task MUST NOT erase the still-unexpired timed cooldown (R5-P1-01)
+    db.apply_task_routing_outcome(
+        bucket_key=bkey,
+        failure_class="ok",
+        task_started_at=_iso(now + timedelta(seconds=60)),
+        bus_dir=bus,
+    )
+    _s2, _r2, cds2, _i2 = db.get_routing_state(bus_dir=bus)
+    assert bkey in cds2
+    assert cds2[bkey].reason == "rate_limited"
+
     # Routing remains blocked by the restored rate_limited cooldown
     cfg = routing.default_routing_config(enabled=True)
     ev = routing.evaluate_route(
@@ -2415,9 +2430,8 @@ def test_r4_p1_04_and_p2_03_cancel_during_final_prestart_recheck_and_missing_res
         th = threading.Thread(target=w.execute_task, args=(claimed,))
         th.start()
         assert entered_second.wait(timeout=5.0)
-        # Trigger cancellation while suspended in final prestart recheck!
+        # Trigger DB-only cancellation while suspended in final prestart recheck (without manual event propagation, R5-P1-02)!
         db.cancel_task(row["id"], bus_dir=bus)
-        w._propagate_fast_cancellations()
         resume_second.set()
         th.join(timeout=5.0)
 
@@ -2483,3 +2497,87 @@ def test_r4_p2_02_first_probe_error_backoff_respects_min_interval(tmp_path: Path
     assert w._probe_single_runner(_AlwaysFailAgy()) is False  # type: ignore[arg-type]
     wait_s = w._compute_next_probe_wait_seconds()
     assert wait_s >= worker.QUOTA_PROBE_MIN_INTERVAL_SECONDS - 1.0
+
+
+def test_r5_p2_01_custom_profile_lower_floor_admitted_over_default_floor(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    bkey = ("codex", "default", "codex")
+    now = datetime.now(timezone.utc)
+    r5 = _iso(now + timedelta(hours=3))
+    rw = _iso(now + timedelta(days=3))
+
+    db.upsert_quota_snapshots(
+        {
+            bkey: {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 4.0, r5, _iso(now), "known", "codex_session_jsonl"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 80.0, rw, _iso(now), "known", "codex_session_jsonl"),
+            }
+        },
+        bus_dir=bus,
+        now_iso=_iso(now),
+    )
+    snaps, res, cds, inf = db.get_routing_state(bus_dir=bus)
+    custom_profile = routing.ProfileConfig(
+        name="code_review",
+        candidates=(routing.DEFAULT_CODE_REVIEW_PROFILE.candidates[0],),
+        floor_5h=1.0,
+        cost_5h=2.0,
+    )
+    cfg = routing.RoutingConfig(enabled=True, profiles={"code_review": custom_profile})
+    ev = routing.evaluate_route(
+        now=now,
+        task_profile="code_review",
+        routing_config=cfg,
+        capabilities=_sample_caps(agy_ok=False),
+        snapshots=snaps,
+        reservations=res,
+        cooldowns=cds,
+        inflight_by_bucket=inf,
+        worker_alive=True,
+    )
+    assert ev.selected is not None
+    assert ev.selected.tier == 2
+    assert ev.selected.candidate.model == "gpt-6.3-astra"
+
+
+def test_r5_p2_03_quarantined_future_exhausted_row_recovers_on_genuine_observation(tmp_path: Path) -> None:
+    import sqlite3
+
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    bkey = ("codex", "default", "codex")
+    t0 = datetime.now(timezone.utc)
+    future_ts = _iso(t0 + timedelta(hours=2))
+    upd_t0 = _iso(t0)
+    r5 = _iso(t0 + timedelta(hours=5))
+    rw = _iso(t0 + timedelta(days=5))
+
+    with sqlite3.connect(str(bus / "bus.db")) as conn:
+        conn.execute(
+            """
+            INSERT INTO quota_snapshots (
+                provider, account_scope, limit_id, window_seconds,
+                remaining_pct, reset_at, observed_at, state, source,
+                observation_version, last_known_exhausted, exhausted_at, updated_at
+            ) VALUES ('codex', 'default', 'codex', ?, 0.0, ?, ?, 'known', 'codex_session_jsonl', 1, 1, ?, ?);
+            """,
+            (quota.WINDOW_5H_SECONDS, r5, future_ts, future_ts, upd_t0),
+        )
+        conn.commit()
+
+    db.init_db(bus)
+    t_real = _iso(t0 + timedelta(seconds=10))
+    db.upsert_quota_snapshots(
+        {
+            bkey: {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 75.0, r5, t_real, "known", "codex_session_jsonl"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 85.0, rw, t_real, "known", "codex_session_jsonl"),
+            }
+        },
+        bus_dir=bus,
+        now_iso=t_real,
+    )
+    snaps, _r, _c, _i = db.get_routing_state(bus_dir=bus)
+    assert snaps[bkey].last_known_exhausted is False
+    assert snaps[bkey].windows[quota.WINDOW_5H_SECONDS].remaining_pct == pytest.approx(75.0)
