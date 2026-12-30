@@ -1,4 +1,4 @@
-"""GCmcp stdio MCP Server — 8-tool orthogonal async interface (6 core + 2 controlled file tools)."""
+"""GCmcp stdio MCP Server — 9-tool orthogonal async interface (7 core + 2 controlled file tools)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ContentBlock, Tool as MCPTool
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr, ValidationError
 
-from gcmcp import config, db, file_ops, isolation
+from gcmcp import config, db, file_ops, isolation, routing
 from gcmcp.runners import build_default_registry
 from gcmcp.runners.shell import verify_readonly_shell_command
 
@@ -312,6 +312,8 @@ def _format_task_response(
         "found": True,
         "task_id": task["id"],
         "runner": task["runner"],
+        "model": task.get("model"),
+        "effort": task.get("effort"),
         "status": task["status"],
         "mode": task["mode"],
         "approval_mode": task["approval_mode"],
@@ -338,6 +340,7 @@ def _format_task_response(
         "git_diff_stat": task.get("git_diff_stat"),
         "token_usage": task.get("token_usage"),
         "denied_actions": task.get("denied_actions"),
+        "routing_decision": task.get("routing_decision"),
         "log_path": None if is_file else task.get("log_path"),
         "created_at": task.get("created_at"),
         "started_at": task.get("started_at"),
@@ -574,8 +577,64 @@ async def run_host_command(
 
 @mcp.tool(
     description=(
+        "Read-only quota-aware route recommendation for a task_profile (e.g. 'code_review'). "
+        "Does not accept prompt, create tasks, reserve quota, or invoke external CLIs. "
+        "Returns the recommended candidate, all candidate scores/exclusions, snapshot timestamp, and refresh_required."
+    )
+)
+async def recommend_route(
+    task_profile: str = "code_review",
+    cwd: str | None = None,
+    mode: str = "workspace",
+) -> dict[str, Any]:
+    del cwd  # Accepted for caller context; routing config is NEVER loaded from target repositories.
+    clean_profile = (task_profile or "").strip()
+    if not clean_profile:
+        raise ValueError("task_profile must be a non-empty string")
+    if mode not in db.VALID_MODES:
+        raise ValueError(f"Invalid mode={mode!r}; must be one of {db.VALID_MODES}")
+
+    routing_cfg = await asyncio.to_thread(routing.load_routing_config)
+    caps = await asyncio.to_thread(db.read_capabilities)
+    alive, _hb_age = compute_worker_liveness(caps)
+    snapshots, reservations, cooldowns, inflight_by_bucket = await asyncio.to_thread(
+        db.get_routing_state,
+        read_only_conn=True,
+    )
+    evaluation = routing.evaluate_route(
+        now=datetime.now(timezone.utc),
+        task_profile=clean_profile,
+        routing_config=routing_cfg,
+        capabilities=caps,
+        snapshots=snapshots,
+        reservations=reservations,
+        cooldowns=cooldowns,
+        inflight_by_bucket=inflight_by_bucket,
+        worker_alive=alive,
+    )
+    snapshot_times = [s.observed_at for s in snapshots.values() if s.observed_at]
+    snapshot_at = max(snapshot_times) if snapshot_times else (
+        caps.get("capabilities_refreshed_at") if isinstance(caps, dict) else None
+    )
+    return {
+        "profile": evaluation.profile,
+        "routing_enabled": routing_cfg.enabled,
+        "worker_alive": alive,
+        "recommended": evaluation.selected.to_dict() if evaluation.selected is not None else None,
+        "candidates": [c.to_dict() for c in evaluation.candidates],
+        "refresh_required": evaluation.refresh_required,
+        "retry_at": evaluation.retry_at,
+        "reasons": list(evaluation.reasons),
+        "snapshot_at": snapshot_at,
+        "evaluated_at": evaluation.evaluated_at,
+    }
+
+
+@mcp.tool(
+    description=(
         "Enqueue an asynchronous AI agent task on the host Worker (read_only tasks share a project read lock and "
-        "run concurrently; write tasks serialize per project). Supports runner='agy' and runner='codex'."
+        "run concurrently; write tasks serialize per project). Supports runner='agy', runner='codex', or "
+        "opt-in quota-aware routing with runner='auto' and task_profile='code_review'."
     )
 )
 async def enqueue_task(
@@ -588,16 +647,18 @@ async def enqueue_task(
     model: str | None = None,
     effort: str | None = None,
     session_id: str | None = None,
+    task_profile: str | None = None,
     group_id: str | None = None,
     parent_task_id: str | None = None,
     timeout_seconds: int = 1800,
     client_request_id: str | None = None,
 ) -> dict[str, Any]:
     clean_runner = (runner or "").strip().lower()
-    if clean_runner not in AGENT_RUNNERS:
+    clean_profile = task_profile.strip() if isinstance(task_profile, str) and task_profile.strip() else None
+
+    if clean_runner != "auto" and clean_profile is not None:
         raise ValueError(
-            f"Invalid agent runner={runner!r}; registered agent runners: {sorted(AGENT_RUNNERS)} "
-            "(use run_host_command for shell commands)"
+            f"task_profile={clean_profile!r} is only valid when runner='auto' (got runner={runner!r})"
         )
     if mode not in db.VALID_MODES:
         raise ValueError(f"Invalid mode={mode!r}; must be one of {db.VALID_MODES}")
@@ -609,6 +670,47 @@ async def enqueue_task(
         write_policy=write_policy,
         timeout_seconds=timeout_seconds,
     )
+
+    if clean_runner == "auto":
+        has_explicit_model = isinstance(model, str) and bool(model.strip())
+        has_explicit_effort = isinstance(effort, str) and bool(effort.strip())
+        has_explicit_session = isinstance(session_id, str) and bool(session_id.strip())
+        if has_explicit_model or has_explicit_effort or has_explicit_session:
+            raise ValueError(
+                "runner='auto' cannot be combined with explicit model, effort, or session_id"
+            )
+        routing_cfg = await asyncio.to_thread(routing.load_routing_config)
+        if not routing_cfg.enabled:
+            raise ValueError("Auto-routing is disabled by host configuration (GCMCP_ROUTING_ENABLED=0)")
+        effective_profile = clean_profile or "code_review"
+        caps = await asyncio.to_thread(db.read_capabilities)
+        alive, _hb_age = compute_worker_liveness(caps)
+        task, dedup, evaluation = await asyncio.to_thread(
+            db.enqueue_auto_routed_task,
+            task_profile=effective_profile,
+            prompt=prompt,
+            cwd=cwd,
+            mode=mode,
+            approval_mode=approval_mode,
+            group_id=group_id,
+            parent_task_id=parent_task_id,
+            client_request_id=client_request_id,
+            write_policy=write_policy.strip().lower(),
+            timeout_seconds=timeout_seconds,
+            routing_config=routing_cfg,
+            capabilities=caps,
+            worker_alive=alive,
+        )
+        if task is None:
+            assert evaluation is not None
+            return evaluation.to_fail_closed_dict()
+        return await asyncio.to_thread(_format_task_response, task, deduplicated=dedup)
+
+    if clean_runner not in AGENT_RUNNERS:
+        raise ValueError(
+            f"Invalid agent runner={runner!r}; registered agent runners: {sorted(AGENT_RUNNERS)} "
+            "(or runner='auto'; use run_host_command for shell commands)"
+        )
     task, dedup = await asyncio.to_thread(
         db.enqueue_task,
         runner=clean_runner,

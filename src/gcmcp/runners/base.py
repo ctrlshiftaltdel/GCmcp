@@ -167,11 +167,12 @@ class ParsedRunResult:
 
 @dataclass(frozen=True)
 class FailureClassification:
-    failure_class: str  # quota_exhausted | auth_error | startup_error | timeout | policy_denied | runtime_error | ok
+    failure_class: str  # quota_exhausted | rate_limited | auth_error | startup_error | timeout | policy_denied | runtime_error | ok
     retryable_startup: bool = False
     invalidate_capabilities: bool = False
     reason: str | None = None
     from_structured_error: bool = False
+    retry_after_seconds: float | None = None
 
 
 @dataclass(frozen=True)

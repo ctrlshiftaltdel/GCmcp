@@ -70,8 +70,9 @@ Configure your MCP client (e.g. Gemini Desktop App) to launch `~/.gcmcp/bin/gcmc
 | Tool | Purpose |
 | --- | --- |
 | `run_host_command` | Run deterministic shell commands directly on the host (`pytest`, builds, `git`, `gh`; 0 LLM tokens) |
-| `enqueue_task` | Dispatch async agent tasks (`agy` / `codex` / `shell`) with per-project RW locking |
-| `get_task_status` | Inspect task status, elapsed time, git diff stats, token usage, and paginated logs |
+| `enqueue_task` | Dispatch async agent tasks (`agy` / `codex` / `shell` / `auto` with `task_profile`) with per-project RW locking |
+| `recommend_route` | Read-only quota-aware route recommendation (returns candidate scores, rejection reasons, snapshot timestamps, and `refresh_required`) |
+| `get_task_status` | Inspect task status, elapsed time, git diff stats, token usage, `routing_decision`, and paginated logs |
 | `list_tasks` | List recent tasks filtered by status, runner, or group |
 | `cancel_task` | Cancel a queued or running task promptly |
 | `get_capabilities` | Inspect Worker heartbeat, isolation policy, file tools status, and available runners |
@@ -159,6 +160,43 @@ Worker environment variables live in `~/Library/LaunchAgents/com.local.gcmcp.wor
 | `GCMCP_BUS_DIR` | `~/.gcmcp` | SQLite task bus and logs directory (must be on a local filesystem) |
 | `GCMCP_ALLOW_HOST_POLICY` | `0` | Enable `host` write policy (also requires `GCMCP_HOST_ALLOWED_ROOTS`) |
 | `GCMCP_PRUNE_KEEP_DAYS` | `7` | Retention window in days for terminal tasks and logs (`GCMCP_PRUNE_KEEP_MIN=50`, `GCMCP_PRUNE_MAX_TASKS=5000`) |
+| `GCMCP_ROUTING_ENABLED` | `1` | Enable explicit `runner="auto"` + `task_profile` quota-aware routing (explicit `runner`/`model` calls are never modified) |
+| `GCMCP_ROUTING_CONFIG` | *(empty)* | Optional host-trusted TOML file overriding routing profiles, floors, reservations, or fallback limits (never loaded from target repos) |
+
+### Quota-Aware Auto-Routing (`recommend_route` & `runner="auto"`)
+
+GCmcp provides a unified quota model (`agy` usage + read-only `codex` session `rate_limits`) and a pure five-stage routing engine with **fail-closed** admission:
+
+- **Read-only inspection**: Call `recommend_route(task_profile="code_review", cwd=..., mode="read_only")` to preview candidate rankings, dual-window scores, rejection reasons, snapshot timestamps, and `refresh_required` without creating a task, reserving quota, or invoking external CLIs.
+- **Explicit opt-in enqueue**: Call `enqueue_task(runner="auto", task_profile="code_review", ...)` to atomically resolve and reserve a high-quality whitelisted candidate (`codex/gpt-6.3-astra (medium)`, `agy/gemini-4-neon-xhigh`, `agy/claude-opus-5-5-high`) inside SQLite `BEGIN IMMEDIATE`. Passing `model`, `effort`, or `session_id` alongside `runner="auto"` (or passing `task_profile` without `runner="auto"`) is rejected; all existing explicit calls keep 100% legacy behavior.
+- **Dual-window scoring & fail-closed**: For each 5h and weekly window, effective remaining $E_w = R_w - B_w$ must satisfy $E_w - C_w \ge F_w$ (defaults: $F_{5h}=5\%$, $F_{\text{week}}=2\%$, $C_{5h}=3\%$, $C_{\text{week}}=1\%$). Window score $S_w = \frac{R_w - B_w - C_w - F_w}{100 - F_w} - \mathrm{clamp}(\frac{\text{hours\_until\_reset}}{\text{window\_hours}}, 0, 1)$, and final score is $\min(S_{5h}, S_{\text{week}})$. If every candidate fails hard gates or active cooldowns, `enqueue_task` fails closed without enqueueing (`{"enqueued": false, "error": "no_eligible_route", "retry_at": ..., "reasons": [...]}`).
+
+Example host-trusted `GCMCP_ROUTING_CONFIG` TOML:
+
+```toml
+enabled = true
+
+[profiles.code_review]
+floor_5h = 5.0
+floor_week = 2.0
+cost_5h = 3.0
+cost_week = 1.0
+allow_unknown_fallback = true
+unknown_max_inflight = 1
+
+[[profiles.code_review.candidates]]
+runner = "codex"
+model = "gpt-6.3-astra"
+effort = "medium"
+
+[[profiles.code_review.candidates]]
+runner = "agy"
+model = "gemini-4-neon-xhigh"
+
+[[profiles.code_review.candidates]]
+runner = "agy"
+model = "claude-opus-5-5-high"
+```
 
 ## Sandbox & CI Usage Conventions
 

@@ -15,6 +15,7 @@ import stat
 from typing import Any, Literal, Mapping
 
 from gcmcp import config as cfg_mod, isolation
+from gcmcp.quota import parse_retry_after_seconds
 from gcmcp.runners.base import (
     BuiltCommand,
     FailureClassification,
@@ -601,6 +602,7 @@ def _classify_error_text(text: str, *, from_structured_error: bool = False) -> F
             invalidate_capabilities=True,
             reason="rate_limited",
             from_structured_error=from_structured_error,
+            retry_after_seconds=parse_retry_after_seconds(text),
         )
     if any(
         tok in lower

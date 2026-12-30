@@ -7,7 +7,7 @@ import concurrent.futures
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 import json
@@ -26,7 +26,7 @@ import threading
 import time
 from typing import Any, IO, Iterator
 
-from gcmcp import config as cfg_mod, db, file_ops, isolation, wake
+from gcmcp import config as cfg_mod, db, file_ops, isolation, quota, routing, wake
 from gcmcp.runners import RunnerRegistry, build_default_registry
 from gcmcp.runners.base import (
     FailureClassification,
@@ -53,6 +53,12 @@ MAX_PRESOLVE_BATCH = 8
 PRESOLVE_SOFT_BUDGET_SECONDS = 0.05
 FILE_SWEEP_INTERVAL_SECONDS = 15.0
 MAIN_LOOP_BUSY_TIMEOUT_MS = 1000
+QUOTA_PROBE_MIN_INTERVAL_SECONDS = 15.0
+QUOTA_RESET_LEAD_BUFFER_SECONDS = 3.0
+QUOTA_PROBE_BACKOFF_SCHEDULE = (5.0, 15.0, 45.0, 60.0)
+DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+MAX_RATE_LIMIT_COOLDOWN_SECONDS = 900.0
+DEFAULT_QUOTA_EXHAUSTED_COOLDOWN_SECONDS = 300.0
 _SUMMARY_TRUNC_MARKER = "...[truncated; showing tail; see log_path for full output]\n"
 
 # Supervised launch wrapper: blocks on 1-byte gate_r BEFORE execvp (zero task side-effects on EOF/abort).
@@ -816,6 +822,17 @@ class GCmcpWorker:
         self._last_prune_mono = 0.0
         self._last_file_sweep_mono = 0.0
 
+        self._probe_lock = threading.Lock()
+        self._probe_req_gen: int = 0
+        self._probe_handled_gen: int = 0
+        self._probe_pending_providers: set[str] = set()
+        self._probe_inflight_providers: set[str] = set()
+        self._provider_last_probe_mono: dict[str, float] = {}
+        self._provider_error_count: dict[str, int] = {}
+        self._provider_next_retry_mono: dict[str, float] = {}
+        self._last_mcp_refresh_gen: int = 0
+        self._routing_config: routing.RoutingConfig = routing.load_routing_config()
+
     def _shutdown_remaining_ms(self) -> int | None:
         if not self._shutdown.is_set() or self._shutdown_deadline is None:
             return None
@@ -849,7 +866,24 @@ class GCmcpWorker:
         if watcher is not None:
             watcher.notify_internal()
 
-    def invalidate_capabilities(self) -> None:
+    def invalidate_capabilities(
+        self,
+        providers: list[str] | set[str] | None = None,
+        *,
+        force: bool = False,
+    ) -> None:
+        target = (
+            {str(p).strip().lower() for p in providers if str(p).strip()}
+            if providers is not None
+            else {r.name for r in self.registry.all() if r.name != "shell"}
+        )
+        with self._probe_lock:
+            self._probe_req_gen += 1
+            self._probe_pending_providers.update(target)
+            if force:
+                for p in target:
+                    self._provider_last_probe_mono.pop(p, None)
+                    self._provider_next_retry_mono.pop(p, None)
         self._probe_wakeup.set()
 
     def _build_capabilities_payload(self) -> dict[str, Any]:
@@ -893,29 +927,265 @@ class GCmcpWorker:
             self._write_capabilities_atomic()
             self._shutdown.wait(timeout=self.config.heartbeat_interval)
 
+    def _consume_mcp_refresh_requests(self) -> None:
+        try:
+            req_gen, providers = db.read_quota_refresh_request(
+                bus_dir=self.config.bus_dir,
+                busy_timeout_ms=min(500, self._current_busy_timeout_ms()),
+            )
+        except Exception as exc:
+            logger.debug("Failed reading quota refresh request: %s", exc)
+            return
+        if req_gen > self._last_mcp_refresh_gen:
+            self._last_mcp_refresh_gen = req_gen
+            self.invalidate_capabilities(providers=providers or None)
+
+    def _collect_and_persist_provider_quota(
+        self,
+        runner: Any,
+        rc_dict: dict[str, Any],
+        *,
+        now_iso: str,
+    ) -> None:
+        name = getattr(runner, "name", "")
+        if name == "agy":
+            if rc_dict.get("available"):
+                usage_rows = rc_dict.get("usage")
+                if isinstance(usage_rows, list) and usage_rows:
+                    snaps = quota.parse_agy_usage_to_windows(usage_rows, observed_at=now_iso)
+                    if snaps:
+                        db.upsert_quota_snapshots(snaps, bus_dir=self.config.bus_dir, now_iso=now_iso)
+                    else:
+                        db.mark_provider_snapshots_unknown(
+                            "agy",
+                            observed_at=now_iso,
+                            source="agy_usage_unparseable",
+                            bus_dir=self.config.bus_dir,
+                        )
+                else:
+                    db.mark_provider_snapshots_unknown(
+                        "agy",
+                        observed_at=now_iso,
+                        source="agy_usage_missing",
+                        bus_dir=self.config.bus_dir,
+                    )
+                for limit_id in ("gemini", "claude_gpt"):
+                    db.clear_route_cooldown(
+                        ("agy", "default", limit_id),
+                        reason="auth_error",
+                        bus_dir=self.config.bus_dir,
+                    )
+            else:
+                db.mark_provider_snapshots_unknown(
+                    "agy",
+                    observed_at=now_iso,
+                    source="agy_probe_failed",
+                    bus_dir=self.config.bus_dir,
+                )
+        elif name == "codex":
+            try:
+                roots = quota.discover_codex_sessions_roots(
+                    codex_source_dir=getattr(runner, "source_dir", None),
+                )
+                snaps = quota.collect_codex_quota_snapshots(roots)
+                if snaps:
+                    db.upsert_quota_snapshots(snaps, bus_dir=self.config.bus_dir, now_iso=now_iso)
+            except Exception as exc:
+                logger.debug("Codex passive quota collection error: %s", exc)
+            if rc_dict.get("available"):
+                db.clear_route_cooldown(
+                    ("codex", "default", "codex"),
+                    reason="auth_error",
+                    bus_dir=self.config.bus_dir,
+                )
+
+    def _probe_single_runner(self, runner: Any) -> bool:
+        name = runner.name
+        with self._probe_lock:
+            if name in self._probe_inflight_providers:
+                return True
+            self._probe_inflight_providers.add(name)
+            self._probe_pending_providers.discard(name)
+        ok = True
+        try:
+            try:
+                rc = runner.probe_capabilities(timeout=10.0)
+                rc_dict = rc.to_dict()
+                if not rc.available and name != "shell":
+                    ok = False
+            except Exception as exc:
+                ok = False
+                rc_dict = {"name": name, "available": False, "error": str(exc)}
+
+            now_iso = db.utc_now_iso()
+            with self._caps_lock:
+                self._cached_runners_caps[name] = rc_dict
+                self._capabilities_refreshed_at = now_iso
+
+            try:
+                self._collect_and_persist_provider_quota(runner, rc_dict, now_iso=now_iso)
+            except Exception as exc:
+                logger.debug("Quota snapshot persistence error for %s: %s", name, exc)
+
+            now_mono = time.monotonic()
+            with self._probe_lock:
+                self._provider_last_probe_mono[name] = now_mono
+                if ok:
+                    self._provider_error_count[name] = 0
+                    self._provider_next_retry_mono.pop(name, None)
+                else:
+                    err_count = self._provider_error_count.get(name, 0) + 1
+                    self._provider_error_count[name] = err_count
+                    idx = min(err_count - 1, len(QUOTA_PROBE_BACKOFF_SCHEDULE) - 1)
+                    self._provider_next_retry_mono[name] = now_mono + QUOTA_PROBE_BACKOFF_SCHEDULE[idx]
+            return ok
+        finally:
+            with self._probe_lock:
+                self._probe_inflight_providers.discard(name)
+
+    def _record_task_routing_outcome(
+        self,
+        *,
+        runner_name: str,
+        model: str | None,
+        failure_class: str,
+        retry_after_seconds: float | None,
+        is_auto_routed: bool,
+    ) -> None:
+        bucket = quota.resolve_model_quota_bucket(runner_name, model)
+        if bucket is None:
+            return
+        bkey = bucket.key
+        now_utc = datetime.now(timezone.utc)
+        if failure_class == "ok":
+            db.clear_route_cooldown(bkey, bus_dir=self.config.bus_dir)
+            if is_auto_routed:
+                self.invalidate_capabilities(providers=[runner_name])
+        elif failure_class == "rate_limited":
+            prev = db.get_consecutive_cooldown_failures(
+                bkey,
+                reason="rate_limited",
+                bus_dir=self.config.bus_dir,
+            )
+            if retry_after_seconds is not None and retry_after_seconds > 0:
+                cd_secs = min(MAX_RATE_LIMIT_COOLDOWN_SECONDS, float(retry_after_seconds))
+            else:
+                cd_secs = min(
+                    MAX_RATE_LIMIT_COOLDOWN_SECONDS,
+                    DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS * (2 ** min(prev, 6)),
+                )
+            until_at = quota.format_utc_iso(now_utc + timedelta(seconds=cd_secs))
+            db.record_route_cooldown(
+                bkey,
+                reason="rate_limited",
+                until_at=until_at,
+                bus_dir=self.config.bus_dir,
+            )
+        elif failure_class == "quota_exhausted":
+            until_dt: datetime | None = None
+            try:
+                snapshots, _res, _cds, _inf = db.get_routing_state(bus_dir=self.config.bus_dir)
+                snap = snapshots.get(bkey)
+                if snap is not None:
+                    for win in snap.windows.values():
+                        dt = quota.parse_utc_iso(win.reset_at)
+                        if dt is not None and dt > now_utc and (until_dt is None or dt < until_dt):
+                            until_dt = dt
+            except Exception:
+                until_dt = None
+            if until_dt is None:
+                until_dt = now_utc + timedelta(seconds=DEFAULT_QUOTA_EXHAUSTED_COOLDOWN_SECONDS)
+            db.record_route_cooldown(
+                bkey,
+                reason="quota_exhausted",
+                until_at=quota.format_utc_iso(until_dt),
+                bus_dir=self.config.bus_dir,
+            )
+            self.invalidate_capabilities(providers=[runner_name])
+        elif failure_class == "auth_error":
+            db.record_route_cooldown(
+                bkey,
+                reason="auth_error",
+                until_at=None,
+                bus_dir=self.config.bus_dir,
+            )
+            self.invalidate_capabilities(providers=[runner_name])
+
+    def _compute_next_probe_wait_seconds(self) -> float:
+        now_mono = time.monotonic()
+        cap_interval = float(self.config.capabilities_interval)
+        candidates: list[float] = [cap_interval]
+
+        with self._probe_lock:
+            for runner in self.registry.all():
+                name = runner.name
+                last = self._provider_last_probe_mono.get(name)
+                if last is None:
+                    return 0.0
+                if name in self._probe_pending_providers:
+                    rem_min = (last + QUOTA_PROBE_MIN_INTERVAL_SECONDS) - now_mono
+                    candidates.append(max(0.1, rem_min))
+                next_retry = self._provider_next_retry_mono.get(name)
+                if next_retry is not None:
+                    candidates.append(max(0.1, next_retry - now_mono))
+                rem_regular = (last + cap_interval) - now_mono
+                candidates.append(max(0.1, rem_regular))
+
+        try:
+            now_utc = datetime.now(timezone.utc)
+            earliest_event = db.earliest_next_quota_event_at(
+                now=now_utc,
+                bus_dir=self.config.bus_dir,
+                busy_timeout_ms=500,
+            )
+            if earliest_event is not None:
+                delta_s = (earliest_event - now_utc).total_seconds() + QUOTA_RESET_LEAD_BUFFER_SECONDS
+                candidates.append(max(0.2, delta_s))
+        except Exception as exc:
+            logger.debug("Failed computing earliest quota reset event: %s", exc)
+
+        return max(0.1, min(candidates))
+
     def _probe_and_prune_loop(self) -> None:
-        backoff = 5.0
+        initial_pass = True
         while not self._shutdown.is_set():
-            all_ok = True
-            new_caps: dict[str, Any] = {}
+            self._consume_mcp_refresh_requests()
+            with self._probe_lock:
+                handled_gen = self._probe_req_gen
+                pending_snapshot = set(self._probe_pending_providers)
+
+            now_mono = time.monotonic()
+            cap_interval = float(self.config.capabilities_interval)
+            probed_any = False
+
             for runner in self.registry.all():
                 if self._shutdown.is_set():
                     return
-                try:
-                    rc = runner.probe_capabilities(timeout=10.0)
-                    new_caps[runner.name] = rc.to_dict()
-                    if not rc.available and runner.name != "shell":
-                        all_ok = False
-                except Exception as exc:
-                    all_ok = False
-                    new_caps[runner.name] = {"name": runner.name, "available": False, "error": str(exc)}
+                name = runner.name
+                with self._probe_lock:
+                    last = self._provider_last_probe_mono.get(name)
+                    next_retry = self._provider_next_retry_mono.get(name)
+                    is_pending = name in pending_snapshot
 
+                due = False
+                if initial_pass or last is None:
+                    due = True
+                elif next_retry is not None and now_mono >= next_retry:
+                    due = True
+                elif now_mono - last >= cap_interval:
+                    due = True
+                elif is_pending and (now_mono - last >= QUOTA_PROBE_MIN_INTERVAL_SECONDS):
+                    due = True
+
+                if due:
+                    self._probe_single_runner(runner)
+                    probed_any = True
+
+            initial_pass = False
             if self._shutdown.is_set():
                 return
-            with self._caps_lock:
-                self._cached_runners_caps = new_caps
-                self._capabilities_refreshed_at = db.utc_now_iso()
-            self._write_capabilities_atomic()
+            if probed_any:
+                self._write_capabilities_atomic()
 
             now_mono = time.monotonic()
             if not self._shutdown.is_set() and (now_mono - self._last_prune_mono >= self.config.prune_interval):
@@ -930,20 +1200,33 @@ class GCmcpWorker:
                 except Exception as exc:
                     logger.debug("Background prune error: %s", exc)
 
-            if all_ok:
-                backoff = 5.0
-                wait_s = self.config.capabilities_interval
-            else:
-                wait_s = backoff
-                backoff = min(60.0, backoff * 3.0)
+            # Only clear wakeup if no new refresh generation arrived during this pass.
+            with self._probe_lock:
+                self._probe_handled_gen = max(self._probe_handled_gen, handled_gen)
+                if self._probe_req_gen <= self._probe_handled_gen:
+                    self._probe_wakeup.clear()
+                else:
+                    self._probe_wakeup.set()
 
-            self._probe_wakeup.clear()
+            wait_s = self._compute_next_probe_wait_seconds()
             deadline = time.monotonic() + wait_s
-            while not self._shutdown.is_set() and not self._probe_wakeup.is_set():
+            while not self._shutdown.is_set():
+                if self._probe_wakeup.is_set():
+                    with self._probe_lock:
+                        has_unthrottled = any(
+                            (time.monotonic() - self._provider_last_probe_mono.get(p, 0.0))
+                            >= QUOTA_PROBE_MIN_INTERVAL_SECONDS
+                            for p in self._probe_pending_providers
+                        )
+                        new_gen = self._probe_req_gen > self._probe_handled_gen
+                    if has_unthrottled or not new_gen:
+                        break
+                    self._probe_wakeup.clear()
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
                 self._probe_wakeup.wait(timeout=min(1.0, rem))
+                self._consume_mcp_refresh_requests()
 
     def _check_maintenance_drain(self) -> bool:
         """Check structured `schema_meta['maintenance_drain']` and auto-clean expired/stale flags."""
@@ -1497,6 +1780,9 @@ class GCmcpWorker:
         effective_wp: str | None = None
         policy_domain: str | None = None
         note: str | None = None
+        is_auto_routed = row.get("routing_decision") is not None
+        prestart_blocked = False
+        last_retry_after: float | None = None
         task_tmp_dir: Path | None = None
         task_tmp_identity: tuple[int, int] | None = None
         log_fh: IO[str] | None = None
@@ -1554,7 +1840,44 @@ class GCmcpWorker:
                 )
             runner.validate_task(task, policy)
 
-            if (
+            if is_auto_routed:
+                rt_snapshots, _rt_res, rt_cooldowns, _rt_inf = db.get_routing_state(
+                    bus_dir=self.config.bus_dir,
+                )
+                rt_profile_name = str((row.get("routing_decision") or {}).get("profile") or "code_review")
+                rt_profile_cfg = self._routing_config.profiles.get(
+                    rt_profile_name,
+                    routing.DEFAULT_CODE_REVIEW_PROFILE,
+                )
+                gate_ok, gate_reason = routing.check_prestart_hard_gate(
+                    now=datetime.now(timezone.utc),
+                    runner=task.runner,
+                    model=task.model,
+                    profile_config=rt_profile_cfg,
+                    snapshots=rt_snapshots,
+                    cooldowns=rt_cooldowns,
+                    draining=self._draining,
+                )
+                if not gate_ok:
+                    prestart_blocked = True
+                    status = "failed"
+                    exit_code = 1
+                    failure_class = "prestart_gate_blocked"
+                    summary = (
+                        f"Pre-start hard gate blocked auto-routed task "
+                        f"({task.runner}/{task.model or 'default'}): {gate_reason or 'gate_failed'}"
+                    )
+                    db.fail_prestart_blocked_task(
+                        task.task_id,
+                        reason=gate_reason or "gate_failed",
+                        summary=summary,
+                        bus_dir=self.config.bus_dir,
+                        busy_timeout_ms=self._current_busy_timeout_ms(),
+                    )
+
+            if prestart_blocked:
+                pass
+            elif (
                 self._shutdown.is_set()
                 or cancel_evt.is_set()
                 or db.is_cancel_requested(
@@ -1940,6 +2263,7 @@ class GCmcpWorker:
                         parsed=parsed,
                         stderr_tail=stderr_tail_text,
                     )
+                    last_retry_after = classification.retry_after_seconds
                     attempt_session_mismatch = bool(
                         task.session_id
                         and (
@@ -2137,24 +2461,35 @@ class GCmcpWorker:
                 and not clear_session_id
                 and failure_class not in ("protocol_error", "io_error", "policy_denied", "validation_error", "crash_recovery", "runtime_error", "path_rebound", "symlink_rejected")
             )
-            self._commit_terminal_with_retry(
-                {
-                    "task_id": task.task_id,
-                    "status": status,
-                    "exit_code": exit_code,
-                    "summary": summary[:4000],
-                    "session_id": session_id,
-                    "clear_session_id": clear_session_id,
-                    "record_session_binding": should_record_binding,
-                    "git_diff_stat": git_diff_stat,
-                    "token_usage": token_usage,
-                    "denied_actions": denied_actions or None,
-                    "failure_class": failure_class,
-                    "timeout_reason": timeout_reason,
-                    "effective_write_policy": effective_wp,
-                    "policy_domain": policy_domain,
-                }
-            )
+            if not prestart_blocked:
+                self._commit_terminal_with_retry(
+                    {
+                        "task_id": task.task_id,
+                        "status": status,
+                        "exit_code": exit_code,
+                        "summary": summary[:4000],
+                        "session_id": session_id,
+                        "clear_session_id": clear_session_id,
+                        "record_session_binding": should_record_binding,
+                        "git_diff_stat": git_diff_stat,
+                        "token_usage": token_usage,
+                        "denied_actions": denied_actions or None,
+                        "failure_class": failure_class,
+                        "timeout_reason": timeout_reason,
+                        "effective_write_policy": effective_wp,
+                        "policy_domain": policy_domain,
+                    }
+                )
+                try:
+                    self._record_task_routing_outcome(
+                        runner_name=task.runner,
+                        model=task.model,
+                        failure_class=failure_class or ("ok" if status == "done" else "runtime_error"),
+                        retry_after_seconds=last_retry_after,
+                        is_auto_routed=is_auto_routed,
+                    )
+                except Exception as exc:
+                    logger.debug("Routing outcome bookkeeping error for %s: %s", task.task_id, exc)
 
             active_lease.release_once()
             with self._lock:
@@ -2544,6 +2879,7 @@ class GCmcpWorker:
                 watcher.drain()
                 self._flush_terminal_retry_queue()
                 self._propagate_fast_cancellations()
+                self._consume_mcp_refresh_requests()
 
                 # 2. Periodic 15s file timeout sweep.
                 now_mono = time.monotonic()

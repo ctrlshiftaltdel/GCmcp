@@ -70,8 +70,9 @@ gcmcp doctor
 | 工具 | 说明 |
 | --- | --- |
 | `run_host_command` | 直接在宿主机执行确定性 Shell 命令（`pytest`/构建/`git`/`gh` 等，0 LLM token） |
-| `enqueue_task` | 派发异步 Agent 任务（`agy` / `codex` / `shell`），只读并发、写任务串行 |
-| `get_task_status` | 查询任务状态、耗时、diff 摘要、token 用量与分页日志 |
+| `enqueue_task` | 派发异步 Agent 任务（`agy` / `codex` / `shell` / `auto` 搭配 `task_profile`），只读并发、写任务串行 |
+| `recommend_route` | 只读额度感知路由推荐（返回候选评分、剔除理由、快照时间与 `refresh_required`，不建任务、不预留） |
+| `get_task_status` | 查询任务状态、耗时、diff 摘要、token 用量、`routing_decision` 与分页日志 |
 | `list_tasks` | 按状态、Runner 或分组列出近期任务 |
 | `cancel_task` | 快速取消排队中或运行中的任务 |
 | `get_capabilities` | 检查 Worker 心跳、隔离策略、文件工具状态与可用 Runner 能力 |
@@ -159,6 +160,43 @@ Worker 环境变量由 `~/Library/LaunchAgents/com.local.gcmcp.worker.plist` 管
 | `GCMCP_BUS_DIR` | `~/.gcmcp` | 总线数据库与日志目录（需位于本地文件系统，不支持网络盘） |
 | `GCMCP_ALLOW_HOST_POLICY` | `0` | 是否允许 `host` 策略（需同时配置 `GCMCP_HOST_ALLOWED_ROOTS`） |
 | `GCMCP_PRUNE_KEEP_DAYS` | `7` | 终态任务与日志保留天数（配套 `GCMCP_PRUNE_KEEP_MIN=50`、`GCMCP_PRUNE_MAX_TASKS=5000`） |
+| `GCMCP_ROUTING_ENABLED` | `1` | 启用显式 `runner="auto"` + `task_profile` 额度感知路由（显式指定 `runner`/`model` 的旧调用完全不受影响） |
+| `GCMCP_ROUTING_CONFIG` | （空） | 可选宿主受信任 TOML 配置文件路径，用于覆盖路由 profile、底线、预留或未知回退并发上限（严禁从目标仓库加载） |
+
+### 额度感知自动路由（`recommend_route` 与 `runner="auto"`）
+
+GCmcp 内置统一额度模型（`agy usage` 与只读 `codex` 会话 `rate_limits`）与纯函数五阶段路由引擎，默认 **fail-closed**：
+
+- **只读推荐**：调用 `recommend_route(task_profile="code_review", cwd=..., mode="read_only")` 查看推荐候选、全候选双窗口评分、剔除理由、快照时间与 `refresh_required`；不传 prompt、不建任务、不预留额度、不调用外部 CLI。
+- **显式 opt-in 自动入队**：调用 `enqueue_task(runner="auto", task_profile="code_review", ...)`，在单个 SQLite `BEGIN IMMEDIATE` 事务中从高质量白名单（`codex/gpt-6.3-astra (medium)`、`agy/gemini-4-neon-xhigh`、`agy/claude-opus-5-5-high`）原子选路、落盘真实 `runner`/`model`/`effort` 与 `routing_decision` 并预留并发额度。`runner="auto"` 与显式 `model`/`effort`/`session_id` 同传，或仅传 `task_profile` 而未传 `runner="auto"` 均直接拒绝；所有既有显式调用 100% 保持原行为。
+- **双窗口评分与 fail-closed**：对 5h 与周窗口分别按有效剩余 $E_w = R_w - B_w$ 校验准入 $E_w - C_w \ge F_w$（默认 $F_{5h}=5\%$、$F_{\text{week}}=2\%$、$C_{5h}=3\%$、$C_{\text{week}}=1\%$），单窗得分 $S_w = \frac{R_w - B_w - C_w - F_w}{100 - F_w} - \mathrm{clamp}(\frac{\text{hours\_until\_reset}}{\text{window\_hours}}, 0, 1)$，最终得分 $\min(S_{5h}, S_{\text{week}})$。所有候选均不可用时默认 fail-closed 不入队，返回 `{"enqueued": false, "error": "no_eligible_route", "retry_at": ..., "reasons": [...]}`。
+
+宿主受信任 `GCMCP_ROUTING_CONFIG` TOML 示例：
+
+```toml
+enabled = true
+
+[profiles.code_review]
+floor_5h = 5.0
+floor_week = 2.0
+cost_5h = 3.0
+cost_week = 1.0
+allow_unknown_fallback = true
+unknown_max_inflight = 1
+
+[[profiles.code_review.candidates]]
+runner = "codex"
+model = "gpt-6.3-astra"
+effort = "medium"
+
+[[profiles.code_review.candidates]]
+runner = "agy"
+model = "gemini-4-neon-xhigh"
+
+[[profiles.code_review.candidates]]
+runner = "agy"
+model = "claude-opus-5-5-high"
+```
 
 ## 沙盒与 CI 使用约定
 
