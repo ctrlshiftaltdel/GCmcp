@@ -19,10 +19,12 @@ DEFAULT_ACCOUNT_SCOPE = "default"
 QuotaState = Literal["known", "disabled", "unknown"]
 
 _PERCENT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%?\s*$")
-_RETRY_AFTER_RE = re.compile(
-    r"(?:retry[-_ \t]?after[ \t]*[:=][ \t]*|(?:try[ \t]+again|retry)[ \t]+in[ \t]+)(\d+(?:\.\d+)?)(?:[ \t]*([a-zA-Z]+))?(?![a-zA-Z0-9_])(?![ \t]*\d)",
+_RETRY_AFTER_PREFIX_RE = re.compile(
+    r"(?:retry[-_ \t]?after[ \t]*[:=][ \t]*|(?:try[ \t]+again|retry)[ \t]+in[ \t]+)",
     re.IGNORECASE,
 )
+_RETRY_DURATION_TOKEN_RE = re.compile(r"[ \t]*(\d+(?:\.\d+)?)(?:[ \t]*([a-zA-Z_]+))?")
+_RETRY_NEXT_DIGIT_RE = re.compile(r"^[ \t]*\d")
 _RETRY_UNIT_MULTIPLIERS: dict[str, float] = {
     "": 1.0,
     "s": 1.0,
@@ -189,24 +191,43 @@ def format_utc_iso(dt: datetime) -> str:
 
 
 def parse_retry_after_seconds(text: str | None, *, minimum: float = 1.0, maximum: float = 86400.0) -> float | None:
-    """Extract a bounded Retry-After duration in seconds from error text, if present."""
+    """Extract a bounded single-line Retry-After duration (including compound durations like '1m30s' or '1 minute 30 seconds')."""
     if not text or not isinstance(text, str):
         return None
-    match = _RETRY_AFTER_RE.search(text)
-    if not match:
-        return None
-    try:
-        val = float(match.group(1))
-    except (ValueError, TypeError):
-        return None
-    if not math.isfinite(val) or val <= 0:
-        return None
-    unit = (match.group(2) or "").lower()
-    mult = _RETRY_UNIT_MULTIPLIERS.get(unit)
-    if mult is None:
-        return None
-    val *= mult
-    return max(minimum, min(maximum, val))
+    for prefix_match in _RETRY_AFTER_PREFIX_RE.finditer(text):
+        tail = text[prefix_match.end() :].split("\n", 1)[0].split("\r", 1)[0]
+        pos = 0
+        total = 0.0
+        tokens = 0
+        saw_bare = False
+        valid = True
+        while pos < len(tail):
+            tok = _RETRY_DURATION_TOKEN_RE.match(tail, pos)
+            if not tok:
+                break
+            try:
+                num = float(tok.group(1))
+            except (ValueError, TypeError):
+                valid = False
+                break
+            if not math.isfinite(num) or num <= 0:
+                valid = False
+                break
+            unit = (tok.group(2) or "").lower()
+            mult = _RETRY_UNIT_MULTIPLIERS.get(unit)
+            if mult is None:
+                valid = False
+                break
+            if unit == "":
+                saw_bare = True
+            total += num * mult
+            tokens += 1
+            pos = tok.end()
+            if not _RETRY_NEXT_DIGIT_RE.match(tail[pos:]):
+                break
+        if valid and tokens > 0 and not (tokens > 1 and saw_bare):
+            return max(minimum, min(maximum, total))
+    return None
 
 
 def resolve_model_quota_bucket(

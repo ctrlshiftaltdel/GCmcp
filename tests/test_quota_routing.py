@@ -1284,12 +1284,15 @@ def test_p1_12_and_p2_07_malformed_reset_preserves_zero_pct_and_retry_after_unit
     assert any("quota_5h_at_or_below_floor" in r for r in by_m["gemini-4-neon-xhigh"].reasons)
     assert by_m["gemini-4-neon-xhigh"].refresh_required is True
 
-    # P2-07: Retry-After unit parsing (valid + strict rejection of bogus/compound units)
+    # P2-07 / R4-P2-01: Retry-After unit & compound duration parsing
     assert quota.parse_retry_after_seconds("Please retry in 5 minutes") == pytest.approx(300.0)
     assert quota.parse_retry_after_seconds("Retry-After: 2h") == pytest.approx(7200.0)
     assert quota.parse_retry_after_seconds("try again in 45s") == pytest.approx(45.0)
+    assert quota.parse_retry_after_seconds("retry in 1m30s") == pytest.approx(90.0)
+    assert quota.parse_retry_after_seconds("retry in 1 minute 30 seconds") == pytest.approx(90.0)
+    assert quota.parse_retry_after_seconds("Retry-After: 1h 2m 3s") == pytest.approx(3723.0)
     assert quota.parse_retry_after_seconds("Retry-After: 5 bananas") is None
-    assert quota.parse_retry_after_seconds("retry in 1m30s") is None
+    assert quota.parse_retry_after_seconds("Retry-After: 10 20") is None
 
 
 # ---------------------------------------------------------------------------
@@ -2086,3 +2089,397 @@ def test_r3_p1_05_and_r3_p2_01_03_reset_due_cleared_only_on_success_and_retry_af
     assert final["status"] == "failed"
     assert final["failure_class"] == "prestart_gate_blocked"
     assert "routing_bucket_mismatch" in str(final.get("summary") or "")
+
+
+# ---------------------------------------------------------------------------
+# 9. Adversarial Review Round 4 Regression Tests (R4-P1-01 .. R4-P2-03)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_p1_01_ok_task_auth_recovery_preserves_layered_timed_cooldown(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    bkey = ("codex", "default", "codex")
+    now = datetime.now(timezone.utc)
+
+    # 1. Record 2-hour rate_limited cooldown, then layer auth_error on top
+    db.apply_task_routing_outcome(
+        bucket_key=bkey,
+        failure_class="rate_limited",
+        retry_after_seconds=7200.0,
+        bus_dir=bus,
+    )
+    db.apply_task_routing_outcome(
+        bucket_key=bkey,
+        failure_class="auth_error",
+        bus_dir=bus,
+    )
+    _s, _r, cds1, _i = db.get_routing_state(bus_dir=bus)
+    assert cds1[bkey].reason == "auth_error"
+
+    # 2. A successful task started AFTER auth_error clears auth_error ONLY and restores rate_limited!
+    db.apply_task_routing_outcome(
+        bucket_key=bkey,
+        failure_class="ok",
+        task_started_at=_iso(now + timedelta(seconds=30)),
+        bus_dir=bus,
+    )
+    _s, _r, cds2, _i = db.get_routing_state(bus_dir=bus)
+    assert bkey in cds2
+    assert cds2[bkey].reason == "rate_limited"
+    until_dt = quota.parse_utc_iso(cds2[bkey].until_at)
+    assert until_dt is not None
+    assert (until_dt - now).total_seconds() >= 7000.0
+
+    # Routing remains blocked by the restored rate_limited cooldown
+    cfg = routing.default_routing_config(enabled=True)
+    ev = routing.evaluate_route(
+        now=now + timedelta(seconds=35),
+        task_profile="code_review",
+        routing_config=cfg,
+        capabilities=_sample_caps(agy_ok=False),
+        snapshots={},
+        reservations=[],
+        cooldowns=cds2,
+        inflight_by_bucket={},
+        worker_alive=True,
+    )
+    assert ev.selected is None
+    assert any("cooldown:rate_limited" in r for r in ev.candidates[0].reasons)
+
+
+def test_r4_p1_02_preserved_exhausted_sentinel_cannot_bypass_via_tier2_or_prestart_gate(tmp_path: Path) -> None:
+    import sqlite3
+
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    bkey = ("codex", "default", "codex")
+    t_now = datetime.now(timezone.utc)
+    r5 = _iso(t_now + timedelta(hours=3))
+    rw = _iso(t_now + timedelta(days=3))
+
+    # T-90s healthy dual-window snapshot
+    t_m90 = _iso(t_now - timedelta(seconds=90))
+    db.upsert_quota_snapshots(
+        {
+            bkey: {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 85.0, r5, t_m90, "known", "codex_session_jsonl"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 90.0, rw, t_m90, "known", "codex_session_jsonl"),
+            }
+        },
+        bus_dir=bus,
+        now_iso=t_m90,
+    )
+
+    # T: runner reports quota_exhausted
+    db.apply_task_routing_outcome(
+        bucket_key=bkey,
+        failure_class="quota_exhausted",
+        exhausted_window_seconds=quota.WINDOW_5H_SECONDS,
+        bus_dir=bus,
+    )
+
+    # T+1s: delayed T-5s healthy observation arrives -> must NOT overwrite exhausted row or allow Tier 2!
+    t_m5 = _iso(t_now - timedelta(seconds=5))
+    r5_later = _iso(t_now + timedelta(hours=4))
+    db.upsert_quota_snapshots(
+        {
+            bkey: {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 80.0, r5_later, t_m5, "known", "codex_session_jsonl"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 88.0, rw, t_m5, "known", "codex_session_jsonl"),
+            }
+        },
+        bus_dir=bus,
+        now_iso=_iso(t_now + timedelta(seconds=1)),
+    )
+
+    # Evaluate after cooldown expiry -> MUST be excluded (NOT Tier 2!) and prestart gate MUST block
+    snaps, res, _cds, inf = db.get_routing_state(bus_dir=bus)
+    assert snaps[bkey].last_known_exhausted is True
+    cfg = routing.default_routing_config(enabled=True)
+    eval_time = t_now + timedelta(seconds=40)
+    ev = routing.evaluate_route(
+        now=eval_time,
+        task_profile="code_review",
+        routing_config=cfg,
+        capabilities=_sample_caps(agy_ok=False),
+        snapshots=snaps,
+        reservations=res,
+        cooldowns={},
+        inflight_by_bucket=inf,
+        worker_alive=True,
+    )
+    assert ev.selected is None
+    assert any("previously_exhausted_unknown" in r for r in ev.candidates[0].reasons)
+
+    ok_gate, gate_reason = routing.check_prestart_hard_gate(
+        now=eval_time,
+        runner="codex",
+        model="gpt-6.3-astra",
+        profile_config=cfg.profiles["code_review"],
+        snapshots=snaps,
+        cooldowns={},
+        draining=False,
+        routing_config=cfg,
+        profile_name="code_review",
+        effort="medium",
+    )
+    assert ok_gate is False
+    assert gate_reason == "previously_exhausted_unknown"
+
+    # Verify init_db backfills exhausted_at on legacy rows where last_known_exhausted=1 and exhausted_at IS NULL
+    with sqlite3.connect(str(bus / "bus.db")) as conn:
+        conn.execute("UPDATE quota_snapshots SET exhausted_at = NULL WHERE last_known_exhausted = 1;")
+        conn.commit()
+    db.init_db(bus)
+    with sqlite3.connect(str(bus / "bus.db")) as conn:
+        null_cnt = conn.execute(
+            "SELECT COUNT(*) FROM quota_snapshots WHERE last_known_exhausted = 1 AND exhausted_at IS NULL;"
+        ).fetchone()[0]
+    assert null_cnt == 0
+
+
+def test_r4_p1_03_quarantined_future_telemetry_stays_quarantined_past_clock_catchup(tmp_path: Path) -> None:
+    import sqlite3
+
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    bkey = ("codex", "default", "codex")
+    t0 = datetime.now(timezone.utc)
+    spoofed_obs = _iso(t0 + timedelta(seconds=3600))
+    upd_t0 = _iso(t0)
+    r5 = _iso(t0 + timedelta(hours=5))
+    rw = _iso(t0 + timedelta(days=5))
+
+    with sqlite3.connect(str(bus / "bus.db")) as conn:
+        for wsec, rts in ((quota.WINDOW_5H_SECONDS, r5), (quota.WINDOW_WEEK_SECONDS, rw)):
+            conn.execute(
+                """
+                INSERT INTO quota_snapshots (
+                    provider, account_scope, limit_id, window_seconds,
+                    remaining_pct, reset_at, observed_at, state, source,
+                    observation_version, last_known_exhausted, updated_at
+                ) VALUES ('codex', 'default', 'codex', ?, 99.0, ?, ?, 'known', 'codex_session_jsonl', 1, 0, ?);
+                """,
+                (wsec, rts, spoofed_obs, upd_t0),
+            )
+        conn.commit()
+
+    # Even BEFORE init_db runs again, reading at T+3541s (when wall clock caught up to spoofed_obs - 59s)
+    # MUST still quarantine because observed_at > updated_at + 60s, and aggregate observed_at != spoofed_obs!
+    with db._db_conn(bus) as conn:
+        snaps_catchup, _r, _c, _i = db._load_routing_state_conn(conn, now_dt=t0 + timedelta(seconds=3541))
+    snap = snaps_catchup[bkey]
+    assert snap.observed_at != spoofed_obs
+    assert snap.windows[quota.WINDOW_5H_SECONDS].state == "unknown"
+    assert snap.windows[quota.WINDOW_5H_SECONDS].remaining_pct is None
+    assert snap.windows[quota.WINDOW_WEEK_SECONDS].state == "unknown"
+
+    # init_db persists quarantine permanently in SQLite
+    db.init_db(bus)
+    with sqlite3.connect(str(bus / "bus.db")) as conn:
+        rows = conn.execute("SELECT state, source, remaining_pct FROM quota_snapshots;").fetchall()
+    assert len(rows) == 2
+    assert all(r == ("unknown", "quarantined_future_telemetry", None) for r in rows)
+
+    # A legitimate new observation cleanly replaces the quarantined row
+    t_real = _iso(t0 + timedelta(seconds=10))
+    db.upsert_quota_snapshots(
+        {
+            bkey: {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 72.0, r5, t_real, "known", "codex_session_jsonl"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 80.0, rw, t_real, "known", "codex_session_jsonl"),
+            }
+        },
+        bus_dir=bus,
+        now_iso=t_real,
+    )
+    snaps_clean, _r2, _c2, _i2 = db.get_routing_state(bus_dir=bus)
+    assert snaps_clean[bkey].windows[quota.WINDOW_5H_SECONDS].state == "known"
+    assert snaps_clean[bkey].windows[quota.WINDOW_5H_SECONDS].remaining_pct == pytest.approx(72.0)
+
+
+def test_r4_p1_04_and_p2_03_cancel_during_final_prestart_recheck_and_missing_reservation(tmp_path: Path) -> None:
+    import sqlite3
+    import threading
+    from gcmcp.runners import RunnerRegistry
+    from gcmcp.runners.base import BuiltCommand, FailureClassification, RunnerPreparationPlan
+
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    proj = tmp_path / "proj_r4"
+    proj.mkdir()
+    (proj / ".git").mkdir()
+    now = datetime.now(timezone.utc)
+    r5 = _iso(now + timedelta(hours=3))
+    rw = _iso(now + timedelta(days=3))
+    cfg = routing.default_routing_config(enabled=True)
+    db.upsert_quota_snapshots(
+        {
+            ("codex", "default", "codex"): {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 90.0, r5, _iso(now), "known", "test"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 90.0, rw, _iso(now), "known", "test"),
+            }
+        },
+        bus_dir=bus,
+        now_iso=_iso(now),
+    )
+
+    marker = tmp_path / "r4_cancel_should_not_exist.txt"
+
+    class _DummyParser:
+        def feed_line(self, line: str, *, stream: str) -> Any:
+            del line, stream
+            return None
+
+        def finalize(self, *, exit_code: int | None, aux_files: Any, prefer_error: bool) -> ParsedRunResult:
+            del exit_code, aux_files, prefer_error
+            return ParsedRunResult(summary="(no output)")
+
+    class _SimpleCodex:
+        name = "codex"
+        pool_type = "agent"
+
+        def validate_task(self, task: Any, policy: Any) -> None:
+            del task, policy
+
+        def plan_preparation(self, task: Any, policy: Any, task_tmp_dir: Path, base_env: dict[str, str]) -> RunnerPreparationPlan:
+            del task, policy, task_tmp_dir
+            return RunnerPreparationPlan(child_env=dict(base_env))
+
+        def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+            del plan
+
+        def build_command(self, task: Any, policy: Any, task_tmp_dir: Path, plan: RunnerPreparationPlan) -> BuiltCommand:
+            del task, policy, task_tmp_dir, plan
+            return BuiltCommand(argv=["/bin/sh", "-c", f"echo ran > {marker}"])
+
+        def create_stream_parser(self) -> _DummyParser:
+            return _DummyParser()
+
+        def classify_failure(self, *, exit_code: int | None, parsed: ParsedRunResult, stderr_tail: str) -> FailureClassification:
+            del exit_code, parsed, stderr_tail
+            return FailureClassification(failure_class="runtime_error")
+
+    # Case A (R4-P1-04): Cancellation arrives while suspended inside final get_prestart_gate_snapshot
+    row, _, _ = db.enqueue_auto_routed_task(
+        task_profile="code_review",
+        prompt="cancel race",
+        cwd=str(proj),
+        mode="full",
+        approval_mode="default",
+        group_id=None,
+        parent_task_id=None,
+        client_request_id="r4-p1-04",
+        write_policy="host",
+        timeout_seconds=None,
+        routing_config=cfg,
+        capabilities=_sample_caps(),
+        worker_alive=True,
+        now=now,
+        bus_dir=bus,
+    )
+    assert row is not None
+    claimed = db.claim_next_task(bus_dir=bus)
+    assert claimed is not None
+
+    reg = RunnerRegistry()
+    reg.register(_SimpleCodex())  # type: ignore[arg-type]
+    w = worker.GCmcpWorker(
+        worker_config=cfg_mod.WorkerConfig(bus_dir=bus),
+        isolation_config=worker.isolation.IsolationConfig(
+            allowed_project_roots=(str(proj),),
+            host_allowed_roots=(str(proj),),
+            allow_host_policy=True,
+            max_policy="host",
+        ),
+        registry=reg,
+    )
+    w._routing_config = cfg
+
+    orig_snapshot = db.get_prestart_gate_snapshot
+    call_count = 0
+    entered_second = threading.Event()
+    resume_second = threading.Event()
+
+    def _hooked_snapshot(task_id: str, **kwargs: Any) -> Any:
+        nonlocal call_count
+        call_count += 1
+        res = orig_snapshot(task_id, **kwargs)
+        if call_count == 2:
+            entered_second.set()
+            resume_second.wait(timeout=5.0)
+        return res
+
+    with patch.object(db, "get_prestart_gate_snapshot", side_effect=_hooked_snapshot):
+        th = threading.Thread(target=w.execute_task, args=(claimed,))
+        th.start()
+        assert entered_second.wait(timeout=5.0)
+        # Trigger cancellation while suspended in final prestart recheck!
+        db.cancel_task(row["id"], bus_dir=bus)
+        w._propagate_fast_cancellations()
+        resume_second.set()
+        th.join(timeout=5.0)
+
+    final = db.get_task(row["id"], bus_dir=bus)
+    assert final is not None
+    assert final["status"] == "cancelled"
+    assert not marker.exists()
+    _s, res_after, _c, _i = db.get_routing_state(bus_dir=bus)
+    assert res_after == []
+
+    # Case B (R4-P2-03): Auto-routed task with missing reservation fails closed
+    row2, _, _ = db.enqueue_auto_routed_task(
+        task_profile="code_review",
+        prompt="missing reservation",
+        cwd=str(proj),
+        mode="full",
+        approval_mode="default",
+        group_id=None,
+        parent_task_id=None,
+        client_request_id="r4-p2-03",
+        write_policy="host",
+        timeout_seconds=None,
+        routing_config=cfg,
+        capabilities=_sample_caps(),
+        worker_alive=True,
+        now=now,
+        bus_dir=bus,
+    )
+    assert row2 is not None
+    claimed2 = db.claim_next_task(bus_dir=bus)
+    assert claimed2 is not None
+    with sqlite3.connect(str(bus / "bus.db")) as conn:
+        conn.execute("DELETE FROM quota_reservations WHERE task_id = ?;", (row2["id"],))
+        conn.commit()
+    w.execute_task(claimed2)
+    final2 = db.get_task(row2["id"], bus_dir=bus)
+    assert final2 is not None
+    assert final2["status"] == "failed"
+    assert final2["failure_class"] == "prestart_gate_blocked"
+    assert "missing_active_reservation" in str(final2.get("summary") or "")
+
+
+def test_r4_p2_02_first_probe_error_backoff_respects_min_interval(tmp_path: Path) -> None:
+    from gcmcp.runners import RunnerRegistry
+
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+
+    class _AlwaysFailAgy:
+        name = "agy"
+        pool_type = "agent"
+
+        def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
+            del timeout
+            raise RuntimeError("probe failed")
+
+    reg = RunnerRegistry()
+    reg.register(_AlwaysFailAgy())  # type: ignore[arg-type]
+    w = worker.GCmcpWorker(
+        worker_config=cfg_mod.WorkerConfig(bus_dir=bus, capabilities_interval=300.0),
+        registry=reg,
+    )
+    assert w._probe_single_runner(_AlwaysFailAgy()) is False  # type: ignore[arg-type]
+    wait_s = w._compute_next_probe_wait_seconds()
+    assert wait_s >= worker.QUOTA_PROBE_MIN_INTERVAL_SECONDS - 1.0

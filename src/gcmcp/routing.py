@@ -677,6 +677,14 @@ def evaluate_route(
                 reasons.append("quota_week_expired_exhausted" if ww_expired else "quota_week_at_or_below_floor")
                 cand_retry_at = _earliest_iso([cand_retry_at, ww.reset_at], after=now_utc)
 
+        # Unconditional hard gate on last_known_exhausted across both Tier 2 and Tier 1 (R4-P1-02).
+        if snap is not None and snap.last_known_exhausted:
+            reasons.append("previously_exhausted_unknown")
+            cand_retry_at = cand_retry_at or _earliest_iso(
+                [w5.reset_at if w5 else None, ww.reset_at if ww else None],
+                after=now_utc,
+            )
+
         if cand_refresh_required:
             any_refresh_required = True
 
@@ -946,19 +954,7 @@ def check_prestart_hard_gate(
         if ww is not None and ww.state == "known" and ww.remaining_pct is not None and ww.remaining_pct <= floor_week:
             return False, "quota_week_at_or_below_floor"
 
-        w5_fresh = (
-            w5 is not None
-            and w5.state == "known"
-            and w5.remaining_pct is not None
-            and (w5.reset_at is not None and (quota.parse_utc_iso(w5.reset_at) or now_utc) > now_utc)
-        )
-        ww_fresh = (
-            ww is not None
-            and ww.state == "known"
-            and ww.remaining_pct is not None
-            and (ww.reset_at is not None and (quota.parse_utc_iso(ww.reset_at) or now_utc) > now_utc)
-        )
-        if snap.last_known_exhausted and not (w5_fresh and ww_fresh):
+        if snap.last_known_exhausted:
             return False, "previously_exhausted_unknown"
 
     return True, None

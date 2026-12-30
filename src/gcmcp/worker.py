@@ -1107,7 +1107,8 @@ class GCmcpWorker:
                     return 0.0
                 next_retry = self._provider_next_retry_mono.get(name)
                 if next_retry is not None:
-                    candidates.append(max(0.1, next_retry - now_mono))
+                    eff_retry = max(next_retry, last + QUOTA_PROBE_MIN_INTERVAL_SECONDS)
+                    candidates.append(max(0.1, eff_retry - now_mono))
                 else:
                     if name in self._probe_pending_providers:
                         rem_min = (last + QUOTA_PROBE_MIN_INTERVAL_SECONDS) - now_mono
@@ -1147,7 +1148,7 @@ class GCmcpWorker:
                 if initial_pass or last is None:
                     due = True
                 elif next_retry is not None:
-                    if now_mono >= next_retry:
+                    if now_mono >= max(next_retry, last + QUOTA_PROBE_MIN_INTERVAL_SECONDS):
                         due = True
                 elif now_mono - last >= cap_interval:
                     due = True
@@ -1849,46 +1850,54 @@ class GCmcpWorker:
                 )
             runner.validate_task(task, policy)
 
-            def _recheck_prestart_gate() -> tuple[bool, str | None]:
+            def _recheck_prestart_gate() -> tuple[bool, str | None, bool]:
                 rd = row.get("routing_decision") if isinstance(row.get("routing_decision"), dict) else {}
                 rt_profile_name = str(rd.get("profile") or "code_review")
                 rt_bucket_key = self._extract_routing_bucket_key(row, task.task_id, task.runner, task.model)
                 try:
-                    res_bucket_key = db.get_reservation_bucket_key(
+                    (
+                        res_bucket_key,
+                        res_status,
+                        db_cancel_req,
+                        rt_snapshots,
+                        _rt_res,
+                        rt_cooldowns,
+                        _rt_inf,
+                    ) = db.get_prestart_gate_snapshot(
                         task.task_id,
                         bus_dir=self.config.bus_dir,
                         busy_timeout_ms=self._current_busy_timeout_ms(),
                     )
                 except Exception as exc:
-                    return False, f"routing_reservation_read_error:{exc}"
-                if res_bucket_key is not None and rt_bucket_key is not None and res_bucket_key != rt_bucket_key:
-                    return False, "routing_bucket_mismatch"
-                if res_bucket_key is not None:
-                    rt_bucket_key = res_bucket_key
-                try:
-                    rt_snapshots, _rt_res, rt_cooldowns, _rt_inf = db.get_routing_state(
-                        bus_dir=self.config.bus_dir,
-                        busy_timeout_ms=self._current_busy_timeout_ms(),
-                    )
-                    return routing.check_prestart_hard_gate(
-                        now=datetime.now(timezone.utc),
-                        runner=task.runner,
-                        model=task.model,
-                        profile_config=self._routing_config.profiles.get(rt_profile_name),
-                        snapshots=rt_snapshots,
-                        cooldowns=rt_cooldowns,
-                        draining=self._draining,
-                        routing_config=self._routing_config,
-                        profile_name=rt_profile_name,
-                        bucket_key=rt_bucket_key,
-                        effort=task.effort,
-                    )
-                except Exception as exc:
-                    return False, f"routing_state_read_error:{exc}"
+                    return False, f"routing_state_read_error:{exc}", False
+                if db_cancel_req:
+                    return False, "cancelled", True
+                if res_bucket_key is None:
+                    return False, "missing_active_reservation", False
+                if res_status != "active":
+                    return False, f"inactive_reservation:{res_status}", False
+                if rt_bucket_key is not None and res_bucket_key != rt_bucket_key:
+                    return False, "routing_bucket_mismatch", False
+                rt_bucket_key = res_bucket_key
+                gate_ok, gate_reason = routing.check_prestart_hard_gate(
+                    now=datetime.now(timezone.utc),
+                    runner=task.runner,
+                    model=task.model,
+                    profile_config=self._routing_config.profiles.get(rt_profile_name),
+                    snapshots=rt_snapshots,
+                    cooldowns=rt_cooldowns,
+                    draining=self._draining,
+                    routing_config=self._routing_config,
+                    profile_name=rt_profile_name,
+                    bucket_key=rt_bucket_key,
+                    effort=task.effort,
+                )
+                return gate_ok, gate_reason, False
 
+            initial_db_cancelled = False
             if is_auto_routed:
-                gate_ok, gate_reason = _recheck_prestart_gate()
-                if not gate_ok:
+                gate_ok, gate_reason, initial_db_cancelled = _recheck_prestart_gate()
+                if not initial_db_cancelled and not gate_ok:
                     prestart_blocked = True
                     status = "failed"
                     exit_code = 1
@@ -1901,7 +1910,8 @@ class GCmcpWorker:
             if prestart_blocked:
                 pass
             elif (
-                self._shutdown.is_set()
+                initial_db_cancelled
+                or self._shutdown.is_set()
                 or cancel_evt.is_set()
                 or db.is_cancel_requested(
                     task.task_id,
@@ -2142,9 +2152,10 @@ class GCmcpWorker:
                         if self._shutdown.is_set() or cancel_evt.is_set():
                             cancelled = True
                         else:
+                            db_cancel_requested = False
                             if is_auto_routed:
-                                gate_ok, gate_reason = _recheck_prestart_gate()
-                                if not gate_ok:
+                                gate_ok, gate_reason, db_cancel_requested = _recheck_prestart_gate()
+                                if not db_cancel_requested and not gate_ok:
                                     prestart_blocked = True
                                     status = "failed"
                                     exit_code = 1
@@ -2153,7 +2164,10 @@ class GCmcpWorker:
                                         f"Pre-start hard gate blocked auto-routed task "
                                         f"({task.runner}/{task.model or 'default'}): {gate_reason or 'gate_failed'}"
                                     )
-                            if not prestart_blocked:
+                            if self._shutdown.is_set() or cancel_evt.is_set() or db_cancel_requested:
+                                cancelled = True
+                                prestart_blocked = False
+                            elif not prestart_blocked:
                                 os.write(gate_w, b"G")
                                 gate_released = True
                                 launch_gate_ever_released = True
