@@ -193,6 +193,7 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
     source TEXT NOT NULL,
     observation_version INTEGER NOT NULL DEFAULT 1,
     last_known_exhausted INTEGER NOT NULL DEFAULT 0 CHECK (last_known_exhausted IN (0, 1)),
+    exhausted_at TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (provider, account_scope, limit_id, window_seconds)
 );
@@ -228,6 +229,10 @@ CREATE TABLE IF NOT EXISTS route_cooldowns (
     reason TEXT NOT NULL CHECK (reason IN ('rate_limited', 'quota_exhausted', 'auth_error')),
     until_at TEXT,
     consecutive_failures INTEGER NOT NULL DEFAULT 1,
+    auth_error_active INTEGER NOT NULL DEFAULT 0 CHECK (auth_error_active IN (0, 1)),
+    auth_error_updated_at TEXT,
+    timed_reason TEXT CHECK (timed_reason IS NULL OR timed_reason IN ('rate_limited', 'quota_exhausted')),
+    timed_until_at TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (provider, account_scope, limit_id)
 );
@@ -501,6 +506,27 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
                     conn.execute("ALTER TABLE quota_reservations ADD COLUMN reconciled_week INTEGER NOT NULL DEFAULT 0;")
                 if "completed_at" not in res_cols:
                     conn.execute("ALTER TABLE quota_reservations ADD COLUMN completed_at TEXT;")
+
+            snap_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(quota_snapshots);").fetchall()}
+            if snap_cols and "exhausted_at" not in snap_cols:
+                conn.execute("ALTER TABLE quota_snapshots ADD COLUMN exhausted_at TEXT;")
+
+            cd_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(route_cooldowns);").fetchall()}
+            if cd_cols:
+                if "auth_error_active" not in cd_cols:
+                    conn.execute("ALTER TABLE route_cooldowns ADD COLUMN auth_error_active INTEGER NOT NULL DEFAULT 0;")
+                if "auth_error_updated_at" not in cd_cols:
+                    conn.execute("ALTER TABLE route_cooldowns ADD COLUMN auth_error_updated_at TEXT;")
+                if "timed_reason" not in cd_cols:
+                    conn.execute("ALTER TABLE route_cooldowns ADD COLUMN timed_reason TEXT;")
+                if "timed_until_at" not in cd_cols:
+                    conn.execute("ALTER TABLE route_cooldowns ADD COLUMN timed_until_at TEXT;")
+                conn.execute(
+                    "UPDATE route_cooldowns SET auth_error_active = 1, auth_error_updated_at = COALESCE(auth_error_updated_at, updated_at) WHERE reason = 'auth_error' AND auth_error_active = 0;"
+                )
+                conn.execute(
+                    "UPDATE route_cooldowns SET timed_reason = reason, timed_until_at = until_at WHERE reason IN ('rate_limited', 'quota_exhausted') AND timed_reason IS NULL;"
+                )
 
             conn.execute("COMMIT;")
         except Exception:
@@ -3382,6 +3408,8 @@ def read_quota_refresh_request(
 
 def _load_routing_state_conn(
     conn: sqlite3.Connection,
+    *,
+    now_dt: datetime | None = None,
 ) -> tuple[
     dict[tuple[str, str, str], quota.BucketQuotaSnapshot],
     list[routing.ActiveReservation],
@@ -3389,6 +3417,8 @@ def _load_routing_state_conn(
     dict[tuple[str, str, str], int],
 ]:
     """Read snapshots, reservations, cooldowns, and inflight counts within an active SQLite connection."""
+    ref_now = now_dt.astimezone(timezone.utc) if now_dt is not None else datetime.now(timezone.utc)
+    future_cutoff = ref_now + timedelta(seconds=quota.MAX_TELEMETRY_FUTURE_SKEW_SECONDS)
     snap_rows = conn.execute(
         """
         SELECT provider, account_scope, limit_id, window_seconds,
@@ -3402,25 +3432,29 @@ def _load_routing_state_conn(
     grouped_meta: dict[tuple[str, str, str], tuple[str, int, str, bool]] = {}
     for r in snap_rows:
         bkey = (str(r["provider"]), str(r["account_scope"]), str(r["limit_id"]))
+        obs = str(r["observed_at"])
+        obs_dt = quota.parse_utc_iso(obs)
+        is_future_quarantined = obs_dt is not None and obs_dt > future_cutoff
+        win_state = "unknown" if is_future_quarantined else str(r["state"])
+        win_remaining = None if is_future_quarantined else (float(r["remaining_pct"]) if r["remaining_pct"] is not None else None)
         win = quota.QuotaWindow(
             window_seconds=int(r["window_seconds"]),
-            remaining_pct=float(r["remaining_pct"]) if r["remaining_pct"] is not None else None,
+            remaining_pct=win_remaining,
             reset_at=str(r["reset_at"]) if r["reset_at"] else None,
-            observed_at=str(r["observed_at"]),
-            state=str(r["state"]),  # type: ignore[arg-type]
+            observed_at=obs,
+            state=win_state,  # type: ignore[arg-type]
             source=str(r["source"]),
         )
         grouped_windows.setdefault(bkey, {})[win.window_seconds] = win
         prev = grouped_meta.get(bkey)
-        obs = str(r["observed_at"])
         ver = int(r["observation_version"] or 1)
         src = str(r["source"])
         exh = bool(r["last_known_exhausted"])
         if prev is None:
             grouped_meta[bkey] = (obs, ver, src, exh)
         else:
-            best_obs = obs if obs > prev[0] else prev[0]
-            grouped_meta[bkey] = (best_obs, max(ver, prev[1]), src if obs >= prev[0] else prev[2], prev[3] or exh)
+            best_obs = obs if (not is_future_quarantined and obs > prev[0]) else prev[0]
+            grouped_meta[bkey] = (best_obs, max(ver, prev[1]), src if (not is_future_quarantined and obs >= prev[0]) else prev[2], prev[3] or exh)
 
     snapshots: dict[tuple[str, str, str], quota.BucketQuotaSnapshot] = {}
     for bkey, wins in grouped_windows.items():
@@ -3521,6 +3555,7 @@ def get_routing_state(
     *,
     bus_dir: str | Path | None = None,
     read_only_conn: bool = False,
+    busy_timeout_ms: int | None = None,
 ) -> tuple[
     dict[tuple[str, str, str], quota.BucketQuotaSnapshot],
     list[routing.ActiveReservation],
@@ -3534,7 +3569,12 @@ def get_routing_state(
         if read_only_conn:
             return {}, [], {}, {}
         raise FileNotFoundError(f"Missing Worker routing database: {db_file}")
-    conn_ctx = _db_conn_readonly(resolved_bus) if read_only_conn else _db_conn(resolved_bus)
+    eff_busy = (5000 if read_only_conn else 15000) if busy_timeout_ms is None else int(busy_timeout_ms)
+    conn_ctx = (
+        _db_conn_readonly(resolved_bus, busy_timeout_ms=eff_busy)
+        if read_only_conn
+        else _db_conn(resolved_bus, busy_timeout_ms=eff_busy)
+    )
     try:
         with conn_ctx as conn:
             conn.execute("BEGIN;")
@@ -3589,7 +3629,7 @@ def upsert_quota_snapshots(
                     existing = conn.execute(
                         """
                         SELECT remaining_pct, reset_at, observed_at, state, source,
-                               observation_version, last_known_exhausted
+                               observation_version, last_known_exhausted, exhausted_at
                         FROM quota_snapshots
                         WHERE provider = ? AND account_scope = ? AND limit_id = ? AND window_seconds = ?
                         LIMIT 1;
@@ -3618,12 +3658,28 @@ def upsert_quota_snapshots(
                         if int(window_seconds) == quota.WINDOW_5H_SECONDS
                         else routing.DEFAULT_FLOOR_WEEK
                     )
-                    if win.state == "disabled":
+                    prev_exh_flag = int(existing["last_known_exhausted"] or 0) if existing is not None else 0
+                    prev_exh_at = str(existing["exhausted_at"]) if (existing is not None and existing["exhausted_at"]) else None
+                    prev_exh_dt = quota.parse_utc_iso(prev_exh_at) if prev_exh_at else None
+                    if win.state == "disabled" or (win.state == "known" and win.remaining_pct is not None and win.remaining_pct <= floor):
                         last_known_exhausted = 1
+                        cand_exh_at = win.observed_at or ts
+                        cand_exh_dt = quota.parse_utc_iso(cand_exh_at)
+                        if prev_exh_dt is not None and (cand_exh_dt is None or prev_exh_dt > cand_exh_dt):
+                            exhausted_at = prev_exh_at
+                        else:
+                            exhausted_at = cand_exh_at
                     elif win.state == "known" and win.remaining_pct is not None:
-                        last_known_exhausted = 1 if win.remaining_pct <= floor else 0
+                        # Causal guard (R3-P1-03): pre-exhaustion observation cannot clear a newer exhaustion.
+                        if prev_exh_flag == 1 and prev_exh_dt is not None and (new_obs_dt is None or new_obs_dt <= prev_exh_dt):
+                            last_known_exhausted = 1
+                            exhausted_at = prev_exh_at
+                        else:
+                            last_known_exhausted = 0
+                            exhausted_at = None
                     else:
-                        last_known_exhausted = int(existing["last_known_exhausted"]) if existing is not None else 0
+                        last_known_exhausted = prev_exh_flag
+                        exhausted_at = prev_exh_at
 
                     if existing is None:
                         new_version = 1
@@ -3654,8 +3710,8 @@ def upsert_quota_snapshots(
                         INSERT INTO quota_snapshots (
                             provider, account_scope, limit_id, window_seconds,
                             remaining_pct, reset_at, observed_at, state, source,
-                            observation_version, last_known_exhausted, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            observation_version, last_known_exhausted, exhausted_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(provider, account_scope, limit_id, window_seconds) DO UPDATE SET
                             remaining_pct = excluded.remaining_pct,
                             reset_at = excluded.reset_at,
@@ -3664,6 +3720,7 @@ def upsert_quota_snapshots(
                             source = excluded.source,
                             observation_version = excluded.observation_version,
                             last_known_exhausted = excluded.last_known_exhausted,
+                            exhausted_at = excluded.exhausted_at,
                             updated_at = excluded.updated_at;
                         """,
                         (
@@ -3678,14 +3735,16 @@ def upsert_quota_snapshots(
                             win.source,
                             new_version,
                             last_known_exhausted,
+                            exhausted_at,
                             ts,
                         ),
                     )
                     if is_newer_trusted:
                         trusted_updates_by_window[int(window_seconds)] = (new_version, win.observed_at)
 
-                # Conditional auth_error recovery inside the SAME transaction (R2-P1-06):
-                # requires at least one trusted (known/disabled) window AND causal probe_started_at > cooldown.updated_at.
+                # Conditional auth_error recovery inside the SAME transaction (R2-P1-06 / R3-P1-02):
+                # requires at least one trusted (known/disabled) window AND causal probe_started_at > auth_error_updated_at;
+                # restores any still-active layered timed cooldown instead of deleting it.
                 bkey = (provider, account_scope, limit_id)
                 if (
                     clear_auth_error_buckets is not None
@@ -3694,24 +3753,42 @@ def upsert_quota_snapshots(
                 ):
                     cd_row = conn.execute(
                         """
-                        SELECT reason, updated_at
+                        SELECT reason, auth_error_active, auth_error_updated_at, timed_reason, timed_until_at, updated_at
                         FROM route_cooldowns
-                        WHERE provider = ? AND account_scope = ? AND limit_id = ? AND reason = 'auth_error'
+                        WHERE provider = ? AND account_scope = ? AND limit_id = ?
+                          AND (auth_error_active = 1 OR reason = 'auth_error')
                         LIMIT 1;
                         """,
                         (provider, account_scope, limit_id),
                     ).fetchone()
                     if cd_row is not None:
-                        cd_upd_dt = quota.parse_utc_iso(cd_row["updated_at"])
+                        cd_upd_dt = quota.parse_utc_iso(cd_row["auth_error_updated_at"] or cd_row["updated_at"])
                         eff_start_dt = probe_start_dt or now_dt
                         if cd_upd_dt is None or eff_start_dt > cd_upd_dt:
-                            conn.execute(
-                                """
-                                DELETE FROM route_cooldowns
-                                WHERE provider = ? AND account_scope = ? AND limit_id = ? AND reason = 'auth_error';
-                                """,
-                                (provider, account_scope, limit_id),
-                            )
+                            t_reason = cd_row["timed_reason"]
+                            t_until = cd_row["timed_until_at"]
+                            t_dt = quota.parse_utc_iso(t_until) if t_until else None
+                            if t_reason in ("rate_limited", "quota_exhausted") and t_dt is not None and t_dt > now_dt:
+                                conn.execute(
+                                    """
+                                    UPDATE route_cooldowns
+                                    SET reason = ?,
+                                        until_at = ?,
+                                        auth_error_active = 0,
+                                        auth_error_updated_at = NULL,
+                                        updated_at = ?
+                                    WHERE provider = ? AND account_scope = ? AND limit_id = ?;
+                                    """,
+                                    (str(t_reason), str(t_until), ts, provider, account_scope, limit_id),
+                                )
+                            else:
+                                conn.execute(
+                                    """
+                                    DELETE FROM route_cooldowns
+                                    WHERE provider = ? AND account_scope = ? AND limit_id = ?;
+                                    """,
+                                    (provider, account_scope, limit_id),
+                                )
 
                 # Independent per-window reconciliation with causal observed_at >= completed_at check (P1-03).
                 if trusted_updates_by_window:
@@ -3818,17 +3895,20 @@ def record_route_cooldown(
     until_at: str | None,
     bus_dir: str | Path | None = None,
 ) -> routing.ActiveCooldown:
-    """Persist or escalate a bucket-level cooldown (`rate_limited`, `quota_exhausted`, `auth_error`)."""
+    """Persist or escalate a bucket-level cooldown (`rate_limited`, `quota_exhausted`, `auth_error`), layering auth_error with timed deadlines."""
     resolved_bus = get_bus_dir(bus_dir)
     _ensure_db_initialized(resolved_bus)
     provider, account_scope, limit_id = bucket_key
+    now_utc = datetime.now(timezone.utc)
     ts = utc_now_iso()
     with _db_conn(resolved_bus) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
             existing = conn.execute(
                 """
-                SELECT reason, until_at, consecutive_failures
+                SELECT reason, until_at, consecutive_failures,
+                       auth_error_active, auth_error_updated_at,
+                       timed_reason, timed_until_at, updated_at
                 FROM route_cooldowns
                 WHERE provider = ? AND account_scope = ? AND limit_id = ?
                 LIMIT 1;
@@ -3840,24 +3920,96 @@ def record_route_cooldown(
             else:
                 consec = 1
 
+            cur_auth_active = bool(
+                existing is not None
+                and (int(existing["auth_error_active"] or 0) == 1 or str(existing["reason"]) == "auth_error")
+            )
+            cur_auth_upd = (
+                str(existing["auth_error_updated_at"] or existing["updated_at"])
+                if (existing is not None and cur_auth_active)
+                else None
+            )
+            cur_timed_reason: str | None = None
+            cur_timed_until: str | None = None
+            cur_timed_dt: datetime | None = None
+            if existing is not None:
+                cand_tr = existing["timed_reason"] or (
+                    existing["reason"] if str(existing["reason"]) in ("rate_limited", "quota_exhausted") else None
+                )
+                cand_tu = existing["timed_until_at"] or (
+                    existing["until_at"] if str(existing["reason"]) in ("rate_limited", "quota_exhausted") else None
+                )
+                if cand_tr in ("rate_limited", "quota_exhausted") and cand_tu:
+                    dt = quota.parse_utc_iso(cand_tu)
+                    if dt is not None and dt > now_utc:
+                        cur_timed_reason = str(cand_tr)
+                        cur_timed_until = str(cand_tu)
+                        cur_timed_dt = dt
+
+            if reason == "auth_error":
+                eff_reason = "auth_error"
+                eff_until = None
+                auth_active = 1
+                auth_upd = ts
+                timed_reason = cur_timed_reason
+                timed_until = cur_timed_until
+            else:
+                new_dt = quota.parse_utc_iso(until_at) if until_at else None
+                merged_until = until_at
+                if cur_timed_dt is not None and (new_dt is None or cur_timed_dt > new_dt):
+                    merged_until = cur_timed_until
+                if cur_timed_reason == "quota_exhausted":
+                    merged_timed_reason = "quota_exhausted"
+                else:
+                    merged_timed_reason = reason
+                timed_reason = merged_timed_reason
+                timed_until = merged_until
+                if cur_auth_active:
+                    eff_reason = "auth_error"
+                    eff_until = None
+                    auth_active = 1
+                    auth_upd = cur_auth_upd or ts
+                else:
+                    eff_reason = merged_timed_reason
+                    eff_until = merged_until
+                    auth_active = 0
+                    auth_upd = None
+
             conn.execute(
                 """
                 INSERT INTO route_cooldowns (
-                    provider, account_scope, limit_id, reason, until_at, consecutive_failures, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    provider, account_scope, limit_id, reason, until_at, consecutive_failures,
+                    auth_error_active, auth_error_updated_at, timed_reason, timed_until_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(provider, account_scope, limit_id) DO UPDATE SET
                     reason = excluded.reason,
                     until_at = excluded.until_at,
                     consecutive_failures = excluded.consecutive_failures,
+                    auth_error_active = excluded.auth_error_active,
+                    auth_error_updated_at = excluded.auth_error_updated_at,
+                    timed_reason = excluded.timed_reason,
+                    timed_until_at = excluded.timed_until_at,
                     updated_at = excluded.updated_at;
                 """,
-                (provider, account_scope, limit_id, reason, until_at, consec, ts),
+                (
+                    provider,
+                    account_scope,
+                    limit_id,
+                    eff_reason,
+                    eff_until,
+                    consec,
+                    auth_active,
+                    auth_upd,
+                    timed_reason,
+                    timed_until,
+                    ts,
+                ),
             )
             conn.execute("COMMIT;")
             return routing.ActiveCooldown(
                 bucket_key=bucket_key,
-                reason=reason,
-                until_at=until_at,
+                reason=eff_reason,
+                until_at=eff_until,
                 consecutive_failures=consec,
             )
         except Exception:
@@ -3871,15 +4023,51 @@ def clear_route_cooldown(
     reason: str | None = None,
     bus_dir: str | Path | None = None,
 ) -> int:
-    """Clear a persisted cooldown for a bucket (all reasons or a specific reason)."""
+    """Clear a persisted cooldown for a bucket (all reasons or a specific reason, preserving layered timed cooldowns when clearing auth_error)."""
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
         return 0
     provider, account_scope, limit_id = bucket_key
+    now_utc = datetime.now(timezone.utc)
+    ts = utc_now_iso()
     with _db_conn(resolved_bus) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            if reason is not None:
+            if reason == "auth_error":
+                row = conn.execute(
+                    """
+                    SELECT timed_reason, timed_until_at
+                    FROM route_cooldowns
+                    WHERE provider = ? AND account_scope = ? AND limit_id = ?
+                      AND (auth_error_active = 1 OR reason = 'auth_error')
+                    LIMIT 1;
+                    """,
+                    (provider, account_scope, limit_id),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT;")
+                    return 0
+                t_reason = row["timed_reason"]
+                t_until = row["timed_until_at"]
+                t_dt = quota.parse_utc_iso(t_until) if t_until else None
+                if t_reason in ("rate_limited", "quota_exhausted") and t_dt is not None and t_dt > now_utc:
+                    cur = conn.execute(
+                        """
+                        UPDATE route_cooldowns
+                        SET reason = ?, until_at = ?, auth_error_active = 0, auth_error_updated_at = NULL, updated_at = ?
+                        WHERE provider = ? AND account_scope = ? AND limit_id = ?;
+                        """,
+                        (str(t_reason), str(t_until), ts, provider, account_scope, limit_id),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        DELETE FROM route_cooldowns
+                        WHERE provider = ? AND account_scope = ? AND limit_id = ?;
+                        """,
+                        (provider, account_scope, limit_id),
+                    )
+            elif reason is not None:
                 cur = conn.execute(
                     """
                     DELETE FROM route_cooldowns
@@ -3922,14 +4110,16 @@ def _apply_task_routing_outcome_conn(
     default_exhausted_seconds: float = 300.0,
     now_dt: datetime | None = None,
 ) -> None:
-    """Apply routing cooldown & exhaustion outcome atomically inside an active BEGIN IMMEDIATE TX (P1-07/P1-08)."""
+    """Apply routing cooldown & exhaustion outcome atomically inside an active BEGIN IMMEDIATE TX (P1-07/P1-08/R3-P1-02/03)."""
     provider, account_scope, limit_id = bucket_key
     now_utc = now_dt.astimezone(timezone.utc) if now_dt is not None else datetime.now(timezone.utc)
     ts = utc_now_iso()
 
     existing = conn.execute(
         """
-        SELECT reason, until_at, consecutive_failures, updated_at
+        SELECT reason, until_at, consecutive_failures,
+               auth_error_active, auth_error_updated_at,
+               timed_reason, timed_until_at, updated_at
         FROM route_cooldowns
         WHERE provider = ? AND account_scope = ? AND limit_id = ?
         LIMIT 1;
@@ -3942,6 +4132,12 @@ def _apply_task_routing_outcome_conn(
     existing_until_dt: datetime | None = None
     existing_updated_dt: datetime | None = None
     existing_failures = 0
+    cur_auth_active = False
+    cur_auth_upd: str | None = None
+    cur_timed_reason: str | None = None
+    cur_timed_until_dt: datetime | None = None
+    cur_timed_until_iso: str | None = None
+
     if existing is not None:
         existing_reason = str(existing["reason"])
         existing_failures = int(existing["consecutive_failures"] or 0)
@@ -3951,6 +4147,21 @@ def _apply_task_routing_outcome_conn(
         else:
             existing_until_dt = quota.parse_utc_iso(existing["until_at"])
             existing_active = existing_until_dt is None or now_utc < existing_until_dt
+        cur_auth_active = bool(int(existing["auth_error_active"] or 0) == 1 or existing_reason == "auth_error")
+        if cur_auth_active:
+            cur_auth_upd = str(existing["auth_error_updated_at"] or existing["updated_at"])
+        cand_tr = existing["timed_reason"] or (
+            existing_reason if existing_reason in ("rate_limited", "quota_exhausted") else None
+        )
+        cand_tu = existing["timed_until_at"] or (
+            existing["until_at"] if existing_reason in ("rate_limited", "quota_exhausted") else None
+        )
+        if cand_tr in ("rate_limited", "quota_exhausted") and cand_tu:
+            tdt = quota.parse_utc_iso(cand_tu)
+            if tdt is not None and tdt > now_utc:
+                cur_timed_reason = str(cand_tr)
+                cur_timed_until_dt = tdt
+                cur_timed_until_iso = str(cand_tu)
 
     if failure_class == "ok":
         if existing is not None:
@@ -3974,22 +4185,26 @@ def _apply_task_routing_outcome_conn(
     if failure_class not in ("rate_limited", "quota_exhausted", "auth_error"):
         return
 
-    # Always persist durable per-window exhaustion history for quota_exhausted (P1-08 / R2-P1-03).
+    # Always persist durable per-window exhaustion history + monotonic exhausted_at (P1-08 / R2-P1-03 / R3-P1-03).
     if failure_class == "quota_exhausted":
         if exhausted_window_seconds is not None:
-            # Upsert sentinel for the exact exhausted window even when sibling rows exist!
             conn.execute(
                 """
                 INSERT INTO quota_snapshots (
                     provider, account_scope, limit_id, window_seconds,
                     remaining_pct, reset_at, observed_at, state, source,
-                    observation_version, last_known_exhausted, updated_at
-                ) VALUES (?, ?, ?, ?, NULL, NULL, ?, 'unknown', 'runner_quota_exhausted', 1, 1, ?)
+                    observation_version, last_known_exhausted, exhausted_at, updated_at
+                ) VALUES (?, ?, ?, ?, NULL, NULL, ?, 'unknown', 'runner_quota_exhausted', 1, 1, ?, ?)
                 ON CONFLICT(provider, account_scope, limit_id, window_seconds) DO UPDATE SET
                     last_known_exhausted = 1,
+                    exhausted_at = CASE
+                        WHEN exhausted_at IS NULL OR excluded.exhausted_at > exhausted_at
+                        THEN excluded.exhausted_at
+                        ELSE exhausted_at
+                    END,
                     updated_at = excluded.updated_at;
                 """,
-                (provider, account_scope, limit_id, int(exhausted_window_seconds), ts, ts),
+                (provider, account_scope, limit_id, int(exhausted_window_seconds), ts, ts, ts),
             )
         else:
             snap_rows = conn.execute(
@@ -4004,10 +4219,14 @@ def _apply_task_routing_outcome_conn(
                 conn.execute(
                     """
                     UPDATE quota_snapshots
-                    SET last_known_exhausted = 1, updated_at = ?
+                    SET last_known_exhausted = 1,
+                        exhausted_at = CASE
+                            WHEN exhausted_at IS NULL OR ? > exhausted_at THEN ? ELSE exhausted_at
+                        END,
+                        updated_at = ?
                     WHERE provider = ? AND account_scope = ? AND limit_id = ?;
                     """,
-                    (ts, provider, account_scope, limit_id),
+                    (ts, ts, ts, provider, account_scope, limit_id),
                 )
             else:
                 conn.execute(
@@ -4015,23 +4234,38 @@ def _apply_task_routing_outcome_conn(
                     INSERT INTO quota_snapshots (
                         provider, account_scope, limit_id, window_seconds,
                         remaining_pct, reset_at, observed_at, state, source,
-                        observation_version, last_known_exhausted, updated_at
-                    ) VALUES (?, ?, ?, ?, NULL, NULL, ?, 'unknown', 'runner_quota_exhausted', 1, 1, ?);
+                        observation_version, last_known_exhausted, exhausted_at, updated_at
+                    ) VALUES (?, ?, ?, ?, NULL, NULL, ?, 'unknown', 'runner_quota_exhausted', 1, 1, ?, ?);
                     """,
-                    (provider, account_scope, limit_id, int(quota.WINDOW_5H_SECONDS), ts, ts),
+                    (provider, account_scope, limit_id, int(quota.WINDOW_5H_SECONDS), ts, ts, ts),
                 )
 
-    # Preserve stronger active restrictions (auth_error > quota_exhausted > rate_limited) (P1-07).
-    new_sev = _COOLDOWN_SEVERITY[failure_class]
-    if existing_active and existing_reason in _COOLDOWN_SEVERITY:
-        if _COOLDOWN_SEVERITY[existing_reason] > new_sev:
-            return
+    if failure_class == "auth_error":
+        # Layer auth_error over any active timed cooldown without discarding the timed deadline (R3-P1-02).
+        new_failures = (existing_failures + 1) if (existing_reason == "auth_error") else 1
+        conn.execute(
+            """
+            INSERT INTO route_cooldowns (
+                provider, account_scope, limit_id, reason, until_at, consecutive_failures,
+                auth_error_active, auth_error_updated_at, timed_reason, timed_until_at, updated_at
+            ) VALUES (?, ?, ?, 'auth_error', NULL, ?, 1, ?, ?, ?, ?)
+            ON CONFLICT(provider, account_scope, limit_id) DO UPDATE SET
+                reason = excluded.reason,
+                until_at = excluded.until_at,
+                consecutive_failures = excluded.consecutive_failures,
+                auth_error_active = excluded.auth_error_active,
+                auth_error_updated_at = excluded.auth_error_updated_at,
+                timed_reason = excluded.timed_reason,
+                timed_until_at = excluded.timed_until_at,
+                updated_at = excluded.updated_at;
+            """,
+            (provider, account_scope, limit_id, new_failures, ts, cur_timed_reason, cur_timed_until_iso, ts),
+        )
+        return
 
     new_until_dt: datetime | None = None
-    if failure_class == "auth_error":
-        new_until_dt = None
-    elif failure_class == "rate_limited":
-        prev_fail = existing_failures if (existing_reason == "rate_limited") else 0
+    if failure_class == "rate_limited":
+        prev_fail = existing_failures if (existing_reason == "rate_limited" or cur_timed_reason == "rate_limited") else 0
         if retry_after_seconds is not None and retry_after_seconds > 0:
             cd_secs = float(retry_after_seconds)
         else:
@@ -4068,9 +4302,10 @@ def _apply_task_routing_outcome_conn(
         else:
             new_until_dt = now_utc + timedelta(seconds=default_exhausted_seconds)
 
-    # Monotonic deadline merge across ALL active timed failure classes so higher severity
-    # can NEVER shorten an existing longer Retry-After or reset deadline (R2-P1-04).
-    if (
+    # Monotonic deadline merge across ALL active timed failure classes AND across active auth_error (R2-P1-04 / R3-P1-02).
+    if cur_timed_until_dt is not None and (new_until_dt is None or cur_timed_until_dt > new_until_dt):
+        new_until_dt = cur_timed_until_dt
+    elif (
         existing_active
         and existing_until_dt is not None
         and new_until_dt is not None
@@ -4078,20 +4313,55 @@ def _apply_task_routing_outcome_conn(
     ):
         new_until_dt = existing_until_dt
 
-    new_failures = (existing_failures + 1) if (existing_reason == failure_class) else 1
-    until_iso = quota.format_utc_iso(new_until_dt) if new_until_dt is not None else None
+    merged_timed_reason = (
+        "quota_exhausted"
+        if (cur_timed_reason == "quota_exhausted" or failure_class == "quota_exhausted")
+        else "rate_limited"
+    )
+    merged_timed_until_iso = quota.format_utc_iso(new_until_dt) if new_until_dt is not None else None
+
+    if cur_auth_active:
+        eff_reason = "auth_error"
+        eff_until_iso = None
+        auth_active = 1
+        auth_upd = cur_auth_upd or ts
+        new_failures = existing_failures if existing_failures > 0 else 1
+    else:
+        eff_reason = merged_timed_reason
+        eff_until_iso = merged_timed_until_iso
+        auth_active = 0
+        auth_upd = None
+        new_failures = (existing_failures + 1) if (existing_reason == merged_timed_reason) else 1
+
     conn.execute(
         """
         INSERT INTO route_cooldowns (
-            provider, account_scope, limit_id, reason, until_at, consecutive_failures, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            provider, account_scope, limit_id, reason, until_at, consecutive_failures,
+            auth_error_active, auth_error_updated_at, timed_reason, timed_until_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, account_scope, limit_id) DO UPDATE SET
             reason = excluded.reason,
             until_at = excluded.until_at,
             consecutive_failures = excluded.consecutive_failures,
+            auth_error_active = excluded.auth_error_active,
+            auth_error_updated_at = excluded.auth_error_updated_at,
+            timed_reason = excluded.timed_reason,
+            timed_until_at = excluded.timed_until_at,
             updated_at = excluded.updated_at;
         """,
-        (provider, account_scope, limit_id, failure_class, until_iso, new_failures, ts),
+        (
+            provider,
+            account_scope,
+            limit_id,
+            eff_reason,
+            eff_until_iso,
+            new_failures,
+            auth_active,
+            auth_upd,
+            merged_timed_reason,
+            merged_timed_until_iso,
+            ts,
+        ),
     )
 
 
@@ -4282,7 +4552,7 @@ def enqueue_auto_routed_task(
             eval_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
 
             # 2. Read latest snapshots, cooldowns, reservations, and inflight counts.
-            snapshots, reservations, cooldowns, inflight_by_bucket = _load_routing_state_conn(conn)
+            snapshots, reservations, cooldowns, inflight_by_bucket = _load_routing_state_conn(conn, now_dt=eval_now)
 
             # 3. Pure-function routing decision.
             evaluation = routing.evaluate_route(
@@ -4448,14 +4718,17 @@ def earliest_next_quota_events_by_provider(
                 p = str(prov)
                 if p not in by_provider or dt < by_provider[p]:
                     by_provider[p] = dt
-        for prov, raw_ts in conn.execute(
-            "SELECT provider, until_at FROM route_cooldowns WHERE until_at IS NOT NULL;"
+        for prov, raw_until, raw_timed in conn.execute(
+            "SELECT provider, until_at, timed_until_at FROM route_cooldowns WHERE until_at IS NOT NULL OR timed_until_at IS NOT NULL;"
         ).fetchall():
-            dt = quota.parse_utc_iso(raw_ts)
-            if dt is not None and dt > now_utc:
-                p = str(prov)
-                if p not in by_provider or dt < by_provider[p]:
-                    by_provider[p] = dt
+            for raw_ts in (raw_until, raw_timed):
+                if not raw_ts:
+                    continue
+                dt = quota.parse_utc_iso(raw_ts)
+                if dt is not None and dt > now_utc:
+                    p = str(prov)
+                    if p not in by_provider or dt < by_provider[p]:
+                        by_provider[p] = dt
     return by_provider
 
 

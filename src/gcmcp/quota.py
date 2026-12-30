@@ -20,7 +20,7 @@ QuotaState = Literal["known", "disabled", "unknown"]
 
 _PERCENT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%?\s*$")
 _RETRY_AFTER_RE = re.compile(
-    r"(?:retry[-_\s]?after\s*[:=]\s*|(?:try\s+again|retry)\s+in\s+)(\d+(?:\.\d+)?)(?:\s*([a-zA-Z]+))?(?![a-zA-Z0-9_])(?!\s*\d)",
+    r"(?:retry[-_ \t]?after[ \t]*[:=][ \t]*|(?:try[ \t]+again|retry)[ \t]+in[ \t]+)(\d+(?:\.\d+)?)(?:[ \t]*([a-zA-Z]+))?(?![a-zA-Z0-9_])(?![ \t]*\d)",
     re.IGNORECASE,
 )
 _RETRY_UNIT_MULTIPLIERS: dict[str, float] = {

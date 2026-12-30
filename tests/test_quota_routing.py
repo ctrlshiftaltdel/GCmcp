@@ -1005,7 +1005,12 @@ def test_p1_04_p1_05_probe_loop_reset_deadline_and_throttled_invalidation(
                     available=True,
                     usage=[{"group": "Gemini", "metric": "5h Quota", "remaining": "0%", "reset_at": reset_iso}],
                 )
-            return RunnerCapabilities(name="agy", available=True, usage=[])
+            far_reset = _iso(datetime.now(timezone.utc) + timedelta(hours=4))
+            return RunnerCapabilities(
+                name="agy",
+                available=True,
+                usage=[{"group": "Gemini", "metric": "5h Quota", "remaining": "80%", "reset_at": far_reset}],
+            )
 
     reg = RunnerRegistry()
     reg.register(_FakeAgy())  # type: ignore[arg-type]
@@ -1633,6 +1638,8 @@ def test_r2_p1_07_prestart_gate_rechecked_at_launch_gate_and_missing_db_fails_cl
             del exit_code, aux_files, prefer_error
             return ParsedRunResult(summary="(no output)")
 
+    prepare_called = False
+
     class _LateGateRunner:
         name = "codex"
         pool_type = "agent"
@@ -1645,7 +1652,9 @@ def test_r2_p1_07_prestart_gate_rechecked_at_launch_gate_and_missing_db_fails_cl
             return RunnerPreparationPlan(child_env=dict(base_env))
 
         def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+            nonlocal prepare_called
             del plan
+            prepare_called = True
             # Cooldown arrives AFTER initial pre-start check, BEFORE launch gate release!
             db.record_route_cooldown(
                 ("codex", "default", "codex"),
@@ -1703,12 +1712,65 @@ def test_r2_p1_07_prestart_gate_rechecked_at_launch_gate_and_missing_db_fails_cl
 
     final = db.get_task(row["id"], bus_dir=bus)
     assert final is not None
+    assert prepare_called is True
     assert final["status"] == "failed"
     assert final["failure_class"] == "prestart_gate_blocked", final.get("summary")
+    assert "cooldown:rate_limited" in str(final.get("summary") or "")
     assert not marker.exists()
     # Reservation must be released immediately because launch gate never opened
     _s, res_after, _c, _i = db.get_routing_state(bus_dir=bus)
     assert res_after == []
+
+    # Positive E2E path: healthy auto-routed task passes both pre-start gates and finishes done!
+    db.clear_route_cooldown(("codex", "default", "codex"), bus_dir=bus)
+    ok_marker = tmp_path / "ok_ran.txt"
+
+    class _HealthyRunner(_LateGateRunner):
+        def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+            del plan
+
+        def build_command(self, task: Any, policy: Any, task_tmp_dir: Path, plan: RunnerPreparationPlan) -> BuiltCommand:
+            del task, policy, task_tmp_dir, plan
+            return BuiltCommand(argv=["/bin/sh", "-c", f"echo ok > {ok_marker}"])
+
+    reg_ok = RunnerRegistry()
+    reg_ok.register(_HealthyRunner())  # type: ignore[arg-type]
+    w_ok = worker.GCmcpWorker(
+        worker_config=cfg_mod.WorkerConfig(bus_dir=bus),
+        isolation_config=worker.isolation.IsolationConfig(
+            allowed_project_roots=(str(proj),),
+            host_allowed_roots=(str(proj),),
+            allow_host_policy=True,
+            max_policy="host",
+        ),
+        registry=reg_ok,
+    )
+    w_ok._routing_config = cfg
+    row_ok, _, _ = db.enqueue_auto_routed_task(
+        task_profile="code_review",
+        prompt="healthy e2e",
+        cwd=str(proj),
+        mode="full",
+        approval_mode="default",
+        group_id=None,
+        parent_task_id=None,
+        client_request_id="r2-p1-07-ok",
+        write_policy="host",
+        timeout_seconds=None,
+        routing_config=cfg,
+        capabilities=_sample_caps(),
+        worker_alive=True,
+        now=now,
+        bus_dir=bus,
+    )
+    assert row_ok is not None
+    claimed_ok = db.claim_next_task(bus_dir=bus)
+    assert claimed_ok is not None
+    w_ok.execute_task(claimed_ok)
+    final_ok = db.get_task(row_ok["id"], bus_dir=bus)
+    assert final_ok is not None
+    assert final_ok["status"] == "done", final_ok.get("summary")
+    assert ok_marker.is_file()
 
 
 def test_r2_p1_08_future_codex_telemetry_rejected_and_quarantined(tmp_path: Path) -> None:
@@ -1801,3 +1863,226 @@ def test_r2_p1_08_future_codex_telemetry_rejected_and_quarantined(tmp_path: Path
     )
     stored, _r, _c, _i = db.get_routing_state(bus_dir=bus)
     assert stored[bkey].windows[quota.WINDOW_5H_SECONDS].remaining_pct == pytest.approx(20.0)
+
+
+# ---------------------------------------------------------------------------
+# 8. Adversarial Review Round 3 Regression Tests (R3-P1-02 .. R3-P2-03)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_p1_02_auth_error_layers_over_timed_cooldown_and_restores_on_recovery(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    bkey = ("agy", "default", "gemini")
+    now = datetime.now(timezone.utc)
+
+    # 1. Start with a 2-hour rate_limited cooldown, then layer auth_error on top
+    db.apply_task_routing_outcome(bucket_key=bkey, failure_class="rate_limited", retry_after_seconds=7200.0, bus_dir=bus)
+    db.apply_task_routing_outcome(bucket_key=bkey, failure_class="auth_error", bus_dir=bus)
+    _s, _r, cds1, _i = db.get_routing_state(bus_dir=bus)
+    assert cds1[bkey].reason == "auth_error"
+    assert cds1[bkey].until_at is None
+
+    # 2. A concurrent 3-hour rate_limited while auth_error is active extends the layered timed deadline
+    db.apply_task_routing_outcome(bucket_key=bkey, failure_class="rate_limited", retry_after_seconds=10800.0, bus_dir=bus)
+    _s, _r, cds2, _i = db.get_routing_state(bus_dir=bus)
+    assert cds2[bkey].reason == "auth_error"
+
+    # 3. Authenticated probe clears auth_error -> restores the still-active 3-hour rate_limited cooldown!
+    t_after = _iso(now + timedelta(seconds=30))
+    r5 = _iso(now + timedelta(hours=4))
+    db.upsert_quota_snapshots(
+        {bkey: {quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 90.0, r5, t_after, "known", "agy_usage")}},
+        bus_dir=bus,
+        now_iso=t_after,
+        clear_auth_error_buckets={bkey},
+        probe_started_at=t_after,
+    )
+    _s, _r, cds3, _i = db.get_routing_state(bus_dir=bus)
+    assert bkey in cds3
+    assert cds3[bkey].reason == "rate_limited"
+    until_dt = quota.parse_utc_iso(cds3[bkey].until_at)
+    assert until_dt is not None
+    assert (until_dt - now).total_seconds() >= 10000.0
+
+
+def test_r3_p1_03_pre_exhaustion_snapshot_cannot_clear_newer_exhausted_sentinel(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    bkey = ("codex", "default", "codex")
+    now = datetime.now(timezone.utc)
+    r5 = _iso(now + timedelta(hours=3))
+
+    # Task hits quota_exhausted at t_now -> sets last_known_exhausted=1 and exhausted_at=t_now
+    db.apply_task_routing_outcome(
+        bucket_key=bkey,
+        failure_class="quota_exhausted",
+        exhausted_window_seconds=quota.WINDOW_5H_SECONDS,
+        bus_dir=bus,
+    )
+
+    # Stale healthy observation from BEFORE exhaustion (t_now - 60s) MUST NOT clear last_known_exhausted!
+    t_before = _iso(now - timedelta(seconds=60))
+    db.upsert_quota_snapshots(
+        {bkey: {quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 80.0, r5, t_before, "known", "codex_session_jsonl")}},
+        bus_dir=bus,
+        now_iso=_iso(now),
+    )
+    snaps1, _r1, _c1, _i1 = db.get_routing_state(bus_dir=bus)
+    assert snaps1[bkey].last_known_exhausted is True
+
+    # Fresh healthy observation strictly AFTER exhaustion (t_now + 60s) DOES clear last_known_exhausted!
+    t_after = _iso(now + timedelta(seconds=60))
+    db.upsert_quota_snapshots(
+        {bkey: {quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 80.0, r5, t_after, "known", "codex_session_jsonl")}},
+        bus_dir=bus,
+        now_iso=t_after,
+    )
+    snaps2, _r2, _c2, _i2 = db.get_routing_state(bus_dir=bus)
+    assert snaps2[bkey].last_known_exhausted is False
+
+
+def test_r3_p1_04_codex_runner_excludes_runner_writable_home_and_quarantines_future_db_rows(tmp_path: Path) -> None:
+    codex_src = tmp_path / "src_codex"
+    codex_home = tmp_path / "writable_codex_home"
+    (codex_src / "sessions").mkdir(parents=True)
+    (codex_home / "sessions").mkdir(parents=True)
+    runner = CodexRunner(codex_source_dir=codex_src, codex_home_root=codex_home)
+    roots = runner.telemetry_sessions_roots()
+    assert (codex_src / "sessions") in roots
+    assert (codex_home / "sessions") not in roots
+
+    # Pre-existing future-dated DB row is quarantined to state='unknown' on read!
+    import sqlite3
+
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    future_obs = _iso(datetime.now(timezone.utc) + timedelta(days=2))
+    r5 = _iso(datetime.now(timezone.utc) + timedelta(hours=3))
+    with sqlite3.connect(str(bus / "bus.db")) as conn:
+        conn.execute(
+            """
+            INSERT INTO quota_snapshots (
+                provider, account_scope, limit_id, window_seconds,
+                remaining_pct, reset_at, observed_at, state, source,
+                observation_version, last_known_exhausted, updated_at
+            ) VALUES ('codex', 'default', 'codex', ?, 99.0, ?, ?, 'known', 'codex_session_jsonl', 1, 0, ?);
+            """,
+            (quota.WINDOW_5H_SECONDS, r5, future_obs, future_obs),
+        )
+        conn.commit()
+    snaps, _r, _c, _i = db.get_routing_state(bus_dir=bus)
+    win = snaps[("codex", "default", "codex")].windows[quota.WINDOW_5H_SECONDS]
+    assert win.state == "unknown"
+    assert win.remaining_pct is None
+
+
+def test_r3_p1_05_and_r3_p2_01_03_reset_due_cleared_only_on_success_and_retry_after_single_line(tmp_path: Path) -> None:
+    # R3-P2-01: Retry-After regex must NOT cross newlines
+    assert quota.parse_retry_after_seconds("Retry-After: 45\nseconds remaining") == pytest.approx(45.0)
+    assert quota.parse_retry_after_seconds("Retry-After: 10\nhours") == pytest.approx(10.0)
+
+    # R3-P1-05: Failed probe must NOT pop _provider_reset_due_mono; successful probe after due_mono DOES pop it
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+
+    class _FlakyAgy:
+        name = "agy"
+        pool_type = "agent"
+
+        def __init__(self) -> None:
+            self.fail = True
+
+        def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
+            del timeout
+            if self.fail:
+                raise RuntimeError("transient cli timeout")
+            far_reset = _iso(datetime.now(timezone.utc) + timedelta(hours=4))
+            return RunnerCapabilities(
+                name="agy",
+                available=True,
+                usage=[{"group": "Gemini", "metric": "5h Quota", "remaining": "80%", "reset_at": far_reset}],
+            )
+
+    from gcmcp.runners import RunnerRegistry
+
+    flaky = _FlakyAgy()
+    reg = RunnerRegistry()
+    reg.register(flaky)  # type: ignore[arg-type]
+    w = worker.GCmcpWorker(worker_config=cfg_mod.WorkerConfig(bus_dir=bus), registry=reg)
+    due = time.monotonic() - 1.0
+    w._provider_reset_due_mono["agy"] = due
+
+    w._probe_single_runner(flaky)  # type: ignore[arg-type]
+    assert "agy" in w._provider_reset_due_mono  # kept after failure!
+
+    flaky.fail = False
+    w._probe_single_runner(flaky)  # type: ignore[arg-type]
+    assert "agy" not in w._provider_reset_due_mono  # cleared after success!
+
+    # R3-P2-03: Prestart gate fails closed if routing_decision bucket mismatches quota_reservations
+    proj = tmp_path / "proj_mismatch"
+    proj.mkdir()
+    (proj / ".git").mkdir()
+    now = datetime.now(timezone.utc)
+    r5 = _iso(now + timedelta(hours=3))
+    rw = _iso(now + timedelta(days=3))
+    cfg = routing.default_routing_config(enabled=True)
+    db.upsert_quota_snapshots(
+        {
+            ("codex", "default", "codex"): {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 90.0, r5, _iso(now), "known", "test"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 90.0, rw, _iso(now), "known", "test"),
+            }
+        },
+        bus_dir=bus,
+        now_iso=_iso(now),
+    )
+    row, _, _ = db.enqueue_auto_routed_task(
+        task_profile="code_review",
+        prompt="mismatch check",
+        cwd=str(proj),
+        mode="full",
+        approval_mode="default",
+        group_id=None,
+        parent_task_id=None,
+        client_request_id="r3-p2-03",
+        write_policy="host",
+        timeout_seconds=None,
+        routing_config=cfg,
+        capabilities=_sample_caps(),
+        worker_alive=True,
+        now=now,
+        bus_dir=bus,
+    )
+    assert row is not None
+    claimed = db.claim_next_task(bus_dir=bus)
+    assert claimed is not None
+    claimed["routing_decision"] = dict(claimed["routing_decision"], bucket_key=["agy", "default", "gemini"])
+
+    class _NoopCodex:
+        name = "codex"
+        pool_type = "agent"
+
+        def validate_task(self, task: Any, policy: Any) -> None:
+            del task, policy
+
+    reg2 = RunnerRegistry()
+    reg2.register(_NoopCodex())  # type: ignore[arg-type]
+    w2 = worker.GCmcpWorker(
+        worker_config=cfg_mod.WorkerConfig(bus_dir=bus),
+        isolation_config=worker.isolation.IsolationConfig(
+            allowed_project_roots=(str(proj),),
+            host_allowed_roots=(str(proj),),
+            allow_host_policy=True,
+            max_policy="host",
+        ),
+        registry=reg2,
+    )
+    w2._routing_config = cfg
+    w2.execute_task(claimed)
+    final = db.get_task(row["id"], bus_dir=bus)
+    assert final is not None
+    assert final["status"] == "failed"
+    assert final["failure_class"] == "prestart_gate_blocked"
+    assert "routing_bucket_mismatch" in str(final.get("summary") or "")

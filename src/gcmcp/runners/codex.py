@@ -662,12 +662,12 @@ class CodexRunner:
         return (self.codex_source_dir, self._home_root(env))
 
     def telemetry_sessions_roots(self, env: Mapping[str, str] | None = None) -> list[Path]:
-        """Return validated read-only Codex sessions roots (credential source + isolated buckets)."""
+        """Return validated read-only Codex sessions roots (trusted credential source only)."""
+        del env
         from gcmcp import quota as quota_mod
 
         return quota_mod.discover_codex_sessions_roots(
             codex_source_dir=self.codex_source_dir,
-            codex_home_root=self._home_root(env if env is not None else os.environ),
         )
 
     def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:

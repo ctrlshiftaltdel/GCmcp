@@ -1021,8 +1021,8 @@ class GCmcpWorker:
                 return True
             self._probe_inflight_providers.add(name)
             self._probe_pending_providers.discard(name)
-            self._provider_reset_due_mono.pop(name, None)
         ok = True
+        probe_start_mono = time.monotonic()
         probe_started_iso = db.utc_now_iso()
         try:
             try:
@@ -1059,6 +1059,10 @@ class GCmcpWorker:
                 if ok:
                     self._provider_error_count[name] = 0
                     self._provider_next_retry_mono.pop(name, None)
+                    # Clear reset deadline ONLY after a successful probe that started at/after the deadline (R3-P1-05).
+                    due_mono = self._provider_reset_due_mono.get(name)
+                    if due_mono is not None and due_mono <= probe_start_mono:
+                        self._provider_reset_due_mono.pop(name, None)
                 else:
                     err_count = self._provider_error_count.get(name, 0) + 1
                     self._provider_error_count[name] = err_count
@@ -1088,7 +1092,7 @@ class GCmcpWorker:
 
         with self._probe_lock:
             # Preserve pending reset deadlines across the 3s lead buffer and transient DB errors;
-            # `_probe_single_runner` clears `_provider_reset_due_mono[name]` once the probe runs.
+            # `_probe_single_runner` clears `_provider_reset_due_mono[name]` only after a successful probe at/after due.
             for prov, event_dt in provider_events.items():
                 delta_s = (event_dt - now_utc).total_seconds() + QUOTA_RESET_LEAD_BUFFER_SECONDS
                 due_mono = now_mono + max(0.0, delta_s)
@@ -1101,16 +1105,17 @@ class GCmcpWorker:
                 last = self._provider_last_probe_mono.get(name)
                 if last is None:
                     return 0.0
-                if name in self._probe_pending_providers:
-                    rem_min = (last + QUOTA_PROBE_MIN_INTERVAL_SECONDS) - now_mono
-                    candidates.append(max(0.1, rem_min))
-                reset_due = self._provider_reset_due_mono.get(name)
-                if reset_due is not None:
-                    eff_reset_due = max(reset_due, last + QUOTA_PROBE_MIN_INTERVAL_SECONDS)
-                    candidates.append(max(0.1, eff_reset_due - now_mono))
                 next_retry = self._provider_next_retry_mono.get(name)
                 if next_retry is not None:
                     candidates.append(max(0.1, next_retry - now_mono))
+                else:
+                    if name in self._probe_pending_providers:
+                        rem_min = (last + QUOTA_PROBE_MIN_INTERVAL_SECONDS) - now_mono
+                        candidates.append(max(0.1, rem_min))
+                    reset_due = self._provider_reset_due_mono.get(name)
+                    if reset_due is not None:
+                        eff_reset_due = max(reset_due, last + QUOTA_PROBE_MIN_INTERVAL_SECONDS)
+                        candidates.append(max(0.1, eff_reset_due - now_mono))
                 rem_regular = (last + cap_interval) - now_mono
                 candidates.append(max(0.1, rem_regular))
 
@@ -1141,8 +1146,9 @@ class GCmcpWorker:
                 due = False
                 if initial_pass or last is None:
                     due = True
-                elif next_retry is not None and now_mono >= next_retry:
-                    due = True
+                elif next_retry is not None:
+                    if now_mono >= next_retry:
+                        due = True
                 elif now_mono - last >= cap_interval:
                     due = True
                 elif (
@@ -1847,6 +1853,18 @@ class GCmcpWorker:
                 rd = row.get("routing_decision") if isinstance(row.get("routing_decision"), dict) else {}
                 rt_profile_name = str(rd.get("profile") or "code_review")
                 rt_bucket_key = self._extract_routing_bucket_key(row, task.task_id, task.runner, task.model)
+                try:
+                    res_bucket_key = db.get_reservation_bucket_key(
+                        task.task_id,
+                        bus_dir=self.config.bus_dir,
+                        busy_timeout_ms=self._current_busy_timeout_ms(),
+                    )
+                except Exception as exc:
+                    return False, f"routing_reservation_read_error:{exc}"
+                if res_bucket_key is not None and rt_bucket_key is not None and res_bucket_key != rt_bucket_key:
+                    return False, "routing_bucket_mismatch"
+                if res_bucket_key is not None:
+                    rt_bucket_key = res_bucket_key
                 try:
                     rt_snapshots, _rt_res, rt_cooldowns, _rt_inf = db.get_routing_state(
                         bus_dir=self.config.bus_dir,
