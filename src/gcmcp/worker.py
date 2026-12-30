@@ -952,43 +952,49 @@ class GCmcpWorker:
         rc_dict: dict[str, Any],
         *,
         now_iso: str,
-    ) -> None:
+        probe_started_at: str | None = None,
+    ) -> bool:
         name = getattr(runner, "name", "")
+        eff_probe_started = probe_started_at or now_iso
         if name == "agy":
             if rc_dict.get("available"):
                 usage_rows = rc_dict.get("usage")
                 if isinstance(usage_rows, list) and usage_rows:
-                    snaps = quota.parse_agy_usage_to_windows(usage_rows, observed_at=now_iso)
+                    snaps = quota.parse_agy_usage_to_windows(usage_rows, observed_at=eff_probe_started)
                     if snaps:
-                        db.upsert_quota_snapshots(snaps, bus_dir=self.config.bus_dir, now_iso=now_iso)
-                        # Only clear auth_error for buckets backed by an authenticated `agy usage` response.
-                        for bkey in snaps:
-                            db.clear_route_cooldown(
-                                bkey,
-                                reason="auth_error",
-                                bus_dir=self.config.bus_dir,
-                            )
+                        # Clear auth_error atomically in the same TX only for buckets with
+                        # authoritative known/disabled windows observed AFTER cooldown.updated_at.
+                        db.upsert_quota_snapshots(
+                            snaps,
+                            bus_dir=self.config.bus_dir,
+                            now_iso=eff_probe_started,
+                            clear_auth_error_buckets=set(snaps.keys()),
+                            probe_started_at=eff_probe_started,
+                        )
                     else:
                         db.mark_provider_snapshots_unknown(
                             "agy",
-                            observed_at=now_iso,
+                            observed_at=eff_probe_started,
                             source="agy_usage_unparseable",
                             bus_dir=self.config.bus_dir,
                         )
+                        return False
                 else:
                     db.mark_provider_snapshots_unknown(
                         "agy",
-                        observed_at=now_iso,
+                        observed_at=eff_probe_started,
                         source="agy_usage_missing",
                         bus_dir=self.config.bus_dir,
                     )
+                    return False
             else:
                 db.mark_provider_snapshots_unknown(
                     "agy",
-                    observed_at=now_iso,
+                    observed_at=eff_probe_started,
                     source="agy_probe_failed",
                     bus_dir=self.config.bus_dir,
                 )
+                return False
         elif name == "codex":
             try:
                 roots_fn = getattr(runner, "telemetry_sessions_roots", None)
@@ -1000,11 +1006,13 @@ class GCmcpWorker:
                     )
                 snaps = quota.collect_codex_quota_snapshots(roots)
                 if snaps:
-                    db.upsert_quota_snapshots(snaps, bus_dir=self.config.bus_dir, now_iso=now_iso)
+                    db.upsert_quota_snapshots(snaps, bus_dir=self.config.bus_dir, now_iso=eff_probe_started)
             except Exception as exc:
                 logger.debug("Codex passive quota collection error: %s", exc)
+                return False
             # Do NOT clear codex auth_error on version-only probe_capabilities();
             # codex auth_error is cleared only upon a real successful task execution.
+        return True
 
     def _probe_single_runner(self, runner: Any) -> bool:
         name = runner.name
@@ -1015,6 +1023,7 @@ class GCmcpWorker:
             self._probe_pending_providers.discard(name)
             self._provider_reset_due_mono.pop(name, None)
         ok = True
+        probe_started_iso = db.utc_now_iso()
         try:
             try:
                 rc = runner.probe_capabilities(timeout=10.0)
@@ -1025,14 +1034,23 @@ class GCmcpWorker:
                 ok = False
                 rc_dict = {"name": name, "available": False, "error": str(exc)}
 
-            now_iso = db.utc_now_iso()
+            finished_iso = db.utc_now_iso()
             with self._caps_lock:
                 self._cached_runners_caps[name] = rc_dict
-                self._capabilities_refreshed_at = now_iso
+                self._capabilities_refreshed_at = finished_iso
 
             try:
-                self._collect_and_persist_provider_quota(runner, rc_dict, now_iso=now_iso)
+                persist_ok = self._collect_and_persist_provider_quota(
+                    runner,
+                    rc_dict,
+                    now_iso=probe_started_iso,
+                    probe_started_at=probe_started_iso,
+                )
+                if not persist_ok and name != "shell":
+                    ok = False
             except Exception as exc:
+                if name != "shell":
+                    ok = False
                 logger.debug("Quota snapshot persistence error for %s: %s", name, exc)
 
             now_mono = time.monotonic()
@@ -1069,10 +1087,8 @@ class GCmcpWorker:
             now_utc = datetime.now(timezone.utc)
 
         with self._probe_lock:
-            # Refresh per-provider reset deadlines from SQLite.
-            for prov in list(self._provider_reset_due_mono.keys()):
-                if prov not in provider_events:
-                    self._provider_reset_due_mono.pop(prov, None)
+            # Preserve pending reset deadlines across the 3s lead buffer and transient DB errors;
+            # `_probe_single_runner` clears `_provider_reset_due_mono[name]` once the probe runs.
             for prov, event_dt in provider_events.items():
                 delta_s = (event_dt - now_utc).total_seconds() + QUOTA_RESET_LEAD_BUFFER_SECONDS
                 due_mono = now_mono + max(0.0, delta_s)
@@ -1698,6 +1714,39 @@ class GCmcpWorker:
             if watcher is not None:
                 watcher.notify_internal()
 
+    def _extract_routing_bucket_key(
+        self,
+        row: dict[str, Any],
+        task_id: str,
+        runner: str,
+        model: str | None,
+    ) -> tuple[str, str, str] | None:
+        rd = row.get("routing_decision") if isinstance(row.get("routing_decision"), dict) else None
+        if rd is not None:
+            raw_bk = rd.get("bucket_key")
+            if isinstance(raw_bk, (list, tuple)) and len(raw_bk) == 3 and all(raw_bk):
+                return (str(raw_bk[0]), str(raw_bk[1]), str(raw_bk[2]))
+            for field_name in ("bucket_info", "bucket"):
+                raw_b = rd.get(field_name)
+                if isinstance(raw_b, dict) and raw_b.get("provider") and raw_b.get("limit_id"):
+                    return (
+                        str(raw_b["provider"]),
+                        str(raw_b.get("account_scope") or quota.DEFAULT_ACCOUNT_SCOPE),
+                        str(raw_b["limit_id"]),
+                    )
+        try:
+            res_bk = db.get_reservation_bucket_key(
+                task_id,
+                bus_dir=self.config.bus_dir,
+                busy_timeout_ms=self._current_busy_timeout_ms(),
+            )
+            if res_bk is not None:
+                return res_bk
+        except Exception:
+            pass
+        b = quota.resolve_model_quota_bucket(runner, model)
+        return b.key if b is not None else None
+
     def execute_task(self, row: dict[str, Any], lease: LockLease | None = None) -> None:
         if str(row.get("runner")) == "file":
             assert lease is not None
@@ -1735,6 +1784,7 @@ class GCmcpWorker:
         note: str | None = None
         is_auto_routed = row.get("routing_decision") is not None
         prestart_blocked = False
+        launch_gate_ever_released = False
         last_retry_after: float | None = None
         task_tmp_dir: Path | None = None
         task_tmp_identity: tuple[int, int] | None = None
@@ -1793,22 +1843,16 @@ class GCmcpWorker:
                 )
             runner.validate_task(task, policy)
 
-            if is_auto_routed:
+            def _recheck_prestart_gate() -> tuple[bool, str | None]:
                 rd = row.get("routing_decision") if isinstance(row.get("routing_decision"), dict) else {}
                 rt_profile_name = str(rd.get("profile") or "code_review")
-                rt_bucket_key: tuple[str, str, str] | None = None
-                raw_b = rd.get("bucket")
-                if isinstance(raw_b, dict) and raw_b.get("provider") and raw_b.get("limit_id"):
-                    rt_bucket_key = (
-                        str(raw_b["provider"]),
-                        str(raw_b.get("account_scope") or quota.DEFAULT_ACCOUNT_SCOPE),
-                        str(raw_b["limit_id"]),
-                    )
+                rt_bucket_key = self._extract_routing_bucket_key(row, task.task_id, task.runner, task.model)
                 try:
                     rt_snapshots, _rt_res, rt_cooldowns, _rt_inf = db.get_routing_state(
                         bus_dir=self.config.bus_dir,
+                        busy_timeout_ms=self._current_busy_timeout_ms(),
                     )
-                    gate_ok, gate_reason = routing.check_prestart_hard_gate(
+                    return routing.check_prestart_hard_gate(
                         now=datetime.now(timezone.utc),
                         runner=task.runner,
                         model=task.model,
@@ -1822,9 +1866,10 @@ class GCmcpWorker:
                         effort=task.effort,
                     )
                 except Exception as exc:
-                    gate_ok = False
-                    gate_reason = f"routing_state_read_error:{exc}"
+                    return False, f"routing_state_read_error:{exc}"
 
+            if is_auto_routed:
+                gate_ok, gate_reason = _recheck_prestart_gate()
                 if not gate_ok:
                     prestart_blocked = True
                     status = "failed"
@@ -2079,8 +2124,21 @@ class GCmcpWorker:
                         if self._shutdown.is_set() or cancel_evt.is_set():
                             cancelled = True
                         else:
-                            os.write(gate_w, b"G")
-                            gate_released = True
+                            if is_auto_routed:
+                                gate_ok, gate_reason = _recheck_prestart_gate()
+                                if not gate_ok:
+                                    prestart_blocked = True
+                                    status = "failed"
+                                    exit_code = 1
+                                    failure_class = "prestart_gate_blocked"
+                                    summary = (
+                                        f"Pre-start hard gate blocked auto-routed task "
+                                        f"({task.runner}/{task.model or 'default'}): {gate_reason or 'gate_failed'}"
+                                    )
+                            if not prestart_blocked:
+                                os.write(gate_w, b"G")
+                                gate_released = True
+                                launch_gate_ever_released = True
                     except Exception as exc:
                         logger.error("Failed persisting child_pgid before releasing launch gate for %s: %s", task.task_id, exc)
                         raise
@@ -2250,7 +2308,8 @@ class GCmcpWorker:
                     break
 
                 if (
-                    not cancelled
+                    not prestart_blocked
+                    and not cancelled
                     and not timed_out
                     and not idle_timed_out
                     and not root_idle_timed_out
@@ -2282,7 +2341,9 @@ class GCmcpWorker:
                         new_session_confirmed = True
                 token_usage = parsed.token_usage
                 denied_actions = parsed.denied_actions
-                if cancelled:
+                if prestart_blocked:
+                    pass
+                elif cancelled:
                     status = "cancelled"
                     exit_code = proc_rc if proc_rc is not None else -15
                     failure_class = "cancelled"
@@ -2423,20 +2484,7 @@ class GCmcpWorker:
             )
             ro_payload: dict[str, Any] | None = None
             if not prestart_blocked:
-                ro_bkey: tuple[str, str, str] | None = None
-                rd = row.get("routing_decision") if isinstance(row.get("routing_decision"), dict) else None
-                if rd is not None:
-                    raw_b = rd.get("bucket")
-                    if isinstance(raw_b, dict) and raw_b.get("provider") and raw_b.get("limit_id"):
-                        ro_bkey = (
-                            str(raw_b["provider"]),
-                            str(raw_b.get("account_scope") or quota.DEFAULT_ACCOUNT_SCOPE),
-                            str(raw_b["limit_id"]),
-                        )
-                if ro_bkey is None:
-                    b = quota.resolve_model_quota_bucket(task.runner, task.model)
-                    if b is not None:
-                        ro_bkey = b.key
+                ro_bkey = self._extract_routing_bucket_key(row, task.task_id, task.runner, task.model)
                 if ro_bkey is not None:
                     eff_fc = failure_class or ("ok" if status == "done" else "runtime_error")
                     exh_win: int | None = None
@@ -2471,6 +2519,7 @@ class GCmcpWorker:
                     "effective_write_policy": effective_wp,
                     "policy_domain": policy_domain,
                     "routing_outcome": ro_payload,
+                    "release_reservation_immediately": not launch_gate_ever_released,
                 }
             )
             if not prestart_blocked:

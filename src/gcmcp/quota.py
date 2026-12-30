@@ -20,9 +20,30 @@ QuotaState = Literal["known", "disabled", "unknown"]
 
 _PERCENT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%?\s*$")
 _RETRY_AFTER_RE = re.compile(
-    r"(?:retry[-_\s]?after\s*[:=]\s*|(?:try\s+again|retry)\s+in\s+)(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|m|min|mins|minute|minutes|s|sec|secs|second|seconds)?\b",
+    r"(?:retry[-_\s]?after\s*[:=]\s*|(?:try\s+again|retry)\s+in\s+)(\d+(?:\.\d+)?)(?:\s*([a-zA-Z]+))?(?![a-zA-Z0-9_])(?!\s*\d)",
     re.IGNORECASE,
 )
+_RETRY_UNIT_MULTIPLIERS: dict[str, float] = {
+    "": 1.0,
+    "s": 1.0,
+    "sec": 1.0,
+    "secs": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "m": 60.0,
+    "min": 60.0,
+    "mins": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hrs": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+}
+
+# Bounded clock skew for runner-writable telemetry (reject future-dated timestamps beyond 60s).
+MAX_TELEMETRY_FUTURE_SKEW_SECONDS = 60.0
 
 # Conservative defaults for read-only Codex session scanning (no auth files, no prompt exposure).
 DEFAULT_CODEX_MAX_FILES = 64
@@ -180,11 +201,11 @@ def parse_retry_after_seconds(text: str | None, *, minimum: float = 1.0, maximum
         return None
     if not math.isfinite(val) or val <= 0:
         return None
-    unit = (match.group(2) or "s").lower()
-    if unit in ("m", "min", "mins", "minute", "minutes"):
-        val *= 60.0
-    elif unit in ("h", "hr", "hrs", "hour", "hours"):
-        val *= 3600.0
+    unit = (match.group(2) or "").lower()
+    mult = _RETRY_UNIT_MULTIPLIERS.get(unit)
+    if mult is None:
+        return None
+    val *= mult
     return max(minimum, min(maximum, val))
 
 
@@ -536,6 +557,9 @@ def collect_codex_quota_snapshots(
                         limit_id = "codex"
 
                     obs_dt = parse_utc_iso(obj.get("timestamp")) or fallback_dt
+                    # Reject future-dated telemetry beyond bounded clock skew (R2-P1-08).
+                    if obs_dt > ref_now + timedelta(seconds=MAX_TELEMETRY_FUTURE_SKEW_SECONDS):
+                        continue
                     obs_iso = format_utc_iso(obs_dt)
                     bucket = QuotaBucket(provider="codex", account_scope=account_scope, limit_id=limit_id)
 

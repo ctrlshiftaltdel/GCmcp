@@ -245,6 +245,8 @@ class RouteEvaluation:
             "model": sel.candidate.model,
             "effort": sel.candidate.effort,
             "bucket": sel.candidate.bucket.label,
+            "bucket_key": list(sel.candidate.bucket.key),
+            "bucket_info": sel.candidate.bucket.to_dict(),
             "tier": sel.tier,
             "score": round(sel.score, 6) if sel.score is not None else None,
             "score_5h": round(sel.score_5h, 6) if sel.score_5h is not None else None,
@@ -907,6 +909,7 @@ def check_prestart_hard_gate(
                 c.runner == runner
                 and c.model == (model or "")
                 and (c.effort or None) == (effort or None)
+                and (bucket_key is None or c.bucket.key == bucket_key)
                 for c in eff_profile.candidates
             )
             if not matched:

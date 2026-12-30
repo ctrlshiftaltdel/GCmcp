@@ -1057,14 +1057,16 @@ def test_p1_06_auth_error_not_cleared_by_version_or_empty_usage_probe(tmp_path: 
     assert ("codex", "default", "codex") in cds and cds[("codex", "default", "codex")].reason == "auth_error"
     assert ("agy", "default", "gemini") in cds and cds[("agy", "default", "gemini")].reason == "auth_error"
 
-    # Authenticated agy usage rows clear agy/gemini auth_error
+    # Authenticated agy usage rows observed AFTER auth_error clear agy/gemini auth_error
+    post_auth_iso = _iso(datetime.now(timezone.utc) + timedelta(seconds=5))
     w._collect_and_persist_provider_quota(
         AgyRunner(),
         {
             "available": True,
             "usage": [{"group": "Gemini", "metric": "5h Quota", "remaining": "80%", "reset_at": _iso(datetime.now(timezone.utc) + timedelta(hours=2))}],
         },
-        now_iso=now_iso,
+        now_iso=post_auth_iso,
+        probe_started_at=post_auth_iso,
     )
     _s, _r, cds2, _i = db.get_routing_state(bus_dir=bus)
     assert ("agy", "default", "gemini") not in cds2
@@ -1277,8 +1279,525 @@ def test_p1_12_and_p2_07_malformed_reset_preserves_zero_pct_and_retry_after_unit
     assert any("quota_5h_at_or_below_floor" in r for r in by_m["gemini-4-neon-xhigh"].reasons)
     assert by_m["gemini-4-neon-xhigh"].refresh_required is True
 
-    # P2-07: Retry-After unit parsing
+    # P2-07: Retry-After unit parsing (valid + strict rejection of bogus/compound units)
     assert quota.parse_retry_after_seconds("Please retry in 5 minutes") == pytest.approx(300.0)
     assert quota.parse_retry_after_seconds("Retry-After: 2h") == pytest.approx(7200.0)
     assert quota.parse_retry_after_seconds("try again in 45s") == pytest.approx(45.0)
+    assert quota.parse_retry_after_seconds("Retry-After: 5 bananas") is None
+    assert quota.parse_retry_after_seconds("retry in 1m30s") is None
 
+
+# ---------------------------------------------------------------------------
+# 7. Adversarial Review Round 2 Regression Tests (R2-P1-01 .. R2-P1-08)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_01_custom_bucket_key_persisted_and_extracted(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    now = datetime(2026, 12, 30, 2, 0, tzinfo=timezone.utc)
+    r5 = _iso(now + timedelta(hours=3))
+    rw = _iso(now + timedelta(days=3))
+
+    custom_bucket = quota.QuotaBucket(provider="codex", account_scope="work", limit_id="codex")
+    custom_profile = routing.ProfileConfig(
+        name="code_review",
+        candidates=(
+            routing.RouteCandidate(
+                runner="codex",
+                model="gpt-6.3-astra",
+                effort="medium",
+                bucket_provider="codex",
+                bucket_limit_id="codex",
+                account_scope="work",
+            ),
+        ),
+    )
+    cfg = routing.RoutingConfig(enabled=True, profiles={"code_review": custom_profile})
+    db.upsert_quota_snapshots(
+        {
+            custom_bucket.key: {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 85.0, r5, _iso(now), "known", "test"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 90.0, rw, _iso(now), "known", "test"),
+            },
+        },
+        bus_dir=bus,
+        now_iso=_iso(now),
+    )
+
+    row, _, ev = db.enqueue_auto_routed_task(
+        task_profile="code_review",
+        prompt="custom bucket",
+        cwd=str(tmp_path),
+        mode="read_only",
+        approval_mode="default",
+        group_id=None,
+        parent_task_id=None,
+        client_request_id="r2-p1-01",
+        write_policy="readonly",
+        timeout_seconds=None,
+        routing_config=cfg,
+        capabilities=_sample_caps(),
+        worker_alive=True,
+        now=now,
+        bus_dir=bus,
+    )
+    assert row is not None and ev is not None
+    rd = row["routing_decision"]
+    assert rd["bucket_key"] == ["codex", "work", "codex"]
+    assert rd["bucket_info"]["account_scope"] == "work"
+
+    w = worker.GCmcpWorker(worker_config=cfg_mod.WorkerConfig(bus_dir=bus))
+    assert w._extract_routing_bucket_key(row, row["id"], "codex", "gpt-6.3-astra") == ("codex", "work", "codex")
+
+    # Legacy string-only decision falls back to quota_reservations bucket key
+    legacy_row = dict(row)
+    legacy_row["routing_decision"] = {"profile": "code_review", "bucket": "codex/codex"}
+    assert w._extract_routing_bucket_key(legacy_row, row["id"], "codex", "gpt-6.3-astra") == ("codex", "work", "codex")
+
+    # Prestart gate rejects mismatched bucket_key
+    ok, reason = routing.check_prestart_hard_gate(
+        now=now,
+        runner="codex",
+        model="gpt-6.3-astra",
+        profile_config=custom_profile,
+        snapshots={},
+        cooldowns={},
+        draining=False,
+        routing_config=cfg,
+        profile_name="code_review",
+        bucket_key=("codex", "default", "codex"),
+        effort="medium",
+    )
+    assert ok is False and reason == "candidate_not_in_profile"
+
+
+def test_r2_p1_02_running_cancel_keeps_reservation_until_reconcile(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    now = datetime.now(timezone.utc)
+    r5 = _iso(now + timedelta(hours=3))
+    rw = _iso(now + timedelta(days=3))
+    cfg = routing.default_routing_config(enabled=True)
+    db.upsert_quota_snapshots(
+        {
+            ("codex", "default", "codex"): {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 90.0, r5, _iso(now), "known", "test"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 90.0, rw, _iso(now), "known", "test"),
+            },
+        },
+        bus_dir=bus,
+        now_iso=_iso(now),
+    )
+
+    r1, _, _ = db.enqueue_auto_routed_task(
+        task_profile="code_review",
+        prompt="running cancel",
+        cwd=str(tmp_path),
+        mode="read_only",
+        approval_mode="default",
+        group_id=None,
+        parent_task_id=None,
+        client_request_id="r2-p1-02-a",
+        write_policy="readonly",
+        timeout_seconds=None,
+        routing_config=cfg,
+        capabilities=_sample_caps(),
+        worker_alive=True,
+        now=now,
+        bus_dir=bus,
+    )
+    assert r1 is not None
+    db.claim_next_task(bus_dir=bus)
+    # Cancelled AFTER launch gate opened -> must remain reserved (awaiting_reconcile)
+    db.complete_task(
+        task_id=r1["id"],
+        status="cancelled",
+        exit_code=-15,
+        summary="cancelled while running",
+        failure_class="cancelled",
+        release_reservation_immediately=False,
+        bus_dir=bus,
+    )
+    _s, res_after_running_cancel, _c, _i = db.get_routing_state(bus_dir=bus)
+    assert len(res_after_running_cancel) == 1
+    assert res_after_running_cancel[0].task_id == r1["id"]
+
+    # Cancelled BEFORE launch gate opened -> released immediately
+    r2, _, _ = db.enqueue_auto_routed_task(
+        task_profile="code_review",
+        prompt="prelaunch cancel",
+        cwd=str(tmp_path),
+        mode="read_only",
+        approval_mode="default",
+        group_id=None,
+        parent_task_id=None,
+        client_request_id="r2-p1-02-b",
+        write_policy="readonly",
+        timeout_seconds=None,
+        routing_config=cfg,
+        capabilities=_sample_caps(),
+        worker_alive=True,
+        now=now,
+        bus_dir=bus,
+    )
+    assert r2 is not None
+    db.claim_next_task(bus_dir=bus)
+    db.complete_task(
+        task_id=r2["id"],
+        status="cancelled",
+        exit_code=-15,
+        summary="cancelled before launch",
+        failure_class="cancelled",
+        release_reservation_immediately=True,
+        bus_dir=bus,
+    )
+    _s, res_after_prelaunch_cancel, _c, _i = db.get_routing_state(bus_dir=bus)
+    assert [r.task_id for r in res_after_prelaunch_cancel] == [r1["id"]]
+
+
+def test_r2_p1_03_weekly_exhausted_sentinel_does_not_borrow_5h_reset(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    now = datetime.now(timezone.utc)
+    reset_5h_soon = _iso(now + timedelta(seconds=20))
+
+    # Only 5h window exists in DB
+    db.upsert_quota_snapshots(
+        {
+            ("agy", "default", "gemini"): {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 80.0, reset_5h_soon, _iso(now), "known", "test"),
+            },
+        },
+        bus_dir=bus,
+        now_iso=_iso(now),
+    )
+
+    # Weekly quota_exhausted must NOT use 5h reset_at (20s) and must persist weekly last_known_exhausted=1
+    db.apply_task_routing_outcome(
+        bucket_key=("agy", "default", "gemini"),
+        failure_class="quota_exhausted",
+        exhausted_window_seconds=quota.WINDOW_WEEK_SECONDS,
+        bus_dir=bus,
+    )
+    snaps, _r, cds, _i = db.get_routing_state(bus_dir=bus)
+    cd = cds[("agy", "default", "gemini")]
+    assert cd.reason == "quota_exhausted"
+    until_dt = quota.parse_utc_iso(cd.until_at)
+    assert until_dt is not None
+    assert (until_dt - now).total_seconds() >= 250.0  # default fallback (~300s), NOT 20s!
+
+    # A subsequent healthy 5h update must NOT clear the weekly last_known_exhausted sentinel
+    post_iso = _iso(now + timedelta(seconds=5))
+    db.upsert_quota_snapshots(
+        {
+            ("agy", "default", "gemini"): {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 85.0, reset_5h_soon, post_iso, "known", "test"),
+            },
+        },
+        bus_dir=bus,
+        now_iso=post_iso,
+    )
+    snaps2, _r2, _cds2, _i2 = db.get_routing_state(bus_dir=bus)
+    assert snaps2[("agy", "default", "gemini")].last_known_exhausted is True
+
+
+def test_r2_p1_04_cooldown_monotonic_deadline_preserved_on_severity_upgrade(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    now = datetime.now(timezone.utc)
+
+    db.apply_task_routing_outcome(
+        bucket_key=("codex", "default", "codex"),
+        failure_class="rate_limited",
+        retry_after_seconds=7200.0,
+        bus_dir=bus,
+    )
+    db.apply_task_routing_outcome(
+        bucket_key=("codex", "default", "codex"),
+        failure_class="quota_exhausted",
+        bus_dir=bus,
+    )
+    _s, _r, cds, _i = db.get_routing_state(bus_dir=bus)
+    cd = cds[("codex", "default", "codex")]
+    assert cd.reason == "quota_exhausted"
+    until_dt = quota.parse_utc_iso(cd.until_at)
+    assert until_dt is not None
+    assert (until_dt - now).total_seconds() >= 7000.0
+
+
+def test_r2_p1_05_reset_due_mono_preserved_across_lead_buffer_and_db_error(tmp_path: Path) -> None:
+    import sqlite3
+
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    w = worker.GCmcpWorker(worker_config=cfg_mod.WorkerConfig(bus_dir=bus, capabilities_interval=300.0))
+    now_mono = time.monotonic()
+    for r in w.registry.all():
+        w._provider_last_probe_mono[r.name] = now_mono - 30.0
+    w._provider_reset_due_mono["agy"] = now_mono + 2.5
+
+    # Empty provider_events (during 3s lead buffer after reset_at) must NOT pop reset_due_mono
+    with patch.object(db, "earliest_next_quota_events_by_provider", return_value={}):
+        wait_s = w._compute_next_probe_wait_seconds()
+        assert "agy" in w._provider_reset_due_mono
+        assert wait_s <= 3.5
+
+    # Transient SQLite error must NOT pop reset_due_mono either
+    with patch.object(db, "earliest_next_quota_events_by_provider", side_effect=sqlite3.OperationalError("locked")):
+        wait_s2 = w._compute_next_probe_wait_seconds()
+        assert "agy" in w._provider_reset_due_mono
+        assert wait_s2 <= 3.5
+
+
+def test_r2_p1_06_stale_or_unknown_probe_cannot_clear_newer_auth_error(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    bkey = ("agy", "default", "gemini")
+    t_before = _iso(datetime.now(timezone.utc) - timedelta(seconds=30))
+    db.record_route_cooldown(bkey, reason="auth_error", until_at=None, bus_dir=bus)
+    t_after = _iso(datetime.now(timezone.utc) + timedelta(seconds=30))
+    r5 = _iso(datetime.now(timezone.utc) + timedelta(hours=2))
+
+    # 1. Stale probe started BEFORE auth_error MUST NOT clear it
+    db.upsert_quota_snapshots(
+        {bkey: {quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 90.0, r5, t_before, "known", "agy_usage")}},
+        bus_dir=bus,
+        now_iso=t_before,
+        clear_auth_error_buckets={bkey},
+        probe_started_at=t_before,
+    )
+    _s, _r, cds1, _i = db.get_routing_state(bus_dir=bus)
+    assert bkey in cds1 and cds1[bkey].reason == "auth_error"
+
+    # 2. Unknown-only probe started AFTER auth_error MUST NOT clear it
+    db.upsert_quota_snapshots(
+        {bkey: {quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, None, None, t_after, "unknown", "agy_usage")}},
+        bus_dir=bus,
+        now_iso=t_after,
+        clear_auth_error_buckets={bkey},
+        probe_started_at=t_after,
+    )
+    _s, _r, cds2, _i = db.get_routing_state(bus_dir=bus)
+    assert bkey in cds2 and cds2[bkey].reason == "auth_error"
+
+    # 3. Authoritative known probe started AFTER auth_error DOES clear it
+    t_after2 = _iso(datetime.now(timezone.utc) + timedelta(seconds=45))
+    db.upsert_quota_snapshots(
+        {bkey: {quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 95.0, r5, t_after2, "known", "agy_usage")}},
+        bus_dir=bus,
+        now_iso=t_after2,
+        clear_auth_error_buckets={bkey},
+        probe_started_at=t_after2,
+    )
+    _s, _r, cds3, _i = db.get_routing_state(bus_dir=bus)
+    assert bkey not in cds3
+
+
+def test_r2_p1_07_prestart_gate_rechecked_at_launch_gate_and_missing_db_fails_closed(tmp_path: Path) -> None:
+    from gcmcp.runners import RunnerRegistry
+    from gcmcp.runners.base import BuiltCommand, FailureClassification, RunnerPreparationPlan
+
+    # Missing bus.db must fail closed when read_only_conn=False
+    with pytest.raises(FileNotFoundError):
+        db.get_routing_state(bus_dir=tmp_path / "nonexistent_bus", read_only_conn=False)
+
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".git").mkdir()
+    now = datetime.now(timezone.utc)
+    r5 = _iso(now + timedelta(hours=3))
+    rw = _iso(now + timedelta(days=3))
+    cfg = routing.default_routing_config(enabled=True)
+    db.upsert_quota_snapshots(
+        {
+            ("codex", "default", "codex"): {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 90.0, r5, _iso(now), "known", "test"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 90.0, rw, _iso(now), "known", "test"),
+            },
+        },
+        bus_dir=bus,
+        now_iso=_iso(now),
+    )
+
+    marker = tmp_path / "should_not_run.txt"
+
+    class _DummyParser:
+        def feed_line(self, line: str, *, stream: str) -> Any:
+            del line, stream
+            return None
+
+        def finalize(self, *, exit_code: int | None, aux_files: Any, prefer_error: bool) -> ParsedRunResult:
+            del exit_code, aux_files, prefer_error
+            return ParsedRunResult(summary="(no output)")
+
+    class _LateGateRunner:
+        name = "codex"
+        pool_type = "agent"
+
+        def validate_task(self, task: Any, policy: Any) -> None:
+            del task, policy
+
+        def plan_preparation(self, task: Any, policy: Any, task_tmp_dir: Path, base_env: dict[str, str]) -> RunnerPreparationPlan:
+            del task, policy, task_tmp_dir
+            return RunnerPreparationPlan(child_env=dict(base_env))
+
+        def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+            del plan
+            # Cooldown arrives AFTER initial pre-start check, BEFORE launch gate release!
+            db.record_route_cooldown(
+                ("codex", "default", "codex"),
+                reason="rate_limited",
+                until_at=_iso(datetime.now(timezone.utc) + timedelta(minutes=5)),
+                bus_dir=bus,
+            )
+
+        def build_command(self, task: Any, policy: Any, task_tmp_dir: Path, plan: RunnerPreparationPlan) -> BuiltCommand:
+            del task, policy, task_tmp_dir, plan
+            return BuiltCommand(argv=["/bin/sh", "-c", f"echo ran > {marker}"])
+
+        def create_stream_parser(self) -> _DummyParser:
+            return _DummyParser()
+
+        def classify_failure(self, *, exit_code: int | None, parsed: ParsedRunResult, stderr_tail: str) -> FailureClassification:
+            del exit_code, parsed, stderr_tail
+            return FailureClassification(failure_class="runtime_error")
+
+    row, _, _ = db.enqueue_auto_routed_task(
+        task_profile="code_review",
+        prompt="late gate check",
+        cwd=str(proj),
+        mode="full",
+        approval_mode="default",
+        group_id=None,
+        parent_task_id=None,
+        client_request_id="r2-p1-07",
+        write_policy="host",
+        timeout_seconds=None,
+        routing_config=cfg,
+        capabilities=_sample_caps(),
+        worker_alive=True,
+        now=now,
+        bus_dir=bus,
+    )
+    assert row is not None
+    claimed = db.claim_next_task(bus_dir=bus)
+    assert claimed is not None
+
+    reg = RunnerRegistry()
+    reg.register(_LateGateRunner())  # type: ignore[arg-type]
+    w = worker.GCmcpWorker(
+        worker_config=cfg_mod.WorkerConfig(bus_dir=bus),
+        isolation_config=worker.isolation.IsolationConfig(
+            allowed_project_roots=(str(proj),),
+            host_allowed_roots=(str(proj),),
+            allow_host_policy=True,
+            max_policy="host",
+        ),
+        registry=reg,
+    )
+    w._routing_config = cfg
+    w.execute_task(claimed)
+
+    final = db.get_task(row["id"], bus_dir=bus)
+    assert final is not None
+    assert final["status"] == "failed"
+    assert final["failure_class"] == "prestart_gate_blocked", final.get("summary")
+    assert not marker.exists()
+    # Reservation must be released immediately because launch gate never opened
+    _s, res_after, _c, _i = db.get_routing_state(bus_dir=bus)
+    assert res_after == []
+
+
+def test_r2_p1_08_future_codex_telemetry_rejected_and_quarantined(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 30, 2, 0, tzinfo=timezone.utc)
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    r5 = int((now + timedelta(hours=3)).timestamp())
+    rw = int((now + timedelta(days=3)).timestamp())
+
+    # Spoofed future-dated (+1 day) 100% event alongside legitimate current 20% event
+    (sessions / "rollout-mixed.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "timestamp": _iso(now + timedelta(days=1)),
+                        "payload": {
+                            "type": "token_count",
+                            "rate_limits": {
+                                "limit_id": "codex",
+                                "primary": {"used_percent": 0.0, "window_minutes": 300, "resets_at": r5},
+                                "secondary": {"used_percent": 0.0, "window_minutes": 10080, "resets_at": rw},
+                            },
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "event_msg",
+                        "timestamp": _iso(now - timedelta(seconds=10)),
+                        "payload": {
+                            "type": "token_count",
+                            "rate_limits": {
+                                "limit_id": "codex",
+                                "primary": {"used_percent": 80.0, "window_minutes": 300, "resets_at": r5},
+                                "secondary": {"used_percent": 70.0, "window_minutes": 10080, "resets_at": rw},
+                            },
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    snaps = quota.collect_codex_quota_snapshots([sessions], now=now)
+    assert snaps[("codex", "default", "codex")][quota.WINDOW_5H_SECONDS].remaining_pct == pytest.approx(20.0)
+
+    # DB layer also rejects future-dated codex_session_jsonl and prevents stale regression
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    bkey = ("codex", "default", "codex")
+    r5_iso = _iso(now + timedelta(hours=3))
+    db.upsert_quota_snapshots(
+        {
+            bkey: {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(
+                    quota.WINDOW_5H_SECONDS, 20.0, r5_iso, _iso(now), "known", "codex_session_jsonl"
+                ),
+            }
+        },
+        bus_dir=bus,
+        now_iso=_iso(now),
+    )
+    # Attempt to inject future-dated (+1 day) 100% snapshot -> ignored!
+    db.upsert_quota_snapshots(
+        {
+            bkey: {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(
+                    quota.WINDOW_5H_SECONDS, 100.0, r5_iso, _iso(now + timedelta(days=1)), "known", "codex_session_jsonl"
+                ),
+            }
+        },
+        bus_dir=bus,
+        now_iso=_iso(now),
+    )
+    # Attempt to inject older (-5 min) 99% snapshot -> ignored!
+    db.upsert_quota_snapshots(
+        {
+            bkey: {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(
+                    quota.WINDOW_5H_SECONDS, 99.0, r5_iso, _iso(now - timedelta(minutes=5)), "known", "codex_session_jsonl"
+                ),
+            }
+        },
+        bus_dir=bus,
+        now_iso=_iso(now),
+    )
+    stored, _r, _c, _i = db.get_routing_state(bus_dir=bus)
+    assert stored[bkey].windows[quota.WINDOW_5H_SECONDS].remaining_pct == pytest.approx(20.0)

@@ -1571,6 +1571,7 @@ def complete_task(
     effective_write_policy: str | None = None,
     policy_domain: str | None = None,
     routing_outcome: dict[str, Any] | None = None,
+    release_reservation_immediately: bool = False,
     bus_dir: str | Path | None = None,
     busy_timeout_ms: int = 15000,
 ) -> bool:
@@ -1650,7 +1651,7 @@ def complete_task(
                         (task_id,),
                     ).fetchone()
                     if res_row is not None:
-                        if clean_fc == "prestart_gate_blocked" or status == "cancelled":
+                        if clean_fc == "prestart_gate_blocked" or release_reservation_immediately:
                             conn.execute(
                                 """
                                 UPDATE quota_reservations
@@ -3496,6 +3497,26 @@ def _load_routing_state_conn(
     return snapshots, reservations, cooldowns, inflight_by_bucket
 
 
+def get_reservation_bucket_key(
+    task_id: str,
+    *,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 5000,
+) -> tuple[str, str, str] | None:
+    """Look up the persisted quota bucket key for an auto-routed task from quota_reservations."""
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return None
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        row = conn.execute(
+            "SELECT provider, account_scope, limit_id FROM quota_reservations WHERE task_id = ? LIMIT 1;",
+            (task_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return (str(row["provider"]), str(row["account_scope"]), str(row["limit_id"]))
+
+
 def get_routing_state(
     *,
     bus_dir: str | Path | None = None,
@@ -3508,8 +3529,11 @@ def get_routing_state(
 ]:
     """Read a consistent routing state snapshot (snapshots, reservations, cooldowns, inflight counts)."""
     resolved_bus = get_bus_dir(bus_dir)
-    if not (resolved_bus / "bus.db").is_file():
-        return {}, [], {}, {}
+    db_file = resolved_bus / "bus.db"
+    if not db_file.is_file():
+        if read_only_conn:
+            return {}, [], {}, {}
+        raise FileNotFoundError(f"Missing Worker routing database: {db_file}")
     conn_ctx = _db_conn_readonly(resolved_bus) if read_only_conn else _db_conn(resolved_bus)
     try:
         with conn_ctx as conn:
@@ -3531,13 +3555,18 @@ def upsert_quota_snapshots(
     *,
     bus_dir: str | Path | None = None,
     now_iso: str | None = None,
+    clear_auth_error_buckets: set[tuple[str, str, str]] | None = None,
+    probe_started_at: str | None = None,
 ) -> int:
-    """Persist normalized quota windows, maintain monotonic versions, and reconcile awaiting reservations."""
+    """Persist normalized quota windows, maintain monotonic versions, reconcile awaiting reservations, and conditionally clear auth_error."""
     if not snapshots_by_bucket:
         return 0
     resolved_bus = get_bus_dir(bus_dir)
     _ensure_db_initialized(resolved_bus)
     ts = now_iso or utc_now_iso()
+    now_dt = quota.parse_utc_iso(ts) or datetime.now(timezone.utc)
+    future_cutoff = now_dt + timedelta(seconds=quota.MAX_TELEMETRY_FUTURE_SKEW_SECONDS)
+    probe_start_dt = quota.parse_utc_iso(probe_started_at) if probe_started_at else None
     reconciled_total = 0
 
     with _db_conn(resolved_bus) as conn:
@@ -3548,6 +3577,15 @@ def upsert_quota_snapshots(
                     continue
                 trusted_updates_by_window: dict[int, tuple[int, str]] = {}
                 for window_seconds, win in win_map.items():
+                    new_obs_dt = quota.parse_utc_iso(win.observed_at)
+                    # Reject future-dated runner-writable telemetry beyond bounded clock skew (R2-P1-08).
+                    if (
+                        win.source == "codex_session_jsonl"
+                        and new_obs_dt is not None
+                        and new_obs_dt > future_cutoff
+                    ):
+                        continue
+
                     existing = conn.execute(
                         """
                         SELECT remaining_pct, reset_at, observed_at, state, source,
@@ -3559,16 +3597,19 @@ def upsert_quota_snapshots(
                         (provider, account_scope, limit_id, int(window_seconds)),
                     ).fetchone()
 
-                    new_obs_dt = quota.parse_utc_iso(win.observed_at)
                     old_obs_dt = quota.parse_utc_iso(existing["observed_at"]) if existing is not None else None
+                    old_is_implausible_future = old_obs_dt is not None and old_obs_dt > future_cutoff
 
-                    # Do not let an older or identical Codex session file regress or falsely reconcile.
+                    # Reject stale observations consistently across providers (ignoring quarantined future timestamps) (R2-P1-06/08).
                     if (
                         existing is not None
-                        and win.source == "codex_session_jsonl"
+                        and not old_is_implausible_future
                         and new_obs_dt is not None
                         and old_obs_dt is not None
-                        and new_obs_dt <= old_obs_dt
+                        and (
+                            new_obs_dt < old_obs_dt
+                            or (win.source == "codex_session_jsonl" and new_obs_dt == old_obs_dt)
+                        )
                     ):
                         continue
 
@@ -3590,8 +3631,11 @@ def upsert_quota_snapshots(
                     else:
                         old_ver = int(existing["observation_version"] or 1)
                         obs_advanced = (
-                            new_obs_dt is not None
-                            and (old_obs_dt is None or new_obs_dt > old_obs_dt)
+                            old_is_implausible_future
+                            or (
+                                new_obs_dt is not None
+                                and (old_obs_dt is None or new_obs_dt > old_obs_dt)
+                            )
                         )
                         val_changed = (
                             win.remaining_pct != existing["remaining_pct"]
@@ -3639,6 +3683,35 @@ def upsert_quota_snapshots(
                     )
                     if is_newer_trusted:
                         trusted_updates_by_window[int(window_seconds)] = (new_version, win.observed_at)
+
+                # Conditional auth_error recovery inside the SAME transaction (R2-P1-06):
+                # requires at least one trusted (known/disabled) window AND causal probe_started_at > cooldown.updated_at.
+                bkey = (provider, account_scope, limit_id)
+                if (
+                    clear_auth_error_buckets is not None
+                    and bkey in clear_auth_error_buckets
+                    and any(w.state in ("known", "disabled") for w in win_map.values())
+                ):
+                    cd_row = conn.execute(
+                        """
+                        SELECT reason, updated_at
+                        FROM route_cooldowns
+                        WHERE provider = ? AND account_scope = ? AND limit_id = ? AND reason = 'auth_error'
+                        LIMIT 1;
+                        """,
+                        (provider, account_scope, limit_id),
+                    ).fetchone()
+                    if cd_row is not None:
+                        cd_upd_dt = quota.parse_utc_iso(cd_row["updated_at"])
+                        eff_start_dt = probe_start_dt or now_dt
+                        if cd_upd_dt is None or eff_start_dt > cd_upd_dt:
+                            conn.execute(
+                                """
+                                DELETE FROM route_cooldowns
+                                WHERE provider = ? AND account_scope = ? AND limit_id = ? AND reason = 'auth_error';
+                                """,
+                                (provider, account_scope, limit_id),
+                            )
 
                 # Independent per-window reconciliation with causal observed_at >= completed_at check (P1-03).
                 if trusted_updates_by_window:
@@ -3901,37 +3974,52 @@ def _apply_task_routing_outcome_conn(
     if failure_class not in ("rate_limited", "quota_exhausted", "auth_error"):
         return
 
-    # Always persist durable exhaustion history for quota_exhausted even without a prior snapshot (P1-08).
+    # Always persist durable per-window exhaustion history for quota_exhausted (P1-08 / R2-P1-03).
     if failure_class == "quota_exhausted":
-        snap_rows = conn.execute(
-            """
-            SELECT window_seconds, reset_at
-            FROM quota_snapshots
-            WHERE provider = ? AND account_scope = ? AND limit_id = ?;
-            """,
-            (provider, account_scope, limit_id),
-        ).fetchall()
-        if snap_rows:
-            conn.execute(
-                """
-                UPDATE quota_snapshots
-                SET last_known_exhausted = 1, updated_at = ?
-                WHERE provider = ? AND account_scope = ? AND limit_id = ?;
-                """,
-                (ts, provider, account_scope, limit_id),
-            )
-        else:
-            sentinel_win = exhausted_window_seconds or quota.WINDOW_5H_SECONDS
+        if exhausted_window_seconds is not None:
+            # Upsert sentinel for the exact exhausted window even when sibling rows exist!
             conn.execute(
                 """
                 INSERT INTO quota_snapshots (
                     provider, account_scope, limit_id, window_seconds,
                     remaining_pct, reset_at, observed_at, state, source,
                     observation_version, last_known_exhausted, updated_at
-                ) VALUES (?, ?, ?, ?, NULL, NULL, ?, 'unknown', 'runner_quota_exhausted', 1, 1, ?);
+                ) VALUES (?, ?, ?, ?, NULL, NULL, ?, 'unknown', 'runner_quota_exhausted', 1, 1, ?)
+                ON CONFLICT(provider, account_scope, limit_id, window_seconds) DO UPDATE SET
+                    last_known_exhausted = 1,
+                    updated_at = excluded.updated_at;
                 """,
-                (provider, account_scope, limit_id, int(sentinel_win), ts, ts),
+                (provider, account_scope, limit_id, int(exhausted_window_seconds), ts, ts),
             )
+        else:
+            snap_rows = conn.execute(
+                """
+                SELECT window_seconds
+                FROM quota_snapshots
+                WHERE provider = ? AND account_scope = ? AND limit_id = ?;
+                """,
+                (provider, account_scope, limit_id),
+            ).fetchall()
+            if snap_rows:
+                conn.execute(
+                    """
+                    UPDATE quota_snapshots
+                    SET last_known_exhausted = 1, updated_at = ?
+                    WHERE provider = ? AND account_scope = ? AND limit_id = ?;
+                    """,
+                    (ts, provider, account_scope, limit_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO quota_snapshots (
+                        provider, account_scope, limit_id, window_seconds,
+                        remaining_pct, reset_at, observed_at, state, source,
+                        observation_version, last_known_exhausted, updated_at
+                    ) VALUES (?, ?, ?, ?, NULL, NULL, ?, 'unknown', 'runner_quota_exhausted', 1, 1, ?);
+                    """,
+                    (provider, account_scope, limit_id, int(quota.WINDOW_5H_SECONDS), ts, ts),
+                )
 
     # Preserve stronger active restrictions (auth_error > quota_exhausted > rate_limited) (P1-07).
     new_sev = _COOLDOWN_SEVERITY[failure_class]
@@ -3969,17 +4057,21 @@ def _apply_task_routing_outcome_conn(
                 all_future_dts.append(dt)
                 if exhausted_window_seconds is not None and int(sr["window_seconds"]) == int(exhausted_window_seconds):
                     matching_dts.append(dt)
-        if matching_dts:
-            new_until_dt = min(matching_dts)
+        if exhausted_window_seconds is not None:
+            # Never substitute an unrelated sibling window's reset_at for an identified exhausted window (R2-P1-03).
+            if matching_dts:
+                new_until_dt = min(matching_dts)
+            else:
+                new_until_dt = now_utc + timedelta(seconds=default_exhausted_seconds)
         elif all_future_dts:
             new_until_dt = min(all_future_dts)
         else:
             new_until_dt = now_utc + timedelta(seconds=default_exhausted_seconds)
 
-    # Monotonic deadline merge when an active cooldown of same severity already exists.
+    # Monotonic deadline merge across ALL active timed failure classes so higher severity
+    # can NEVER shorten an existing longer Retry-After or reset deadline (R2-P1-04).
     if (
         existing_active
-        and existing_reason == failure_class
         and existing_until_dt is not None
         and new_until_dt is not None
         and existing_until_dt > new_until_dt
@@ -4341,32 +4433,29 @@ def earliest_next_quota_events_by_provider(
     bus_dir: str | Path | None = None,
     busy_timeout_ms: int = 1000,
 ) -> dict[str, datetime]:
-    """Return earliest future `reset_at` or `until_at` per provider."""
+    """Return earliest future `reset_at` or `until_at` per provider (raises on DB read errors)."""
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
         return {}
     now_utc = now.astimezone(timezone.utc) if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
     by_provider: dict[str, datetime] = {}
-    try:
-        with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
-            for prov, raw_ts in conn.execute(
-                "SELECT provider, reset_at FROM quota_snapshots WHERE reset_at IS NOT NULL;"
-            ).fetchall():
-                dt = quota.parse_utc_iso(raw_ts)
-                if dt is not None and dt > now_utc:
-                    p = str(prov)
-                    if p not in by_provider or dt < by_provider[p]:
-                        by_provider[p] = dt
-            for prov, raw_ts in conn.execute(
-                "SELECT provider, until_at FROM route_cooldowns WHERE until_at IS NOT NULL;"
-            ).fetchall():
-                dt = quota.parse_utc_iso(raw_ts)
-                if dt is not None and dt > now_utc:
-                    p = str(prov)
-                    if p not in by_provider or dt < by_provider[p]:
-                        by_provider[p] = dt
-    except sqlite3.OperationalError:
-        return {}
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        for prov, raw_ts in conn.execute(
+            "SELECT provider, reset_at FROM quota_snapshots WHERE reset_at IS NOT NULL;"
+        ).fetchall():
+            dt = quota.parse_utc_iso(raw_ts)
+            if dt is not None and dt > now_utc:
+                p = str(prov)
+                if p not in by_provider or dt < by_provider[p]:
+                    by_provider[p] = dt
+        for prov, raw_ts in conn.execute(
+            "SELECT provider, until_at FROM route_cooldowns WHERE until_at IS NOT NULL;"
+        ).fetchall():
+            dt = quota.parse_utc_iso(raw_ts)
+            if dt is not None and dt > now_utc:
+                p = str(prov)
+                if p not in by_provider or dt < by_provider[p]:
+                    by_provider[p] = dt
     return by_provider
 
 
