@@ -15,6 +15,7 @@ import stat
 from typing import Any, Literal, Mapping
 
 from gcmcp import config as cfg_mod, isolation
+from gcmcp.quota import parse_retry_after_seconds
 from gcmcp.runners.base import (
     BuiltCommand,
     FailureClassification,
@@ -601,6 +602,7 @@ def _classify_error_text(text: str, *, from_structured_error: bool = False) -> F
             invalidate_capabilities=True,
             reason="rate_limited",
             from_structured_error=from_structured_error,
+            retry_after_seconds=parse_retry_after_seconds(text),
         )
     if any(
         tok in lower
@@ -658,6 +660,15 @@ class CodexRunner:
 
     def sensitive_paths(self, env: Mapping[str, str]) -> tuple[Path, ...]:
         return (self.codex_source_dir, self._home_root(env))
+
+    def telemetry_sessions_roots(self, env: Mapping[str, str] | None = None) -> list[Path]:
+        """Return validated read-only Codex sessions roots (trusted credential source only)."""
+        del env
+        from gcmcp import quota as quota_mod
+
+        return quota_mod.discover_codex_sessions_roots(
+            codex_source_dir=self.codex_source_dir,
+        )
 
     def validate_task(self, task: TaskSpec, policy: ResolvedExecutionPolicy) -> None:
         isolation.validate_policy_combination(policy.mode, policy.effective_write_policy, policy.approval_mode)

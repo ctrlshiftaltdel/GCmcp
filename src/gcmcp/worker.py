@@ -7,7 +7,7 @@ import concurrent.futures
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 import json
@@ -26,7 +26,7 @@ import threading
 import time
 from typing import Any, IO, Iterator
 
-from gcmcp import config as cfg_mod, db, file_ops, isolation, wake
+from gcmcp import config as cfg_mod, db, file_ops, isolation, quota, routing, wake
 from gcmcp.runners import RunnerRegistry, build_default_registry
 from gcmcp.runners.base import (
     FailureClassification,
@@ -53,6 +53,12 @@ MAX_PRESOLVE_BATCH = 8
 PRESOLVE_SOFT_BUDGET_SECONDS = 0.05
 FILE_SWEEP_INTERVAL_SECONDS = 15.0
 MAIN_LOOP_BUSY_TIMEOUT_MS = 1000
+QUOTA_PROBE_MIN_INTERVAL_SECONDS = 15.0
+QUOTA_RESET_LEAD_BUFFER_SECONDS = 3.0
+QUOTA_PROBE_BACKOFF_SCHEDULE = (5.0, 15.0, 45.0, 60.0)
+DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+MAX_RATE_LIMIT_COOLDOWN_SECONDS = 900.0
+DEFAULT_QUOTA_EXHAUSTED_COOLDOWN_SECONDS = 300.0
 _SUMMARY_TRUNC_MARKER = "...[truncated; showing tail; see log_path for full output]\n"
 
 # Supervised launch wrapper: blocks on 1-byte gate_r BEFORE execvp (zero task side-effects on EOF/abort).
@@ -816,6 +822,19 @@ class GCmcpWorker:
         self._last_prune_mono = 0.0
         self._last_file_sweep_mono = 0.0
 
+        self._probe_lock = threading.Lock()
+        self._probe_cond = threading.Condition(self._probe_lock)
+        self._probe_req_gen: int = 0
+        self._probe_handled_gen: int = 0
+        self._probe_pending_providers: set[str] = set()
+        self._probe_inflight_providers: set[str] = set()
+        self._provider_last_probe_mono: dict[str, float] = {}
+        self._provider_error_count: dict[str, int] = {}
+        self._provider_next_retry_mono: dict[str, float] = {}
+        self._provider_reset_due_mono: dict[str, float] = {}
+        self._last_mcp_refresh_gen: int = 0
+        self._routing_config: routing.RoutingConfig = routing.load_routing_config()
+
     def _shutdown_remaining_ms(self) -> int | None:
         if not self._shutdown.is_set() or self._shutdown_deadline is None:
             return None
@@ -845,11 +864,31 @@ class GCmcpWorker:
             self._shutdown_deadline = time.monotonic() + self.shutdown_total_budget_seconds
         self._shutdown.set()
         self._probe_wakeup.set()
+        with self._probe_lock:
+            self._probe_cond.notify_all()
         watcher = self._watcher
         if watcher is not None:
             watcher.notify_internal()
 
-    def invalidate_capabilities(self) -> None:
+    def invalidate_capabilities(
+        self,
+        providers: list[str] | set[str] | None = None,
+        *,
+        force: bool = False,
+    ) -> None:
+        target = (
+            {str(p).strip().lower() for p in providers if str(p).strip()}
+            if providers is not None
+            else {r.name for r in self.registry.all() if r.name != "shell"}
+        )
+        with self._probe_lock:
+            self._probe_req_gen += 1
+            self._probe_pending_providers.update(target)
+            if force:
+                for p in target:
+                    self._provider_last_probe_mono.pop(p, None)
+                    self._provider_next_retry_mono.pop(p, None)
+            self._probe_cond.notify_all()
         self._probe_wakeup.set()
 
     def _build_capabilities_payload(self) -> dict[str, Any]:
@@ -877,6 +916,7 @@ class GCmcpWorker:
             "max_file_workers": self.config.max_file_workers,
             "isolation": isolation.probe_isolation_backend(self.iso_config),
             "file_tools": dict(self._file_tools_status),
+            "routing_config": self._routing_config.to_dict(),
             "runners": runners_snapshot,
         }
 
@@ -893,29 +933,243 @@ class GCmcpWorker:
             self._write_capabilities_atomic()
             self._shutdown.wait(timeout=self.config.heartbeat_interval)
 
+    def _consume_mcp_refresh_requests(self) -> None:
+        try:
+            req_gen, providers = db.read_quota_refresh_request(
+                bus_dir=self.config.bus_dir,
+                busy_timeout_ms=min(500, self._current_busy_timeout_ms()),
+            )
+        except Exception as exc:
+            logger.debug("Failed reading quota refresh request: %s", exc)
+            return
+        if req_gen > self._last_mcp_refresh_gen:
+            self._last_mcp_refresh_gen = req_gen
+            self.invalidate_capabilities(providers=providers or None)
+
+    def _collect_and_persist_provider_quota(
+        self,
+        runner: Any,
+        rc_dict: dict[str, Any],
+        *,
+        now_iso: str,
+        probe_started_at: str | None = None,
+    ) -> bool:
+        name = getattr(runner, "name", "")
+        eff_probe_started = probe_started_at or now_iso
+        if name == "agy":
+            if rc_dict.get("available"):
+                usage_rows = rc_dict.get("usage")
+                if isinstance(usage_rows, list) and usage_rows:
+                    snaps = quota.parse_agy_usage_to_windows(usage_rows, observed_at=eff_probe_started)
+                    if snaps:
+                        # Clear auth_error atomically in the same TX only for buckets with
+                        # authoritative known/disabled windows observed AFTER cooldown.updated_at.
+                        db.upsert_quota_snapshots(
+                            snaps,
+                            bus_dir=self.config.bus_dir,
+                            now_iso=eff_probe_started,
+                            clear_auth_error_buckets=set(snaps.keys()),
+                            probe_started_at=eff_probe_started,
+                        )
+                    else:
+                        db.mark_provider_snapshots_unknown(
+                            "agy",
+                            observed_at=eff_probe_started,
+                            source="agy_usage_unparseable",
+                            bus_dir=self.config.bus_dir,
+                        )
+                        return False
+                else:
+                    db.mark_provider_snapshots_unknown(
+                        "agy",
+                        observed_at=eff_probe_started,
+                        source="agy_usage_missing",
+                        bus_dir=self.config.bus_dir,
+                    )
+                    return False
+            else:
+                db.mark_provider_snapshots_unknown(
+                    "agy",
+                    observed_at=eff_probe_started,
+                    source="agy_probe_failed",
+                    bus_dir=self.config.bus_dir,
+                )
+                return False
+        elif name == "codex":
+            try:
+                roots_fn = getattr(runner, "telemetry_sessions_roots", None)
+                if callable(roots_fn):
+                    roots = roots_fn()
+                else:
+                    roots = quota.discover_codex_sessions_roots(
+                        codex_source_dir=getattr(runner, "codex_source_dir", None),
+                    )
+                snaps = quota.collect_codex_quota_snapshots(roots)
+                if snaps:
+                    db.upsert_quota_snapshots(snaps, bus_dir=self.config.bus_dir, now_iso=eff_probe_started)
+            except Exception as exc:
+                logger.debug("Codex passive quota collection error: %s", exc)
+                return False
+            # Do NOT clear codex auth_error on version-only probe_capabilities();
+            # codex auth_error is cleared only upon a real successful task execution.
+        return True
+
+    def _probe_single_runner(self, runner: Any) -> bool:
+        name = runner.name
+        with self._probe_lock:
+            if name in self._probe_inflight_providers:
+                return True
+            self._probe_inflight_providers.add(name)
+            self._probe_pending_providers.discard(name)
+        ok = True
+        probe_start_mono = time.monotonic()
+        probe_started_iso = db.utc_now_iso()
+        try:
+            try:
+                rc = runner.probe_capabilities(timeout=10.0)
+                rc_dict = rc.to_dict()
+                if not rc.available and name != "shell":
+                    ok = False
+            except Exception as exc:
+                ok = False
+                rc_dict = {"name": name, "available": False, "error": str(exc)}
+
+            finished_iso = db.utc_now_iso()
+            with self._caps_lock:
+                self._cached_runners_caps[name] = rc_dict
+                self._capabilities_refreshed_at = finished_iso
+
+            try:
+                persist_ok = self._collect_and_persist_provider_quota(
+                    runner,
+                    rc_dict,
+                    now_iso=probe_started_iso,
+                    probe_started_at=probe_started_iso,
+                )
+                if not persist_ok and name != "shell":
+                    ok = False
+            except Exception as exc:
+                if name != "shell":
+                    ok = False
+                logger.debug("Quota snapshot persistence error for %s: %s", name, exc)
+
+            now_mono = time.monotonic()
+            with self._probe_lock:
+                self._provider_last_probe_mono[name] = now_mono
+                if ok:
+                    self._provider_error_count[name] = 0
+                    self._provider_next_retry_mono.pop(name, None)
+                    # Clear reset deadline ONLY after a successful probe that started at/after the deadline (R3-P1-05).
+                    due_mono = self._provider_reset_due_mono.get(name)
+                    if due_mono is not None and due_mono <= probe_start_mono:
+                        self._provider_reset_due_mono.pop(name, None)
+                else:
+                    err_count = self._provider_error_count.get(name, 0) + 1
+                    self._provider_error_count[name] = err_count
+                    idx = min(err_count - 1, len(QUOTA_PROBE_BACKOFF_SCHEDULE) - 1)
+                    self._provider_next_retry_mono[name] = now_mono + QUOTA_PROBE_BACKOFF_SCHEDULE[idx]
+            return ok
+        finally:
+            with self._probe_lock:
+                self._probe_inflight_providers.discard(name)
+
+    def _compute_next_probe_wait_seconds(self) -> float:
+        now_mono = time.monotonic()
+        cap_interval = float(self.config.capabilities_interval)
+        candidates: list[float] = [cap_interval]
+
+        provider_events: dict[str, datetime] = {}
+        try:
+            now_utc = datetime.now(timezone.utc)
+            provider_events = db.earliest_next_quota_events_by_provider(
+                now=now_utc,
+                bus_dir=self.config.bus_dir,
+                busy_timeout_ms=500,
+            )
+        except Exception as exc:
+            logger.debug("Failed computing earliest quota reset events: %s", exc)
+            now_utc = datetime.now(timezone.utc)
+
+        with self._probe_lock:
+            # Preserve pending reset deadlines across the 3s lead buffer and transient DB errors;
+            # `_probe_single_runner` clears `_provider_reset_due_mono[name]` only after a successful probe at/after due.
+            for prov, event_dt in provider_events.items():
+                delta_s = (event_dt - now_utc).total_seconds() + QUOTA_RESET_LEAD_BUFFER_SECONDS
+                due_mono = now_mono + max(0.0, delta_s)
+                existing_due = self._provider_reset_due_mono.get(prov)
+                if existing_due is None or due_mono < existing_due:
+                    self._provider_reset_due_mono[prov] = due_mono
+
+            for runner in self.registry.all():
+                name = runner.name
+                last = self._provider_last_probe_mono.get(name)
+                if last is None:
+                    return 0.0
+                next_retry = self._provider_next_retry_mono.get(name)
+                if next_retry is not None:
+                    eff_retry = max(next_retry, last + QUOTA_PROBE_MIN_INTERVAL_SECONDS)
+                    candidates.append(max(0.1, eff_retry - now_mono))
+                else:
+                    if name in self._probe_pending_providers:
+                        rem_min = (last + QUOTA_PROBE_MIN_INTERVAL_SECONDS) - now_mono
+                        candidates.append(max(0.1, rem_min))
+                    reset_due = self._provider_reset_due_mono.get(name)
+                    if reset_due is not None:
+                        eff_reset_due = max(reset_due, last + QUOTA_PROBE_MIN_INTERVAL_SECONDS)
+                        candidates.append(max(0.1, eff_reset_due - now_mono))
+                rem_regular = (last + cap_interval) - now_mono
+                candidates.append(max(0.1, rem_regular))
+
+        return max(0.1, min(candidates))
+
     def _probe_and_prune_loop(self) -> None:
-        backoff = 5.0
+        initial_pass = True
         while not self._shutdown.is_set():
-            all_ok = True
-            new_caps: dict[str, Any] = {}
+            self._consume_mcp_refresh_requests()
+            with self._probe_lock:
+                handled_gen = self._probe_req_gen
+                pending_snapshot = set(self._probe_pending_providers)
+
+            now_mono = time.monotonic()
+            cap_interval = float(self.config.capabilities_interval)
+            probed_any = False
+
             for runner in self.registry.all():
                 if self._shutdown.is_set():
                     return
-                try:
-                    rc = runner.probe_capabilities(timeout=10.0)
-                    new_caps[runner.name] = rc.to_dict()
-                    if not rc.available and runner.name != "shell":
-                        all_ok = False
-                except Exception as exc:
-                    all_ok = False
-                    new_caps[runner.name] = {"name": runner.name, "available": False, "error": str(exc)}
+                name = runner.name
+                with self._probe_lock:
+                    last = self._provider_last_probe_mono.get(name)
+                    next_retry = self._provider_next_retry_mono.get(name)
+                    reset_due = self._provider_reset_due_mono.get(name)
+                    is_pending = name in pending_snapshot
 
+                due = False
+                if initial_pass or last is None:
+                    due = True
+                elif next_retry is not None:
+                    if now_mono >= max(next_retry, last + QUOTA_PROBE_MIN_INTERVAL_SECONDS):
+                        due = True
+                elif now_mono - last >= cap_interval:
+                    due = True
+                elif (
+                    reset_due is not None
+                    and now_mono >= reset_due
+                    and (now_mono - last >= QUOTA_PROBE_MIN_INTERVAL_SECONDS)
+                ):
+                    due = True
+                elif is_pending and (now_mono - last >= QUOTA_PROBE_MIN_INTERVAL_SECONDS):
+                    due = True
+
+                if due:
+                    self._probe_single_runner(runner)
+                    probed_any = True
+
+            initial_pass = False
             if self._shutdown.is_set():
                 return
-            with self._caps_lock:
-                self._cached_runners_caps = new_caps
-                self._capabilities_refreshed_at = db.utc_now_iso()
-            self._write_capabilities_atomic()
+            if probed_any:
+                self._write_capabilities_atomic()
 
             now_mono = time.monotonic()
             if not self._shutdown.is_set() and (now_mono - self._last_prune_mono >= self.config.prune_interval):
@@ -930,20 +1184,25 @@ class GCmcpWorker:
                 except Exception as exc:
                     logger.debug("Background prune error: %s", exc)
 
-            if all_ok:
-                backoff = 5.0
-                wait_s = self.config.capabilities_interval
-            else:
-                wait_s = backoff
-                backoff = min(60.0, backoff * 3.0)
+            # Advance handled_gen; if a new refresh arrived during probing, loop immediately
+            # so `_compute_next_probe_wait_seconds()` schedules the exact throttle/reset wakeup.
+            with self._probe_lock:
+                self._probe_handled_gen = max(self._probe_handled_gen, handled_gen)
+                if self._probe_req_gen > self._probe_handled_gen:
+                    continue
+                self._probe_wakeup.clear()
 
-            self._probe_wakeup.clear()
+            wait_s = self._compute_next_probe_wait_seconds()
             deadline = time.monotonic() + wait_s
-            while not self._shutdown.is_set() and not self._probe_wakeup.is_set():
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                self._probe_wakeup.wait(timeout=min(1.0, rem))
+            while not self._shutdown.is_set():
+                with self._probe_lock:
+                    if self._probe_req_gen > self._probe_handled_gen:
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._probe_cond.wait(timeout=min(1.0, rem))
+                self._consume_mcp_refresh_requests()
 
     def _check_maintenance_drain(self) -> bool:
         """Check structured `schema_meta['maintenance_drain']` and auto-clean expired/stale flags."""
@@ -1462,6 +1721,39 @@ class GCmcpWorker:
             if watcher is not None:
                 watcher.notify_internal()
 
+    def _extract_routing_bucket_key(
+        self,
+        row: dict[str, Any],
+        task_id: str,
+        runner: str,
+        model: str | None,
+    ) -> tuple[str, str, str] | None:
+        rd = row.get("routing_decision") if isinstance(row.get("routing_decision"), dict) else None
+        if rd is not None:
+            raw_bk = rd.get("bucket_key")
+            if isinstance(raw_bk, (list, tuple)) and len(raw_bk) == 3 and all(raw_bk):
+                return (str(raw_bk[0]), str(raw_bk[1]), str(raw_bk[2]))
+            for field_name in ("bucket_info", "bucket"):
+                raw_b = rd.get(field_name)
+                if isinstance(raw_b, dict) and raw_b.get("provider") and raw_b.get("limit_id"):
+                    return (
+                        str(raw_b["provider"]),
+                        str(raw_b.get("account_scope") or quota.DEFAULT_ACCOUNT_SCOPE),
+                        str(raw_b["limit_id"]),
+                    )
+        try:
+            res_bk = db.get_reservation_bucket_key(
+                task_id,
+                bus_dir=self.config.bus_dir,
+                busy_timeout_ms=self._current_busy_timeout_ms(),
+            )
+            if res_bk is not None:
+                return res_bk
+        except Exception:
+            pass
+        b = quota.resolve_model_quota_bucket(runner, model)
+        return b.key if b is not None else None
+
     def execute_task(self, row: dict[str, Any], lease: LockLease | None = None) -> None:
         if str(row.get("runner")) == "file":
             assert lease is not None
@@ -1497,6 +1789,10 @@ class GCmcpWorker:
         effective_wp: str | None = None
         policy_domain: str | None = None
         note: str | None = None
+        is_auto_routed = row.get("routing_decision") is not None
+        prestart_blocked = False
+        launch_gate_ever_released = False
+        last_retry_after: float | None = None
         task_tmp_dir: Path | None = None
         task_tmp_identity: tuple[int, int] | None = None
         log_fh: IO[str] | None = None
@@ -1554,8 +1850,68 @@ class GCmcpWorker:
                 )
             runner.validate_task(task, policy)
 
-            if (
-                self._shutdown.is_set()
+            def _recheck_prestart_gate() -> tuple[bool, str | None, bool]:
+                rd = row.get("routing_decision") if isinstance(row.get("routing_decision"), dict) else {}
+                rt_profile_name = str(rd.get("profile") or "code_review")
+                rt_bucket_key = self._extract_routing_bucket_key(row, task.task_id, task.runner, task.model)
+                try:
+                    (
+                        res_bucket_key,
+                        res_status,
+                        db_cancel_req,
+                        rt_snapshots,
+                        _rt_res,
+                        rt_cooldowns,
+                        _rt_inf,
+                    ) = db.get_prestart_gate_snapshot(
+                        task.task_id,
+                        bus_dir=self.config.bus_dir,
+                        busy_timeout_ms=self._current_busy_timeout_ms(),
+                    )
+                except Exception as exc:
+                    return False, f"routing_state_read_error:{exc}", False
+                if db_cancel_req:
+                    return False, "cancelled", True
+                if res_bucket_key is None:
+                    return False, "missing_active_reservation", False
+                if res_status != "active":
+                    return False, f"inactive_reservation:{res_status}", False
+                if rt_bucket_key is not None and res_bucket_key != rt_bucket_key:
+                    return False, "routing_bucket_mismatch", False
+                rt_bucket_key = res_bucket_key
+                gate_ok, gate_reason = routing.check_prestart_hard_gate(
+                    now=datetime.now(timezone.utc),
+                    runner=task.runner,
+                    model=task.model,
+                    profile_config=self._routing_config.profiles.get(rt_profile_name),
+                    snapshots=rt_snapshots,
+                    cooldowns=rt_cooldowns,
+                    draining=self._draining,
+                    routing_config=self._routing_config,
+                    profile_name=rt_profile_name,
+                    bucket_key=rt_bucket_key,
+                    effort=task.effort,
+                )
+                return gate_ok, gate_reason, False
+
+            initial_db_cancelled = False
+            if is_auto_routed:
+                gate_ok, gate_reason, initial_db_cancelled = _recheck_prestart_gate()
+                if not initial_db_cancelled and not gate_ok:
+                    prestart_blocked = True
+                    status = "failed"
+                    exit_code = 1
+                    failure_class = "prestart_gate_blocked"
+                    summary = (
+                        f"Pre-start hard gate blocked auto-routed task "
+                        f"({task.runner}/{task.model or 'default'}): {gate_reason or 'gate_failed'}"
+                    )
+
+            if prestart_blocked:
+                pass
+            elif (
+                initial_db_cancelled
+                or self._shutdown.is_set()
                 or cancel_evt.is_set()
                 or db.is_cancel_requested(
                     task.task_id,
@@ -1796,8 +2152,36 @@ class GCmcpWorker:
                         if self._shutdown.is_set() or cancel_evt.is_set():
                             cancelled = True
                         else:
-                            os.write(gate_w, b"G")
-                            gate_released = True
+                            db_cancel_requested = False
+                            if is_auto_routed:
+                                gate_ok, gate_reason, db_cancel_requested = _recheck_prestart_gate()
+                                if not db_cancel_requested and not gate_ok:
+                                    prestart_blocked = True
+                                    status = "failed"
+                                    exit_code = 1
+                                    failure_class = "prestart_gate_blocked"
+                                    summary = (
+                                        f"Pre-start hard gate blocked auto-routed task "
+                                        f"({task.runner}/{task.model or 'default'}): {gate_reason or 'gate_failed'}"
+                                    )
+                            if self._shutdown.is_set() or cancel_evt.is_set() or db_cancel_requested:
+                                cancelled = True
+                                prestart_blocked = False
+                            else:
+                                # Perform the blocking DB check FIRST, then re-check local shutdown/cancel events
+                                # immediately adjacent to launch gate release (R6-P1-02).
+                                fresh_cancel_requested = db.is_cancel_requested(
+                                    task.task_id,
+                                    bus_dir=self.config.bus_dir,
+                                    busy_timeout_ms=self._current_busy_timeout_ms(),
+                                )
+                                if fresh_cancel_requested or self._shutdown.is_set() or cancel_evt.is_set():
+                                    cancelled = True
+                                    prestart_blocked = False
+                                elif not prestart_blocked:
+                                    os.write(gate_w, b"G")
+                                    gate_released = True
+                                    launch_gate_ever_released = True
                     except Exception as exc:
                         logger.error("Failed persisting child_pgid before releasing launch gate for %s: %s", task.task_id, exc)
                         raise
@@ -1940,6 +2324,7 @@ class GCmcpWorker:
                         parsed=parsed,
                         stderr_tail=stderr_tail_text,
                     )
+                    last_retry_after = classification.retry_after_seconds
                     attempt_session_mismatch = bool(
                         task.session_id
                         and (
@@ -1966,7 +2351,8 @@ class GCmcpWorker:
                     break
 
                 if (
-                    not cancelled
+                    not prestart_blocked
+                    and not cancelled
                     and not timed_out
                     and not idle_timed_out
                     and not root_idle_timed_out
@@ -1998,7 +2384,9 @@ class GCmcpWorker:
                         new_session_confirmed = True
                 token_usage = parsed.token_usage
                 denied_actions = parsed.denied_actions
-                if cancelled:
+                if prestart_blocked:
+                    pass
+                elif cancelled:
                     status = "cancelled"
                     exit_code = proc_rc if proc_rc is not None else -15
                     failure_class = "cancelled"
@@ -2137,6 +2525,26 @@ class GCmcpWorker:
                 and not clear_session_id
                 and failure_class not in ("protocol_error", "io_error", "policy_denied", "validation_error", "crash_recovery", "runtime_error", "path_rebound", "symlink_rejected")
             )
+            ro_payload: dict[str, Any] | None = None
+            if not prestart_blocked:
+                ro_bkey = self._extract_routing_bucket_key(row, task.task_id, task.runner, task.model)
+                if ro_bkey is not None:
+                    eff_fc = failure_class or ("ok" if status == "done" else "runtime_error")
+                    exh_win: int | None = None
+                    if eff_fc == "quota_exhausted":
+                        low_sum = (summary or "").lower()
+                        if "week" in low_sum or "7d" in low_sum or "7-day" in low_sum:
+                            exh_win = quota.WINDOW_WEEK_SECONDS
+                        elif "5h" in low_sum or "five hour" in low_sum or "5 hour" in low_sum:
+                            exh_win = quota.WINDOW_5H_SECONDS
+                    ro_payload = {
+                        "bucket_key": list(ro_bkey),
+                        "failure_class": eff_fc,
+                        "retry_after_seconds": last_retry_after,
+                        "task_started_at": row.get("started_at"),
+                        "exhausted_window_seconds": exh_win,
+                    }
+
             self._commit_terminal_with_retry(
                 {
                     "task_id": task.task_id,
@@ -2153,8 +2561,14 @@ class GCmcpWorker:
                     "timeout_reason": timeout_reason,
                     "effective_write_policy": effective_wp,
                     "policy_domain": policy_domain,
+                    "routing_outcome": ro_payload,
+                    "release_reservation_immediately": not launch_gate_ever_released,
                 }
             )
+            if not prestart_blocked:
+                eff_fc = failure_class or ("ok" if status == "done" else "runtime_error")
+                if (is_auto_routed and eff_fc == "ok") or eff_fc in ("quota_exhausted", "auth_error"):
+                    self.invalidate_capabilities(providers=[task.runner])
 
             active_lease.release_once()
             with self._lock:
@@ -2544,6 +2958,7 @@ class GCmcpWorker:
                 watcher.drain()
                 self._flush_terminal_retry_queue()
                 self._propagate_fast_cancellations()
+                self._consume_mcp_refresh_requests()
 
                 # 2. Periodic 15s file timeout sweep.
                 now_mono = time.monotonic()

@@ -11,6 +11,7 @@ import time
 from typing import Any, Literal, Mapping
 
 from gcmcp import isolation
+from gcmcp.quota import parse_retry_after_seconds
 from gcmcp.runners.base import (
     BuiltCommand,
     FailureClassification,
@@ -545,10 +546,22 @@ class AgyRunner:
         if exit_code == 124:
             return FailureClassification(failure_class="timeout")
 
-        combined = f"{parsed.summary}\n{stderr_tail}".lower()
+        raw_combined = f"{parsed.summary}\n{stderr_tail}"
+        combined = raw_combined.lower()
         if any(
             tok in combined
-            for tok in ("resource_exhausted", "code 429", '"error_code":429', '"error_code": 429', "quota reached")
+            for tok in (
+                "quota reached",
+                "quota exceeded",
+                "quota exhausted",
+                "insufficient_quota",
+                "weekly limit",
+                "five hour limit",
+                "five-hour limit",
+                "usage limit",
+                "limit exhausted",
+                "out of quota",
+            )
         ):
             return FailureClassification(
                 failure_class="quota_exhausted",
@@ -556,8 +569,35 @@ class AgyRunner:
                 invalidate_capabilities=True,
                 reason="quota_exhausted",
             )
+        if any(
+            tok in combined
+            for tok in (
+                "resource_exhausted",
+                "code 429",
+                '"error_code":429',
+                '"error_code": 429',
+                "too many requests",
+                "rate limit",
+                "rate_limit",
+                "http 429",
+                "status 429",
+                "retry-after",
+                "retry after",
+            )
+        ):
+            return FailureClassification(
+                failure_class="rate_limited",
+                retryable_startup=False,
+                invalidate_capabilities=True,
+                reason="rate_limited",
+                retry_after_seconds=parse_retry_after_seconds(raw_combined),
+            )
         if any(tok in combined for tok in ("unauthenticated", "unauthorized", "invalid api key", "login required")):
-            return FailureClassification(failure_class="auth_error", reason="auth_error")
+            return FailureClassification(
+                failure_class="auth_error",
+                invalidate_capabilities=True,
+                reason="auth_error",
+            )
 
         zero_tokens = parsed.token_usage is None or parsed.token_usage.get("total_tokens", 0) == 0
         if zero_tokens and "invalid_argument" not in combined and any(
