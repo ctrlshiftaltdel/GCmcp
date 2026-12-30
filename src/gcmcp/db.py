@@ -3857,6 +3857,17 @@ def upsert_quota_snapshots(
                     ):
                         prev_exh_dt = old_upd_dt if (old_upd_dt is not None and old_upd_dt <= future_cutoff) else None
                         prev_exh_at = quota.format_utc_iso(prev_exh_dt) if prev_exh_dt is not None else None
+                    # Causal guard (R3-P1-03 / R4-P1-02 / R6-P1-01): skip overwriting an exhausted/invalidated
+                    # window with any known observation predating (or equal to) recorded exhaustion, even if
+                    # remaining_pct is below the default floor (which a custom lower-floor profile could admit).
+                    if (
+                        win.state == "known"
+                        and prev_exh_flag == 1
+                        and prev_exh_dt is not None
+                        and (new_obs_dt is None or new_obs_dt <= prev_exh_dt)
+                    ):
+                        continue
+
                     if win.state == "disabled" or (win.state == "known" and win.remaining_pct is not None and win.remaining_pct <= floor):
                         last_known_exhausted = 1
                         cand_exh_at = win.observed_at or ts
@@ -3866,9 +3877,6 @@ def upsert_quota_snapshots(
                         else:
                             exhausted_at = cand_exh_at
                     elif win.state == "known" and win.remaining_pct is not None:
-                        # Causal guard (R3-P1-03 / R4-P1-02): skip overwriting an exhausted row with pre-exhaustion healthy data.
-                        if prev_exh_flag == 1 and prev_exh_dt is not None and (new_obs_dt is None or new_obs_dt <= prev_exh_dt):
-                            continue
                         last_known_exhausted = 0
                         exhausted_at = None
                     else:

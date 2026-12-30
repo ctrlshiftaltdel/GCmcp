@@ -2164,22 +2164,24 @@ class GCmcpWorker:
                                         f"Pre-start hard gate blocked auto-routed task "
                                         f"({task.runner}/{task.model or 'default'}): {gate_reason or 'gate_failed'}"
                                     )
-                            if (
-                                self._shutdown.is_set()
-                                or cancel_evt.is_set()
-                                or db_cancel_requested
-                                or db.is_cancel_requested(
+                            if self._shutdown.is_set() or cancel_evt.is_set() or db_cancel_requested:
+                                cancelled = True
+                                prestart_blocked = False
+                            else:
+                                # Perform the blocking DB check FIRST, then re-check local shutdown/cancel events
+                                # immediately adjacent to launch gate release (R6-P1-02).
+                                fresh_cancel_requested = db.is_cancel_requested(
                                     task.task_id,
                                     bus_dir=self.config.bus_dir,
                                     busy_timeout_ms=self._current_busy_timeout_ms(),
                                 )
-                            ):
-                                cancelled = True
-                                prestart_blocked = False
-                            elif not prestart_blocked:
-                                os.write(gate_w, b"G")
-                                gate_released = True
-                                launch_gate_ever_released = True
+                                if fresh_cancel_requested or self._shutdown.is_set() or cancel_evt.is_set():
+                                    cancelled = True
+                                    prestart_blocked = False
+                                elif not prestart_blocked:
+                                    os.write(gate_w, b"G")
+                                    gate_released = True
+                                    launch_gate_ever_released = True
                     except Exception as exc:
                         logger.error("Failed persisting child_pgid before releasing launch gate for %s: %s", task.task_id, exc)
                         raise

@@ -2540,6 +2540,184 @@ def test_r5_p2_01_custom_profile_lower_floor_admitted_over_default_floor(tmp_pat
     assert ev.selected.tier == 2
     assert ev.selected.candidate.model == "gpt-6.3-astra"
 
+    # R6-P1-01: Runner confirms 5h exhaustion at T, then a delayed T-5s 4% observation arrives.
+    # Both admission and pre-start gate MUST reject until a causally newer observation (> T) arrives!
+    db.apply_task_routing_outcome(
+        bucket_key=bkey,
+        failure_class="quota_exhausted",
+        exhausted_window_seconds=quota.WINDOW_5H_SECONDS,
+        bus_dir=bus,
+    )
+    t_delayed = _iso(now - timedelta(seconds=5))
+    db.upsert_quota_snapshots(
+        {
+            bkey: {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 4.0, r5, t_delayed, "known", "codex_session_jsonl"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 80.0, rw, t_delayed, "known", "codex_session_jsonl"),
+            }
+        },
+        bus_dir=bus,
+        now_iso=_iso(now + timedelta(seconds=5)),
+    )
+    snaps_stale, res_stale, _cds_stale, inf_stale = db.get_routing_state(bus_dir=bus)
+    assert snaps_stale[bkey].windows[quota.WINDOW_5H_SECONDS].state == "unknown"
+    assert snaps_stale[bkey].windows[quota.WINDOW_5H_SECONDS].remaining_pct is None
+    ev_stale = routing.evaluate_route(
+        now=now + timedelta(seconds=310),
+        task_profile="code_review",
+        routing_config=cfg,
+        capabilities=_sample_caps(agy_ok=False),
+        snapshots=snaps_stale,
+        reservations=res_stale,
+        cooldowns={},
+        inflight_by_bucket=inf_stale,
+        worker_alive=True,
+    )
+    assert ev_stale.selected is None
+    gate_stale, _reason_stale = routing.check_prestart_hard_gate(
+        now=now + timedelta(seconds=310),
+        runner="codex",
+        model="gpt-6.3-astra",
+        profile_config=custom_profile,
+        snapshots=snaps_stale,
+        cooldowns={},
+        draining=False,
+        routing_config=cfg,
+        profile_name="code_review",
+        effort="medium",
+    )
+    assert gate_stale is False
+
+    # Causally newer observation (> T) legitimately restores 4% for the custom lower-floor profile
+    t_newer = _iso(datetime.now(timezone.utc) + timedelta(seconds=30))
+    db.upsert_quota_snapshots(
+        {
+            bkey: {
+                quota.WINDOW_5H_SECONDS: quota.QuotaWindow(quota.WINDOW_5H_SECONDS, 4.0, r5, t_newer, "known", "codex_session_jsonl"),
+                quota.WINDOW_WEEK_SECONDS: quota.QuotaWindow(quota.WINDOW_WEEK_SECONDS, 80.0, rw, t_newer, "known", "codex_session_jsonl"),
+            }
+        },
+        bus_dir=bus,
+        now_iso=t_newer,
+    )
+    snaps_new, res_new, _cds_new, inf_new = db.get_routing_state(bus_dir=bus)
+    ev_new = routing.evaluate_route(
+        now=now + timedelta(seconds=310),
+        task_profile="code_review",
+        routing_config=cfg,
+        capabilities=_sample_caps(agy_ok=False),
+        snapshots=snaps_new,
+        reservations=res_new,
+        cooldowns={},
+        inflight_by_bucket=inf_new,
+        worker_alive=True,
+    )
+    assert ev_new.selected is not None and ev_new.selected.tier == 2
+
+
+def test_r6_p1_02_shutdown_or_cancel_during_final_db_read_blocks_launch_gate(tmp_path: Path) -> None:
+    import threading
+    from gcmcp.runners import RunnerRegistry
+    from gcmcp.runners.base import BuiltCommand, FailureClassification, RunnerPreparationPlan
+
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    proj = tmp_path / "proj_r6"
+    proj.mkdir()
+    (proj / ".git").mkdir()
+
+    class _DummyParser:
+        def feed_line(self, line: str, *, stream: str) -> Any:
+            del line, stream
+            return None
+
+        def finalize(self, *, exit_code: int | None, aux_files: Any, prefer_error: bool) -> ParsedRunResult:
+            del exit_code, aux_files, prefer_error
+            return ParsedRunResult(summary="(no output)")
+
+    for trigger_mode in ("shutdown", "cancel_evt"):
+        marker = tmp_path / f"r6_should_not_run_{trigger_mode}.txt"
+
+        class _GateRunner:
+            name = "codex"
+            pool_type = "agent"
+
+            def validate_task(self, task: Any, policy: Any) -> None:
+                del task, policy
+
+            def plan_preparation(self, task: Any, policy: Any, task_tmp_dir: Path, base_env: dict[str, str]) -> RunnerPreparationPlan:
+                del task, policy, task_tmp_dir
+                return RunnerPreparationPlan(child_env=dict(base_env))
+
+            def prepare_runtime_state(self, plan: RunnerPreparationPlan) -> None:
+                del plan
+
+            def build_command(self, task: Any, policy: Any, task_tmp_dir: Path, plan: RunnerPreparationPlan) -> BuiltCommand:
+                del task, policy, task_tmp_dir, plan
+                return BuiltCommand(argv=["/bin/sh", "-c", f"echo ran > {marker}"])
+
+            def create_stream_parser(self) -> _DummyParser:
+                return _DummyParser()
+
+            def classify_failure(self, *, exit_code: int | None, parsed: ParsedRunResult, stderr_tail: str) -> FailureClassification:
+                del exit_code, parsed, stderr_tail
+                return FailureClassification(failure_class="runtime_error")
+
+        row, _dedup = db.enqueue_task(
+            runner="codex",
+            prompt=f"r6 gate {trigger_mode}",
+            cwd=str(proj),
+            mode="full",
+            write_policy="host",
+            bus_dir=bus,
+        )
+        claimed = db.claim_next_task(bus_dir=bus)
+        assert claimed is not None
+
+        reg = RunnerRegistry()
+        reg.register(_GateRunner())  # type: ignore[arg-type]
+        w = worker.GCmcpWorker(
+            worker_config=cfg_mod.WorkerConfig(bus_dir=bus),
+            isolation_config=worker.isolation.IsolationConfig(
+                allowed_project_roots=(str(proj),),
+                host_allowed_roots=(str(proj),),
+                allow_host_policy=True,
+                max_policy="host",
+            ),
+            registry=reg,
+        )
+
+        orig_cancel_check = db.is_cancel_requested
+        call_count = 0
+        entered_final = threading.Event()
+        resume_final = threading.Event()
+
+        def _hooked_cancel_check(task_id: str, **kwargs: Any) -> bool:
+            nonlocal call_count
+            call_count += 1
+            res = orig_cancel_check(task_id, **kwargs)
+            if call_count == 2:
+                entered_final.set()
+                resume_final.wait(timeout=5.0)
+            return res
+
+        with patch.object(db, "is_cancel_requested", side_effect=_hooked_cancel_check):
+            th = threading.Thread(target=w.execute_task, args=(claimed,))
+            th.start()
+            assert entered_final.wait(timeout=5.0)
+            if trigger_mode == "shutdown":
+                w._shutdown.set()
+            else:
+                with w._lock:
+                    w._active_cancel_events[row["id"]].set()
+            resume_final.set()
+            th.join(timeout=5.0)
+
+        assert not marker.exists(), f"Launch gate leaked under {trigger_mode}"
+        final = db.get_task(row["id"], bus_dir=bus)
+        assert final is not None
+        assert final["status"] == "cancelled"
+
 
 def test_r5_p2_03_quarantined_future_exhausted_row_recovers_on_genuine_observation(tmp_path: Path) -> None:
     import sqlite3
