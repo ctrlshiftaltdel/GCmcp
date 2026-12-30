@@ -75,6 +75,81 @@ class RoutingConfig:
     enabled: bool = True
     profiles: Mapping[str, ProfileConfig] = field(default_factory=dict)
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "profiles": {
+                pname: {
+                    "floor_5h": p.floor_5h,
+                    "floor_week": p.floor_week,
+                    "cost_5h": p.cost_5h,
+                    "cost_week": p.cost_week,
+                    "allow_unknown_fallback": p.allow_unknown_fallback,
+                    "unknown_max_inflight": p.unknown_max_inflight,
+                    "candidates": [
+                        {
+                            "runner": c.runner,
+                            "model": c.model,
+                            "effort": c.effort,
+                            "bucket_provider": c.bucket_provider,
+                            "bucket_limit_id": c.bucket_limit_id,
+                            "account_scope": c.account_scope,
+                        }
+                        for c in p.candidates
+                    ],
+                }
+                for pname, p in self.profiles.items()
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> RoutingConfig:
+        enabled = bool(raw.get("enabled", True))
+        raw_profiles = raw.get("profiles")
+        profiles: dict[str, ProfileConfig] = {}
+        if isinstance(raw_profiles, Mapping):
+            for pname, pdata in raw_profiles.items():
+                if not isinstance(pdata, Mapping):
+                    continue
+                raw_cands = pdata.get("candidates")
+                cands: list[RouteCandidate] = []
+                if isinstance(raw_cands, list):
+                    for item in raw_cands:
+                        if not isinstance(item, Mapping):
+                            continue
+                        r = str(item.get("runner") or "").strip().lower()
+                        m = str(item.get("model") or "").strip()
+                        if not r or not m:
+                            continue
+                        eff = item.get("effort")
+                        eff_s = str(eff).strip().lower() if isinstance(eff, str) and eff.strip() else None
+                        scope = str(item.get("account_scope") or quota.DEFAULT_ACCOUNT_SCOPE).strip() or quota.DEFAULT_ACCOUNT_SCOPE
+                        bp = str(item.get("bucket_provider") or "").strip().lower()
+                        bl = str(item.get("bucket_limit_id") or "").strip().lower()
+                        cands.append(
+                            RouteCandidate(
+                                runner=r,
+                                model=m,
+                                effort=eff_s,
+                                bucket_provider=bp,
+                                bucket_limit_id=bl,
+                                account_scope=scope,
+                            )
+                        )
+                if not cands:
+                    continue
+                profiles[str(pname)] = ProfileConfig(
+                    name=str(pname),
+                    candidates=tuple(cands),
+                    floor_5h=float(pdata.get("floor_5h", DEFAULT_FLOOR_5H)),
+                    floor_week=float(pdata.get("floor_week", DEFAULT_FLOOR_WEEK)),
+                    cost_5h=float(pdata.get("cost_5h", DEFAULT_COST_5H)),
+                    cost_week=float(pdata.get("cost_week", DEFAULT_COST_WEEK)),
+                    allow_unknown_fallback=bool(pdata.get("allow_unknown_fallback", True)),
+                    unknown_max_inflight=max(0, int(pdata.get("unknown_max_inflight", DEFAULT_UNKNOWN_MAX_INFLIGHT))),
+                )
+        return cls(enabled=enabled, profiles=profiles)
+
 
 @dataclass(frozen=True)
 class ActiveReservation:
@@ -571,11 +646,16 @@ def evaluate_route(
             if r5_dt is not None and now_utc >= r5_dt:
                 w5_expired = True
                 cand_refresh_required = True
+        elif w5 is not None and w5.state == "known" and w5.reset_at is None:
+            cand_refresh_required = True
+
         if ww is not None and ww.reset_at:
             rw_dt = quota.parse_utc_iso(ww.reset_at)
             if rw_dt is not None and now_utc >= rw_dt:
                 ww_expired = True
                 cand_refresh_required = True
+        elif ww is not None and ww.state == "known" and ww.reset_at is None:
+            cand_refresh_required = True
 
         # Check disabled on either window.
         if (w5 is not None and w5.state == "disabled") or (ww is not None and ww.state == "disabled"):
@@ -585,7 +665,7 @@ def evaluate_route(
                 after=now_utc,
             )
 
-        # Check known window raw floor gates (even if expired — NEVER assume 100% recovery without refresh!).
+        # Check known window raw floor gates (even if expired or missing reset_at — NEVER assume 100% recovery!).
         if w5 is not None and w5.state == "known" and w5.remaining_pct is not None:
             if w5.remaining_pct <= profile.floor_5h:
                 reasons.append("quota_5h_expired_exhausted" if w5_expired else "quota_5h_at_or_below_floor")
@@ -598,7 +678,27 @@ def evaluate_route(
         if cand_refresh_required:
             any_refresh_required = True
 
-        # If any Stage 1/2 hard gate already failed -> Tier 0.
+        # Stage 3 (partial/full): Enforce reservation-adjusted admission independently on EVERY known window
+        # BEFORE Tier 1 fallback so unknown fallback can NEVER override a known insufficient budget (P1-02).
+        eff_5h_known: float | None = (
+            (w5.remaining_pct - b_res_5h)
+            if (w5 is not None and w5.state == "known" and w5.remaining_pct is not None)
+            else None
+        )
+        eff_week_known: float | None = (
+            (ww.remaining_pct - b_res_week)
+            if (ww is not None and ww.state == "known" and ww.remaining_pct is not None)
+            else None
+        )
+        if not reasons:
+            if eff_5h_known is not None and (eff_5h_known - profile.cost_5h) < profile.floor_5h:
+                reasons.append("reservation_budget_exhausted_5h")
+                cand_retry_at = _earliest_iso([cand_retry_at, w5.reset_at if w5 else None], after=now_utc)
+            if eff_week_known is not None and (eff_week_known - profile.cost_week) < profile.floor_week:
+                reasons.append("reservation_budget_exhausted_week")
+                cand_retry_at = _earliest_iso([cand_retry_at, ww.reset_at if ww else None], after=now_utc)
+
+        # If any Stage 1/2/3 gate failed -> Tier 0.
         if reasons:
             ev = CandidateEvaluation(
                 candidate=cand,
@@ -608,8 +708,8 @@ def evaluate_route(
                 score_5h=None,
                 score_week=None,
                 inflight_count=inflight,
-                effective_5h_pct=(w5.remaining_pct - b_res_5h) if (w5 and w5.state == "known" and w5.remaining_pct is not None) else None,
-                effective_week_pct=(ww.remaining_pct - b_res_week) if (ww and ww.state == "known" and ww.remaining_pct is not None) else None,
+                effective_5h_pct=eff_5h_known,
+                effective_week_pct=eff_week_known,
                 reserved_5h_pct=b_res_5h,
                 reserved_week_pct=b_res_week,
                 refresh_required=cand_refresh_required,
@@ -633,10 +733,18 @@ def evaluate_route(
             and ww.state == "known"
             and ww.remaining_pct is not None
         )
-        both_fresh = both_known and not w5_expired and not ww_expired
+        both_fresh = (
+            both_known
+            and not w5_expired
+            and not ww_expired
+            and w5 is not None
+            and w5.reset_at is not None
+            and ww is not None
+            and ww.reset_at is not None
+        )
 
         if not both_fresh:
-            # Tier 1 fallback path (missing/unknown window or expired non-exhausted snapshot).
+            # Tier 1 fallback path (missing/unknown window or expired/uncertain-reset non-exhausted snapshot).
             if snap is not None and snap.last_known_exhausted:
                 reasons.append("previously_exhausted_unknown")
             elif not profile.allow_unknown_fallback:
@@ -655,8 +763,8 @@ def evaluate_route(
                     score_5h=None,
                     score_week=None,
                     inflight_count=inflight,
-                    effective_5h_pct=None,
-                    effective_week_pct=None,
+                    effective_5h_pct=eff_5h_known,
+                    effective_week_pct=eff_week_known,
                     reserved_5h_pct=b_res_5h,
                     reserved_week_pct=b_res_week,
                     refresh_required=cand_refresh_required,
@@ -678,8 +786,8 @@ def evaluate_route(
                 score_5h=None,
                 score_week=None,
                 inflight_count=inflight,
-                effective_5h_pct=None,
-                effective_week_pct=None,
+                effective_5h_pct=eff_5h_known,
+                effective_week_pct=eff_week_known,
                 reserved_5h_pct=b_res_5h,
                 reserved_week_pct=b_res_week,
                 refresh_required=cand_refresh_required,
@@ -691,45 +799,11 @@ def evaluate_route(
             evaluations.append(ev)
             continue
 
-        # Stage 3: Concurrent reservation deduction & admission check.
-        assert w5 is not None and w5.remaining_pct is not None
-        assert ww is not None and ww.remaining_pct is not None
-        eff_5h = w5.remaining_pct - b_res_5h
-        eff_week = ww.remaining_pct - b_res_week
-
-        if (eff_5h - profile.cost_5h) < profile.floor_5h:
-            reasons.append("reservation_budget_exhausted_5h")
-            cand_retry_at = _earliest_iso([cand_retry_at, w5.reset_at], after=now_utc)
-        if (eff_week - profile.cost_week) < profile.floor_week:
-            reasons.append("reservation_budget_exhausted_week")
-            cand_retry_at = _earliest_iso([cand_retry_at, ww.reset_at], after=now_utc)
-
-        if reasons:
-            ev = CandidateEvaluation(
-                candidate=cand,
-                profile_index=idx,
-                tier=0,
-                score=None,
-                score_5h=None,
-                score_week=None,
-                inflight_count=inflight,
-                effective_5h_pct=eff_5h,
-                effective_week_pct=eff_week,
-                reserved_5h_pct=b_res_5h,
-                reserved_week_pct=b_res_week,
-                refresh_required=cand_refresh_required,
-                reasons=tuple(reasons),
-                retry_at=cand_retry_at,
-                snapshot_observed_at=snap_obs,
-                snapshot_version=snap_ver,
-            )
-            evaluations.append(ev)
-            if cand_retry_at:
-                retry_candidates.append(cand_retry_at)
-            all_exclusion_reasons.append(f"{cand.runner}/{cand.model} ({bucket.label}): {', '.join(reasons)}")
-            continue
-
-        # Stage 4: Dual-window scoring.
+        # Stage 4: Dual-window scoring (both windows known, fresh, and admitted above).
+        assert w5 is not None and w5.remaining_pct is not None and eff_5h_known is not None
+        assert ww is not None and ww.remaining_pct is not None and eff_week_known is not None
+        eff_5h = eff_5h_known
+        eff_week = eff_week_known
         s5 = _compute_window_score(
             remaining_pct=w5.remaining_pct,
             reserved_pct=b_res_5h,
@@ -811,16 +885,41 @@ def check_prestart_hard_gate(
     snapshots: Mapping[tuple[str, str, str], quota.BucketQuotaSnapshot],
     cooldowns: Mapping[tuple[str, str, str], ActiveCooldown],
     draining: bool = False,
+    routing_config: RoutingConfig | None = None,
+    profile_name: str | None = None,
+    bucket_key: tuple[str, str, str] | None = None,
+    effort: str | None = None,
 ) -> tuple[bool, str | None]:
     """Re-verify hard gates right before launching a queued auto-routed task (v1 never silently switches models)."""
     if draining:
         return False, "worker_draining"
 
+    eff_profile = profile_config
+    if routing_config is not None:
+        if not routing_config.enabled:
+            return False, "routing_disabled"
+        if profile_name is not None:
+            eff_profile = routing_config.profiles.get(profile_name)
+            if eff_profile is None:
+                return False, f"profile_not_configured:{profile_name}"
+        if eff_profile is not None:
+            matched = any(
+                c.runner == runner
+                and c.model == (model or "")
+                and (c.effort or None) == (effort or None)
+                for c in eff_profile.candidates
+            )
+            if not matched:
+                return False, "candidate_not_in_profile"
+
     now_utc = now.astimezone(timezone.utc) if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
-    bucket = quota.resolve_model_quota_bucket(runner, model)
-    if bucket is None:
-        return True, None
-    bkey = bucket.key
+    if bucket_key is not None:
+        bkey = bucket_key
+    else:
+        bucket = quota.resolve_model_quota_bucket(runner, model)
+        if bucket is None:
+            return True, None
+        bkey = bucket.key
 
     cd = cooldowns.get(bkey)
     if cd is not None:
@@ -830,8 +929,8 @@ def check_prestart_hard_gate(
         if until_dt is None or now_utc < until_dt:
             return False, f"cooldown:{cd.reason}"
 
-    floor_5h = profile_config.floor_5h if profile_config is not None else DEFAULT_FLOOR_5H
-    floor_week = profile_config.floor_week if profile_config is not None else DEFAULT_FLOOR_WEEK
+    floor_5h = eff_profile.floor_5h if eff_profile is not None else DEFAULT_FLOOR_5H
+    floor_week = eff_profile.floor_week if eff_profile is not None else DEFAULT_FLOOR_WEEK
 
     snap = snapshots.get(bkey)
     if snap is not None:
@@ -843,5 +942,20 @@ def check_prestart_hard_gate(
             return False, "quota_5h_at_or_below_floor"
         if ww is not None and ww.state == "known" and ww.remaining_pct is not None and ww.remaining_pct <= floor_week:
             return False, "quota_week_at_or_below_floor"
+
+        w5_fresh = (
+            w5 is not None
+            and w5.state == "known"
+            and w5.remaining_pct is not None
+            and (w5.reset_at is not None and (quota.parse_utc_iso(w5.reset_at) or now_utc) > now_utc)
+        )
+        ww_fresh = (
+            ww is not None
+            and ww.state == "known"
+            and ww.remaining_pct is not None
+            and (ww.reset_at is not None and (quota.parse_utc_iso(ww.reset_at) or now_utc) > now_utc)
+        )
+        if snap.last_known_exhausted and not (w5_fresh and ww_fresh):
+            return False, "previously_exhausted_unknown"
 
     return True, None

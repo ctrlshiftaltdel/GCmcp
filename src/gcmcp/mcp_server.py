@@ -575,6 +575,18 @@ async def run_host_command(
     return await asyncio.to_thread(_format_task_response, waited or task, deduplicated=dedup)
 
 
+def _resolve_authoritative_routing_config(caps: dict[str, Any] | None) -> routing.RoutingConfig:
+    """Prefer Worker-published routing_config in capabilities.json over local MCP env."""
+    if isinstance(caps, dict):
+        raw_cfg = caps.get("routing_config")
+        if isinstance(raw_cfg, dict):
+            try:
+                return routing.RoutingConfig.from_dict(raw_cfg)
+            except Exception as exc:
+                logger.debug("Invalid routing_config in capabilities.json, falling back to env: %s", exc)
+    return routing.load_routing_config()
+
+
 @mcp.tool(
     description=(
         "Read-only quota-aware route recommendation for a task_profile (e.g. 'code_review'). "
@@ -594,8 +606,8 @@ async def recommend_route(
     if mode not in db.VALID_MODES:
         raise ValueError(f"Invalid mode={mode!r}; must be one of {db.VALID_MODES}")
 
-    routing_cfg = await asyncio.to_thread(routing.load_routing_config)
     caps = await asyncio.to_thread(db.read_capabilities)
+    routing_cfg = await asyncio.to_thread(_resolve_authoritative_routing_config, caps)
     alive, _hb_age = compute_worker_liveness(caps)
     snapshots, reservations, cooldowns, inflight_by_bucket = await asyncio.to_thread(
         db.get_routing_state,
@@ -679,11 +691,11 @@ async def enqueue_task(
             raise ValueError(
                 "runner='auto' cannot be combined with explicit model, effort, or session_id"
             )
-        routing_cfg = await asyncio.to_thread(routing.load_routing_config)
+        caps = await asyncio.to_thread(db.read_capabilities)
+        routing_cfg = await asyncio.to_thread(_resolve_authoritative_routing_config, caps)
         if not routing_cfg.enabled:
             raise ValueError("Auto-routing is disabled by host configuration (GCMCP_ROUTING_ENABLED=0)")
         effective_profile = clean_profile or "code_review"
-        caps = await asyncio.to_thread(db.read_capabilities)
         alive, _hb_age = compute_worker_liveness(caps)
         task, dedup, evaluation = await asyncio.to_thread(
             db.enqueue_auto_routed_task,

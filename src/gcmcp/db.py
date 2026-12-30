@@ -207,6 +207,11 @@ CREATE TABLE IF NOT EXISTS quota_reservations (
     status TEXT NOT NULL CHECK (status IN ('active', 'awaiting_reconcile', 'released')),
     baseline_observed_at TEXT,
     baseline_version INTEGER NOT NULL DEFAULT 0,
+    baseline_version_5h INTEGER NOT NULL DEFAULT 0,
+    baseline_version_week INTEGER NOT NULL DEFAULT 0,
+    reconciled_5h INTEGER NOT NULL DEFAULT 0,
+    reconciled_week INTEGER NOT NULL DEFAULT 0,
+    completed_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     released_at TEXT
@@ -483,6 +488,19 @@ def init_db(bus_dir: str | Path | None = None, *, enforce_local_fs: bool = False
                 conn.execute("ALTER TABLE tasks ADD COLUMN routing_decision_json TEXT;")
             if "routing_intent_digest" not in task_cols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN routing_intent_digest TEXT;")
+
+            res_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(quota_reservations);").fetchall()}
+            if res_cols:
+                if "baseline_version_5h" not in res_cols:
+                    conn.execute("ALTER TABLE quota_reservations ADD COLUMN baseline_version_5h INTEGER NOT NULL DEFAULT 0;")
+                if "baseline_version_week" not in res_cols:
+                    conn.execute("ALTER TABLE quota_reservations ADD COLUMN baseline_version_week INTEGER NOT NULL DEFAULT 0;")
+                if "reconciled_5h" not in res_cols:
+                    conn.execute("ALTER TABLE quota_reservations ADD COLUMN reconciled_5h INTEGER NOT NULL DEFAULT 0;")
+                if "reconciled_week" not in res_cols:
+                    conn.execute("ALTER TABLE quota_reservations ADD COLUMN reconciled_week INTEGER NOT NULL DEFAULT 0;")
+                if "completed_at" not in res_cols:
+                    conn.execute("ALTER TABLE quota_reservations ADD COLUMN completed_at TEXT;")
 
             conn.execute("COMMIT;")
         except Exception:
@@ -1552,6 +1570,7 @@ def complete_task(
     timeout_reason: str | None = None,
     effective_write_policy: str | None = None,
     policy_domain: str | None = None,
+    routing_outcome: dict[str, Any] | None = None,
     bus_dir: str | Path | None = None,
     busy_timeout_ms: int = 15000,
 ) -> bool:
@@ -1631,25 +1650,56 @@ def complete_task(
                         (task_id,),
                     ).fetchone()
                     if res_row is not None:
-                        ver_row = conn.execute(
-                            """
-                            SELECT COALESCE(MAX(observation_version), 0) AS max_ver
-                            FROM quota_snapshots
-                            WHERE provider = ? AND account_scope = ? AND limit_id = ?;
-                            """,
-                            (res_row["provider"], res_row["account_scope"], res_row["limit_id"]),
-                        ).fetchone()
-                        cur_ver = int(ver_row["max_ver"]) if ver_row is not None else 0
-                        conn.execute(
-                            """
-                            UPDATE quota_reservations
-                            SET status = 'awaiting_reconcile',
-                                baseline_version = MAX(baseline_version, ?),
-                                updated_at = ?
-                            WHERE task_id = ? AND status = 'active';
-                            """,
-                            (cur_ver, now, task_id),
-                        )
+                        if clean_fc == "prestart_gate_blocked" or status == "cancelled":
+                            conn.execute(
+                                """
+                                UPDATE quota_reservations
+                                SET status = 'released',
+                                    reconciled_5h = 1,
+                                    reconciled_week = 1,
+                                    released_at = ?,
+                                    updated_at = ?
+                                WHERE task_id = ? AND status = 'active';
+                                """,
+                                (now, now, task_id),
+                            )
+                        else:
+                            ver_rows = conn.execute(
+                                """
+                                SELECT window_seconds, observation_version
+                                FROM quota_snapshots
+                                WHERE provider = ? AND account_scope = ? AND limit_id = ?;
+                                """,
+                                (res_row["provider"], res_row["account_scope"], res_row["limit_id"]),
+                            ).fetchall()
+                            ver_by_win = {int(vr["window_seconds"]): int(vr["observation_version"] or 0) for vr in ver_rows}
+                            v5 = ver_by_win.get(quota.WINDOW_5H_SECONDS, 0)
+                            vw = ver_by_win.get(quota.WINDOW_WEEK_SECONDS, 0)
+                            cur_ver = max(v5, vw)
+                            conn.execute(
+                                """
+                                UPDATE quota_reservations
+                                SET status = 'awaiting_reconcile',
+                                    baseline_version = MAX(baseline_version, ?),
+                                    baseline_version_5h = MAX(baseline_version_5h, ?),
+                                    baseline_version_week = MAX(baseline_version_week, ?),
+                                    completed_at = ?,
+                                    updated_at = ?
+                                WHERE task_id = ? AND status = 'active';
+                                """,
+                                (cur_ver, v5, vw, now, now, task_id),
+                            )
+                    if routing_outcome is not None and isinstance(routing_outcome, dict):
+                        ro_bkey = routing_outcome.get("bucket_key")
+                        if isinstance(ro_bkey, (list, tuple)) and len(ro_bkey) == 3:
+                            _apply_task_routing_outcome_conn(
+                                conn,
+                                bucket_key=(str(ro_bkey[0]), str(ro_bkey[1]), str(ro_bkey[2])),
+                                failure_class=str(routing_outcome.get("failure_class") or clean_fc or ("ok" if status == "done" else "runtime_error")),
+                                retry_after_seconds=routing_outcome.get("retry_after_seconds"),
+                                task_started_at=routing_outcome.get("task_started_at"),
+                                exhausted_window_seconds=routing_outcome.get("exhausted_window_seconds"),
+                            )
                     if need_binding and pre is not None:
                         row = conn.execute(
                             "SELECT runner, project_root, mode, write_policy, effective_write_policy FROM tasks WHERE id = ? LIMIT 1;",
@@ -3385,7 +3435,8 @@ def _load_routing_state_conn(
 
     res_rows = conn.execute(
         """
-        SELECT task_id, provider, account_scope, limit_id, cost_5h, cost_week, status
+        SELECT task_id, provider, account_scope, limit_id, cost_5h, cost_week, status,
+               reconciled_5h, reconciled_week
         FROM quota_reservations
         WHERE status IN ('active', 'awaiting_reconcile');
         """
@@ -3394,12 +3445,15 @@ def _load_routing_state_conn(
     reserved_bucket_by_task: dict[str, tuple[str, str, str]] = {}
     for r in res_rows:
         bkey = (str(r["provider"]), str(r["account_scope"]), str(r["limit_id"]))
+        st = str(r["status"])
+        c5 = 0.0 if (st == "awaiting_reconcile" and int(r["reconciled_5h"] or 0)) else float(r["cost_5h"])
+        cw = 0.0 if (st == "awaiting_reconcile" and int(r["reconciled_week"] or 0)) else float(r["cost_week"])
         res = routing.ActiveReservation(
             task_id=str(r["task_id"]),
             bucket_key=bkey,
-            cost_5h=float(r["cost_5h"]),
-            cost_week=float(r["cost_week"]),
-            status=str(r["status"]),
+            cost_5h=c5,
+            cost_week=cw,
+            status=st,
         )
         reservations.append(res)
         if res.status == "active":
@@ -3465,9 +3519,11 @@ def get_routing_state(
             finally:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")
-    except sqlite3.OperationalError:
-        # Handle pre-migration DB in read-only mode cleanly.
-        return {}, [], {}, {}
+    except sqlite3.OperationalError as exc:
+        # Handle pre-migration DB ONLY in explicit read-only mode when routing tables don't exist yet (P1-09).
+        if read_only_conn and "no such table" in str(exc).lower():
+            return {}, [], {}, {}
+        raise
 
 
 def upsert_quota_snapshots(
@@ -3490,7 +3546,7 @@ def upsert_quota_snapshots(
             for (provider, account_scope, limit_id), win_map in snapshots_by_bucket.items():
                 if not win_map:
                     continue
-                bucket_new_trusted_version: int | None = None
+                trusted_updates_by_window: dict[int, tuple[int, str]] = {}
                 for window_seconds, win in win_map.items():
                     existing = conn.execute(
                         """
@@ -3582,20 +3638,64 @@ def upsert_quota_snapshots(
                         ),
                     )
                     if is_newer_trusted:
-                        bucket_new_trusted_version = max(bucket_new_trusted_version or 0, new_version)
+                        trusted_updates_by_window[int(window_seconds)] = (new_version, win.observed_at)
 
-                if bucket_new_trusted_version is not None:
-                    cur = conn.execute(
+                # Independent per-window reconciliation with causal observed_at >= completed_at check (P1-03).
+                if trusted_updates_by_window:
+                    awaiting_rows = conn.execute(
                         """
-                        UPDATE quota_reservations
-                        SET status = 'released', released_at = ?, updated_at = ?
+                        SELECT task_id, baseline_version_5h, baseline_version_week,
+                               reconciled_5h, reconciled_week, completed_at
+                        FROM quota_reservations
                         WHERE provider = ? AND account_scope = ? AND limit_id = ?
-                          AND status = 'awaiting_reconcile'
-                          AND baseline_version < ?;
+                          AND status = 'awaiting_reconcile';
                         """,
-                        (ts, ts, provider, account_scope, limit_id, bucket_new_trusted_version),
-                    )
-                    reconciled_total += max(0, cur.rowcount)
+                        (provider, account_scope, limit_id),
+                    ).fetchall()
+                    for ar in awaiting_rows:
+                        r5 = int(ar["reconciled_5h"] or 0)
+                        rw = int(ar["reconciled_week"] or 0)
+                        comp_dt = quota.parse_utc_iso(ar["completed_at"]) if ar["completed_at"] else None
+
+                        if not r5 and quota.WINDOW_5H_SECONDS in trusted_updates_by_window:
+                            new_v5, obs_5 = trusted_updates_by_window[quota.WINDOW_5H_SECONDS]
+                            obs_5_dt = quota.parse_utc_iso(obs_5)
+                            causal_ok = comp_dt is None or (obs_5_dt is not None and obs_5_dt >= comp_dt)
+                            if new_v5 > int(ar["baseline_version_5h"] or 0) and causal_ok:
+                                r5 = 1
+
+                        if not rw and quota.WINDOW_WEEK_SECONDS in trusted_updates_by_window:
+                            new_vw, obs_w = trusted_updates_by_window[quota.WINDOW_WEEK_SECONDS]
+                            obs_w_dt = quota.parse_utc_iso(obs_w)
+                            causal_ok = comp_dt is None or (obs_w_dt is not None and obs_w_dt >= comp_dt)
+                            if new_vw > int(ar["baseline_version_week"] or 0) and causal_ok:
+                                rw = 1
+
+                        if r5 and rw:
+                            conn.execute(
+                                """
+                                UPDATE quota_reservations
+                                SET reconciled_5h = 1,
+                                    reconciled_week = 1,
+                                    status = 'released',
+                                    released_at = ?,
+                                    updated_at = ?
+                                WHERE task_id = ? AND status = 'awaiting_reconcile';
+                                """,
+                                (ts, ts, str(ar["task_id"])),
+                            )
+                            reconciled_total += 1
+                        elif r5 != int(ar["reconciled_5h"] or 0) or rw != int(ar["reconciled_week"] or 0):
+                            conn.execute(
+                                """
+                                UPDATE quota_reservations
+                                SET reconciled_5h = ?,
+                                    reconciled_week = ?,
+                                    updated_at = ?
+                                WHERE task_id = ? AND status = 'awaiting_reconcile';
+                                """,
+                                (r5, rw, ts, str(ar["task_id"])),
+                            )
 
             conn.execute("COMMIT;")
         except Exception:
@@ -3729,6 +3829,210 @@ def clear_route_cooldown(
             raise
 
 
+_COOLDOWN_SEVERITY = {
+    "rate_limited": 1,
+    "quota_exhausted": 2,
+    "auth_error": 3,
+}
+
+
+def _apply_task_routing_outcome_conn(
+    conn: sqlite3.Connection,
+    *,
+    bucket_key: tuple[str, str, str],
+    failure_class: str,
+    retry_after_seconds: float | None = None,
+    task_started_at: str | None = None,
+    exhausted_window_seconds: int | None = None,
+    default_rate_limit_seconds: float = 60.0,
+    max_rate_limit_backoff_seconds: float = 900.0,
+    default_exhausted_seconds: float = 300.0,
+    now_dt: datetime | None = None,
+) -> None:
+    """Apply routing cooldown & exhaustion outcome atomically inside an active BEGIN IMMEDIATE TX (P1-07/P1-08)."""
+    provider, account_scope, limit_id = bucket_key
+    now_utc = now_dt.astimezone(timezone.utc) if now_dt is not None else datetime.now(timezone.utc)
+    ts = utc_now_iso()
+
+    existing = conn.execute(
+        """
+        SELECT reason, until_at, consecutive_failures, updated_at
+        FROM route_cooldowns
+        WHERE provider = ? AND account_scope = ? AND limit_id = ?
+        LIMIT 1;
+        """,
+        (provider, account_scope, limit_id),
+    ).fetchone()
+
+    existing_active = False
+    existing_reason: str | None = None
+    existing_until_dt: datetime | None = None
+    existing_updated_dt: datetime | None = None
+    existing_failures = 0
+    if existing is not None:
+        existing_reason = str(existing["reason"])
+        existing_failures = int(existing["consecutive_failures"] or 0)
+        existing_updated_dt = quota.parse_utc_iso(existing["updated_at"])
+        if existing["until_at"] is None:
+            existing_active = True
+        else:
+            existing_until_dt = quota.parse_utc_iso(existing["until_at"])
+            existing_active = existing_until_dt is None or now_utc < existing_until_dt
+
+    if failure_class == "ok":
+        if existing is not None:
+            # Causal guard (P1-07): only clear an active cooldown if this successful task STARTED
+            # strictly after the cooldown was recorded (preventing older concurrent tasks from erasing newer cooldowns).
+            started_dt = quota.parse_utc_iso(task_started_at) if task_started_at else None
+            if not existing_active or (
+                started_dt is not None
+                and existing_updated_dt is not None
+                and started_dt > existing_updated_dt
+            ):
+                conn.execute(
+                    """
+                    DELETE FROM route_cooldowns
+                    WHERE provider = ? AND account_scope = ? AND limit_id = ?;
+                    """,
+                    (provider, account_scope, limit_id),
+                )
+        return
+
+    if failure_class not in ("rate_limited", "quota_exhausted", "auth_error"):
+        return
+
+    # Always persist durable exhaustion history for quota_exhausted even without a prior snapshot (P1-08).
+    if failure_class == "quota_exhausted":
+        snap_rows = conn.execute(
+            """
+            SELECT window_seconds, reset_at
+            FROM quota_snapshots
+            WHERE provider = ? AND account_scope = ? AND limit_id = ?;
+            """,
+            (provider, account_scope, limit_id),
+        ).fetchall()
+        if snap_rows:
+            conn.execute(
+                """
+                UPDATE quota_snapshots
+                SET last_known_exhausted = 1, updated_at = ?
+                WHERE provider = ? AND account_scope = ? AND limit_id = ?;
+                """,
+                (ts, provider, account_scope, limit_id),
+            )
+        else:
+            sentinel_win = exhausted_window_seconds or quota.WINDOW_5H_SECONDS
+            conn.execute(
+                """
+                INSERT INTO quota_snapshots (
+                    provider, account_scope, limit_id, window_seconds,
+                    remaining_pct, reset_at, observed_at, state, source,
+                    observation_version, last_known_exhausted, updated_at
+                ) VALUES (?, ?, ?, ?, NULL, NULL, ?, 'unknown', 'runner_quota_exhausted', 1, 1, ?);
+                """,
+                (provider, account_scope, limit_id, int(sentinel_win), ts, ts),
+            )
+
+    # Preserve stronger active restrictions (auth_error > quota_exhausted > rate_limited) (P1-07).
+    new_sev = _COOLDOWN_SEVERITY[failure_class]
+    if existing_active and existing_reason in _COOLDOWN_SEVERITY:
+        if _COOLDOWN_SEVERITY[existing_reason] > new_sev:
+            return
+
+    new_until_dt: datetime | None = None
+    if failure_class == "auth_error":
+        new_until_dt = None
+    elif failure_class == "rate_limited":
+        prev_fail = existing_failures if (existing_reason == "rate_limited") else 0
+        if retry_after_seconds is not None and retry_after_seconds > 0:
+            cd_secs = float(retry_after_seconds)
+        else:
+            cd_secs = min(
+                max_rate_limit_backoff_seconds,
+                default_rate_limit_seconds * (2 ** min(prev_fail, 6)),
+            )
+        new_until_dt = now_utc + timedelta(seconds=cd_secs)
+    elif failure_class == "quota_exhausted":
+        snap_rows = conn.execute(
+            """
+            SELECT window_seconds, reset_at
+            FROM quota_snapshots
+            WHERE provider = ? AND account_scope = ? AND limit_id = ? AND reset_at IS NOT NULL;
+            """,
+            (provider, account_scope, limit_id),
+        ).fetchall()
+        matching_dts: list[datetime] = []
+        all_future_dts: list[datetime] = []
+        for sr in snap_rows:
+            dt = quota.parse_utc_iso(sr["reset_at"])
+            if dt is not None and dt > now_utc:
+                all_future_dts.append(dt)
+                if exhausted_window_seconds is not None and int(sr["window_seconds"]) == int(exhausted_window_seconds):
+                    matching_dts.append(dt)
+        if matching_dts:
+            new_until_dt = min(matching_dts)
+        elif all_future_dts:
+            new_until_dt = min(all_future_dts)
+        else:
+            new_until_dt = now_utc + timedelta(seconds=default_exhausted_seconds)
+
+    # Monotonic deadline merge when an active cooldown of same severity already exists.
+    if (
+        existing_active
+        and existing_reason == failure_class
+        and existing_until_dt is not None
+        and new_until_dt is not None
+        and existing_until_dt > new_until_dt
+    ):
+        new_until_dt = existing_until_dt
+
+    new_failures = (existing_failures + 1) if (existing_reason == failure_class) else 1
+    until_iso = quota.format_utc_iso(new_until_dt) if new_until_dt is not None else None
+    conn.execute(
+        """
+        INSERT INTO route_cooldowns (
+            provider, account_scope, limit_id, reason, until_at, consecutive_failures, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, account_scope, limit_id) DO UPDATE SET
+            reason = excluded.reason,
+            until_at = excluded.until_at,
+            consecutive_failures = excluded.consecutive_failures,
+            updated_at = excluded.updated_at;
+        """,
+        (provider, account_scope, limit_id, failure_class, until_iso, new_failures, ts),
+    )
+
+
+def apply_task_routing_outcome(
+    bucket_key: tuple[str, str, str],
+    *,
+    failure_class: str,
+    retry_after_seconds: float | None = None,
+    task_started_at: str | None = None,
+    exhausted_window_seconds: int | None = None,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 15000,
+) -> None:
+    """Standalone atomic wrapper around `_apply_task_routing_outcome_conn`."""
+    resolved_bus = get_bus_dir(bus_dir)
+    _ensure_db_initialized(resolved_bus)
+    with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            _apply_task_routing_outcome_conn(
+                conn,
+                bucket_key=bucket_key,
+                failure_class=failure_class,
+                retry_after_seconds=retry_after_seconds,
+                task_started_at=task_started_at,
+                exhausted_window_seconds=exhausted_window_seconds,
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
 def get_consecutive_cooldown_failures(
     bucket_key: tuple[str, str, str],
     *,
@@ -3825,10 +4129,6 @@ def enqueue_auto_routed_task(
     """
     resolved_bus = get_bus_dir(bus_dir)
     _ensure_db_initialized(resolved_bus)
-    if task_profile not in routing_config.profiles:
-        raise ValueError(
-            f"Unknown task_profile={task_profile!r}; available profiles: {sorted(routing_config.profiles.keys())}"
-        )
 
     # All filesystem canonicalization happens strictly OUTSIDE the transaction.
     canonical_cwd = str(config.canonicalize_path(cwd))
@@ -3846,14 +4146,15 @@ def enqueue_auto_routed_task(
             "approval_mode": approval_mode,
             "write_policy": clean_wp,
             "prompt": prompt,
+            "timeout_seconds": timeout_seconds,
+            "group_id": group_id,
+            "parent_task_id": parent_task_id,
         }
     )
 
     task_id = generate_task_id()
     log_path = str(get_logs_dir(resolved_bus) / f"{task_id}.log")
-    eval_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
     now_iso = utc_now_iso()
-    profile_cfg = routing_config.profiles[task_profile]
 
     created_row: dict[str, Any] | None = None
     evaluation: routing.RouteEvaluation | None = None
@@ -3862,7 +4163,7 @@ def enqueue_auto_routed_task(
     with _db_conn(resolved_bus) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            # 1. Idempotency check on original routing intent BEFORE any re-scoring or reservation.
+            # 1. Idempotency check on original routing intent BEFORE profile validation, scoring, or reservation (P2-05).
             if req_id is not None:
                 existing = conn.execute(
                     "SELECT * FROM tasks WHERE client_request_id = ? LIMIT 1;",
@@ -3878,6 +4179,15 @@ def enqueue_auto_routed_task(
                     d = _row_to_dict(existing)
                     assert d is not None
                     return d, True, None
+
+            if task_profile not in routing_config.profiles:
+                raise ValueError(
+                    f"Unknown task_profile={task_profile!r}; available profiles: {sorted(routing_config.profiles.keys())}"
+                )
+            profile_cfg = routing_config.profiles[task_profile]
+
+            # Capture production clock AFTER BEGIN IMMEDIATE (P2-06).
+            eval_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
 
             # 2. Read latest snapshots, cooldowns, reservations, and inflight counts.
             snapshots, reservations, cooldowns, inflight_by_bucket = _load_routing_state_conn(conn)
@@ -3955,14 +4265,27 @@ def enqueue_auto_routed_task(
 
                 # 5. Atomically create quota reservation in the same transaction.
                 b = sel.candidate.bucket
+                ver_rows = conn.execute(
+                    """
+                    SELECT window_seconds, observation_version
+                    FROM quota_snapshots
+                    WHERE provider = ? AND account_scope = ? AND limit_id = ?;
+                    """,
+                    (b.provider, b.account_scope, b.limit_id),
+                ).fetchall()
+                ver_by_win = {int(vr["window_seconds"]): int(vr["observation_version"] or 0) for vr in ver_rows}
+                b_ver_5h = ver_by_win.get(quota.WINDOW_5H_SECONDS, 0)
+                b_ver_week = ver_by_win.get(quota.WINDOW_WEEK_SECONDS, 0)
                 conn.execute(
                     """
                     INSERT INTO quota_reservations (
                         task_id, provider, account_scope, limit_id,
                         cost_5h, cost_week, status,
                         baseline_observed_at, baseline_version,
+                        baseline_version_5h, baseline_version_week,
+                        reconciled_5h, reconciled_week,
                         created_at, updated_at, released_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, NULL);
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, NULL);
                     """,
                     (
                         task_id,
@@ -3973,6 +4296,10 @@ def enqueue_auto_routed_task(
                         float(profile_cfg.cost_week),
                         sel.snapshot_observed_at,
                         int(sel.snapshot_version),
+                        b_ver_5h,
+                        b_ver_week,
+                        1 if float(profile_cfg.cost_5h) <= 0.0 else 0,
+                        1 if float(profile_cfg.cost_week) <= 0.0 else 0,
                         now_iso,
                         now_iso,
                     ),
@@ -4008,6 +4335,41 @@ def enqueue_auto_routed_task(
     return created_row, False, evaluation
 
 
+def earliest_next_quota_events_by_provider(
+    *,
+    now: datetime,
+    bus_dir: str | Path | None = None,
+    busy_timeout_ms: int = 1000,
+) -> dict[str, datetime]:
+    """Return earliest future `reset_at` or `until_at` per provider."""
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return {}
+    now_utc = now.astimezone(timezone.utc) if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    by_provider: dict[str, datetime] = {}
+    try:
+        with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+            for prov, raw_ts in conn.execute(
+                "SELECT provider, reset_at FROM quota_snapshots WHERE reset_at IS NOT NULL;"
+            ).fetchall():
+                dt = quota.parse_utc_iso(raw_ts)
+                if dt is not None and dt > now_utc:
+                    p = str(prov)
+                    if p not in by_provider or dt < by_provider[p]:
+                        by_provider[p] = dt
+            for prov, raw_ts in conn.execute(
+                "SELECT provider, until_at FROM route_cooldowns WHERE until_at IS NOT NULL;"
+            ).fetchall():
+                dt = quota.parse_utc_iso(raw_ts)
+                if dt is not None and dt > now_utc:
+                    p = str(prov)
+                    if p not in by_provider or dt < by_provider[p]:
+                        by_provider[p] = dt
+    except sqlite3.OperationalError:
+        return {}
+    return by_provider
+
+
 def earliest_next_quota_event_at(
     *,
     now: datetime,
@@ -4015,22 +4377,12 @@ def earliest_next_quota_event_at(
     busy_timeout_ms: int = 1000,
 ) -> datetime | None:
     """Return earliest future `reset_at` (from quota_snapshots) or `until_at` (from route_cooldowns)."""
-    resolved_bus = get_bus_dir(bus_dir)
-    if not (resolved_bus / "bus.db").is_file():
+    by_prov = earliest_next_quota_events_by_provider(
+        now=now,
+        bus_dir=bus_dir,
+        busy_timeout_ms=busy_timeout_ms,
+    )
+    if not by_prov:
         return None
-    now_utc = now.astimezone(timezone.utc) if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
-    best: datetime | None = None
-    try:
-        with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
-            for (raw_ts,) in conn.execute("SELECT reset_at FROM quota_snapshots WHERE reset_at IS NOT NULL;").fetchall():
-                dt = quota.parse_utc_iso(raw_ts)
-                if dt is not None and dt > now_utc and (best is None or dt < best):
-                    best = dt
-            for (raw_ts,) in conn.execute("SELECT until_at FROM route_cooldowns WHERE until_at IS NOT NULL;").fetchall():
-                dt = quota.parse_utc_iso(raw_ts)
-                if dt is not None and dt > now_utc and (best is None or dt < best):
-                    best = dt
-    except sqlite3.OperationalError:
-        return None
-    return best
+    return min(by_prov.values())
 

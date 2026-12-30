@@ -20,7 +20,7 @@ QuotaState = Literal["known", "disabled", "unknown"]
 
 _PERCENT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%?\s*$")
 _RETRY_AFTER_RE = re.compile(
-    r"(?:retry[-_\s]?after\s*[:=]\s*|(?:try\s+again|retry)\s+in\s+)(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)?\b",
+    r"(?:retry[-_\s]?after\s*[:=]\s*|(?:try\s+again|retry)\s+in\s+)(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|m|min|mins|minute|minutes|s|sec|secs|second|seconds)?\b",
     re.IGNORECASE,
 )
 
@@ -180,6 +180,11 @@ def parse_retry_after_seconds(text: str | None, *, minimum: float = 1.0, maximum
         return None
     if not math.isfinite(val) or val <= 0:
         return None
+    unit = (match.group(2) or "s").lower()
+    if unit in ("m", "min", "mins", "minute", "minutes"):
+        val *= 60.0
+    elif unit in ("h", "hr", "hrs", "hour", "hours"):
+        val *= 3600.0
     return max(minimum, min(maximum, val))
 
 
@@ -284,15 +289,13 @@ def parse_agy_usage_to_windows(
         if low_rem == "disabled":
             state = "disabled"
             remaining_pct = None
-        elif reset_malformed:
-            # Malformed reset_at timestamp degrades the window to unknown (fail-safe).
-            state = "unknown"
-            remaining_pct = None
         else:
             match = _PERCENT_RE.fullmatch(raw_remaining)
             if match:
                 val = float(match.group(1))
                 if math.isfinite(val) and 0.0 <= val <= 100.0:
+                    # Preserve definite remaining_pct even when reset_at is malformed (P1-12);
+                    # routing treats reset_at=None as freshness-uncertain + refresh_required.
                     state = "known"
                     remaining_pct = round(val, 4)
                 else:
@@ -352,16 +355,8 @@ def _parse_codex_window_obj(
     parsed_reset: str | None = None
     if raw_reset is not None and str(raw_reset).strip() != "":
         parsed_reset = parse_epoch_or_iso_utc(raw_reset)
-        if parsed_reset is None:
-            return QuotaWindow(
-                window_seconds=window_seconds,
-                remaining_pct=None,
-                reset_at=None,
-                observed_at=observed_at,
-                state="unknown",
-                source=source,
-            )
 
+    # Preserve definite remaining_pct even if reset_at is missing/malformed (P1-12).
     remaining_pct = round(max(0.0, min(100.0, 100.0 - used_val)), 4)
     return QuotaWindow(
         window_seconds=window_seconds,
