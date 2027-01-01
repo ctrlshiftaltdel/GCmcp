@@ -1896,7 +1896,12 @@ sys.exit(1)
     assert row is not None
     assert row["status"] == "failed"
     assert row["failure_class"] == "io_error"
-    assert w._probe_wakeup.is_set() is False
+    # P1 triggers a scoped post-launch quota refresh for the launched provider,
+    # while spoofed stderr '401 Unauthorized' MUST NOT trigger an auth_error cooldown.
+    assert w._probe_wakeup.is_set() is True
+    assert w._probe_pending_providers == {"codex"}
+    _, _, cooldowns, _ = db.get_routing_state(bus_dir=bus_dir)
+    assert cooldowns == {}
 
 
 def test_r12_p2_1_session_mismatch_blocks_startup_retry(tmp_path: Path) -> None:
@@ -2233,7 +2238,12 @@ sys.exit(1)
     assert row is not None
     assert row["status"] == "failed"
     assert row["failure_class"] == "protocol_error"
-    assert w._probe_wakeup.is_set() is False
+    # P1 triggers a scoped post-launch quota refresh for the launched provider,
+    # while ignored 'quota exceeded' MUST NOT record a quota_exhausted cooldown.
+    assert w._probe_wakeup.is_set() is True
+    assert w._probe_pending_providers == {"codex"}
+    _, _, cooldowns, _ = db.get_routing_state(bus_dir=bus_dir)
+    assert cooldowns == {}
 
 
 

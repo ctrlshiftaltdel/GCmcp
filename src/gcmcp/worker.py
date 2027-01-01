@@ -59,6 +59,7 @@ QUOTA_PROBE_BACKOFF_SCHEDULE = (5.0, 15.0, 45.0, 60.0)
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
 MAX_RATE_LIMIT_COOLDOWN_SECONDS = 900.0
 DEFAULT_QUOTA_EXHAUSTED_COOLDOWN_SECONDS = 300.0
+WAL_CHECKPOINT_THRESHOLD_BYTES = 2 * 1024 * 1024
 _SUMMARY_TRUNC_MARKER = "...[truncated; showing tail; see log_path for full output]\n"
 
 # Supervised launch wrapper: blocks on 1-byte gate_r BEFORE execvp (zero task side-effects on EOF/abort).
@@ -1175,12 +1176,27 @@ class GCmcpWorker:
             if not self._shutdown.is_set() and (now_mono - self._last_prune_mono >= self.config.prune_interval):
                 self._last_prune_mono = now_mono
                 try:
-                    db.prune_tasks(
+                    prune_res = db.prune_tasks(
                         keep_days=self.config.prune_keep_days,
                         keep_min=self.config.prune_keep_min,
                         max_tasks=self.config.prune_max_tasks,
                         bus_dir=self.config.bus_dir,
                     )
+                    if not self._shutdown.is_set() and self._active_task_count() == 0:
+                        wal_path = Path(self.config.bus_dir) / "bus.db-wal"
+                        try:
+                            wal_size = wal_path.stat().st_size
+                        except OSError:
+                            wal_size = 0
+                        deleted_tasks = int(prune_res.get("deleted_tasks", 0)) if isinstance(prune_res, dict) else 0
+                        if wal_size > WAL_CHECKPOINT_THRESHOLD_BYTES or deleted_tasks > 0:
+                            cp = db.checkpoint_wal(bus_dir=self.config.bus_dir, mode="TRUNCATE")
+                            logger.debug(
+                                "Idle WAL checkpoint completed: %s (wal_size=%d, deleted_tasks=%d)",
+                                cp,
+                                wal_size,
+                                deleted_tasks,
+                            )
                 except Exception as exc:
                     logger.debug("Background prune error: %s", exc)
 
@@ -1792,6 +1808,7 @@ class GCmcpWorker:
         is_auto_routed = row.get("routing_decision") is not None
         prestart_blocked = False
         launch_gate_ever_released = False
+        should_invalidate_caps = False
         last_retry_after: float | None = None
         task_tmp_dir: Path | None = None
         task_tmp_identity: tuple[int, int] | None = None
@@ -2429,7 +2446,7 @@ class GCmcpWorker:
                             parsed.summary,
                         )
                         if classification.invalidate_capabilities:
-                            self.invalidate_capabilities()
+                            should_invalidate_caps = True
                     else:
                         failure_class = "io_error"
                         err_detail = io_error_detail or stdin_error_detail
@@ -2467,7 +2484,7 @@ class GCmcpWorker:
                     if failure_class == "timeout" and timeout_reason is None:
                         timeout_reason = "runner_timeout"
                     if classification.invalidate_capabilities:
-                        self.invalidate_capabilities()
+                        should_invalidate_caps = True
 
                 if (
                     runner.pool_type == "agent"
@@ -2567,7 +2584,10 @@ class GCmcpWorker:
             )
             if not prestart_blocked:
                 eff_fc = failure_class or ("ok" if status == "done" else "runtime_error")
-                if (is_auto_routed and eff_fc == "ok") or eff_fc in ("quota_exhausted", "auth_error"):
+                if should_invalidate_caps or (
+                    task.runner in ("agy", "codex")
+                    and (launch_gate_ever_released or eff_fc in ("quota_exhausted", "auth_error"))
+                ):
                     self.invalidate_capabilities(providers=[task.runner])
 
             active_lease.release_once()

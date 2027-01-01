@@ -413,6 +413,37 @@ def open_wal_keepalive_conn(bus_dir: str | Path | None = None) -> sqlite3.Connec
     return conn
 
 
+_VALID_WAL_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
+
+
+def checkpoint_wal(
+    *,
+    bus_dir: str | Path | None = None,
+    mode: str = "TRUNCATE",
+    busy_timeout_ms: int = 1000,
+) -> dict[str, int]:
+    """Run `PRAGMA wal_checkpoint(<mode>)` safely; degrades once to PASSIVE if TRUNCATE is busy."""
+    if not isinstance(mode, str):
+        raise ValueError(f"Invalid WAL checkpoint mode: {mode!r}")
+    mode_upper = mode.strip().upper()
+    if mode_upper not in _VALID_WAL_CHECKPOINT_MODES:
+        raise ValueError(f"Invalid WAL checkpoint mode: {mode!r}")
+    resolved_bus = get_bus_dir(bus_dir)
+    if not (resolved_bus / "bus.db").is_file():
+        return {"busy": 0, "log": 0, "checkpointed": 0}
+    try:
+        with _db_conn(resolved_bus, busy_timeout_ms=busy_timeout_ms) as conn:
+            row = conn.execute(f"PRAGMA wal_checkpoint({mode_upper});").fetchone()
+            busy, log, checkpointed = (int(row[0]), int(row[1]), int(row[2])) if row is not None else (0, 0, 0)
+            if busy != 0 and mode_upper == "TRUNCATE":
+                fb_row = conn.execute("PRAGMA wal_checkpoint(PASSIVE);").fetchone()
+                if fb_row is not None:
+                    busy, log, checkpointed = int(fb_row[0]), int(fb_row[1]), int(fb_row[2])
+            return {"busy": busy, "log": log, "checkpointed": checkpointed}
+    except sqlite3.Error:
+        return {"busy": 1, "log": -1, "checkpointed": -1}
+
+
 def _infer_legacy_policy_domain(
     b_runner: str,
     b_proj_key: str,
@@ -3241,6 +3272,42 @@ def read_capabilities(*, bus_dir: str | Path | None = None) -> dict[str, Any] | 
 
 # --- Pruning (SQL-level protection for non-terminal & cleanup_status='pending') ---
 
+def _scan_orphan_task_logs(
+    dir_fd: int,
+    *,
+    live_task_ids: set[str],
+    skip_filenames: set[str],
+    cutoff_epoch: float,
+    dry_run: bool,
+) -> tuple[int, int]:
+    """Scan trusted `logs/` dir_fd for expired regular non-symlink `task_*.log` absent from `tasks`."""
+    orphan_logs = 0
+    orphan_bytes = 0
+    try:
+        entries = os.listdir(dir_fd)
+    except OSError:
+        return 0, 0
+    for fname in entries:
+        if fname in skip_filenames or not fname.endswith(".log"):
+            continue
+        tid = fname[:-4]
+        if not is_valid_task_id(tid) or tid in live_task_ids:
+            continue
+        try:
+            st = os.lstat(fname, dir_fd=dir_fd)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_mtime >= cutoff_epoch:
+                continue
+            if not dry_run:
+                os.unlink(fname, dir_fd=dir_fd)
+            orphan_logs += 1
+            orphan_bytes += st.st_size
+        except OSError:
+            continue
+    return orphan_logs, orphan_bytes
+
+
 def prune_tasks(
     *,
     keep_days: int = config.DEFAULT_PRUNE_KEEP_DAYS,
@@ -3249,18 +3316,21 @@ def prune_tasks(
     dry_run: bool = False,
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Prune old terminal tasks and their logs (SQL-level protection for non-terminal & pending file cleanup)."""
+    """Prune old terminal tasks, their logs, and expired orphan `task_*.log` files."""
     resolved_bus = get_bus_dir(bus_dir)
     if not (resolved_bus / "bus.db").is_file():
         return {
             "deleted_tasks": 0,
             "deleted_logs": 0,
+            "deleted_orphan_logs": 0,
             "freed_bytes": 0,
             "keep_days": keep_days,
             "keep_min": keep_min,
             "max_tasks": max_tasks,
         }
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(0, keep_days))).isoformat(timespec="milliseconds")
+    now_dt = datetime.now(timezone.utc)
+    cutoff = (now_dt - timedelta(days=max(0, keep_days))).isoformat(timespec="milliseconds")
+    cutoff_epoch = now_dt.timestamp() - max(0, keep_days) * 86400.0
     with _db_conn(resolved_bus) as conn:
         all_rows = conn.execute(
             """
@@ -3271,6 +3341,7 @@ def prune_tasks(
             """
         ).fetchall()
 
+    all_task_ids = {str(r["id"]) for r in all_rows}
     protected_ids = {r["id"] for r in all_rows[: max(0, keep_min)]}
     candidates: list[str] = []
     for idx, r in enumerate(all_rows):
@@ -3287,40 +3358,47 @@ def prune_tasks(
 
     deleted_tasks = len(candidates)
     deleted_logs = 0
+    deleted_orphan_logs = 0
     freed_bytes = 0
-
-    if not candidates:
-        return {
-            "deleted_tasks": 0,
-            "deleted_logs": 0,
-            "freed_bytes": 0,
-            "keep_days": keep_days,
-            "keep_min": keep_min,
-            "max_tasks": max_tasks,
-        }
 
     if dry_run:
         dir_fd: int | None = None
         try:
             dir_fd = open_trusted_logs_dir_fd(resolved_bus, create=False)
-        except OSError:
+        except (OSError, PermissionError):
             dir_fd = None
         try:
-            for tid in candidates:
-                if dir_fd is not None and is_valid_task_id(tid):
-                    try:
-                        st = os.lstat(f"{tid}.log", dir_fd=dir_fd)
-                        if stat.S_ISREG(st.st_mode):
-                            deleted_logs += 1
-                            freed_bytes += st.st_size
-                    except OSError:
-                        pass
+            if dir_fd is not None:
+                handled: set[str] = set()
+                for tid in candidates:
+                    if is_valid_task_id(tid):
+                        fname = f"{tid}.log"
+                        handled.add(fname)
+                        try:
+                            st = os.lstat(fname, dir_fd=dir_fd)
+                            if stat.S_ISREG(st.st_mode):
+                                deleted_logs += 1
+                                freed_bytes += st.st_size
+                        except OSError:
+                            pass
+                if keep_days > 0:
+                    orph_cnt, orph_bytes = _scan_orphan_task_logs(
+                        dir_fd,
+                        live_task_ids=all_task_ids,
+                        skip_filenames=handled,
+                        cutoff_epoch=cutoff_epoch,
+                        dry_run=True,
+                    )
+                    deleted_orphan_logs += orph_cnt
+                    deleted_logs += orph_cnt
+                    freed_bytes += orph_bytes
         finally:
             if dir_fd is not None:
                 os.close(dir_fd)
         return {
             "deleted_tasks": deleted_tasks,
             "deleted_logs": deleted_logs,
+            "deleted_orphan_logs": deleted_orphan_logs,
             "freed_bytes": freed_bytes,
             "keep_days": keep_days,
             "keep_min": keep_min,
@@ -3328,47 +3406,64 @@ def prune_tasks(
         }
 
     actually_deleted = 0
+    remaining_task_ids: set[str] = set(all_task_ids)
     with _db_conn(resolved_bus) as conn:
-        conn.execute("BEGIN IMMEDIATE;")
-        try:
-            for i in range(0, len(candidates), PRUNE_DELETE_BATCH_SIZE):
-                batch = candidates[i : i + PRUNE_DELETE_BATCH_SIZE]
-                placeholders = ",".join("?" for _ in batch)
-                cur = conn.execute(
-                    f"""
-                    DELETE FROM tasks
-                    WHERE id IN ({placeholders})
-                      AND status IN ('done', 'failed', 'cancelled')
-                      AND NOT EXISTS (
-                          SELECT 1 FROM file_tasks ft
-                          WHERE ft.task_id = tasks.id AND ft.cleanup_status = 'pending'
-                      );
-                    """,
-                    batch,
-                )
-                actually_deleted += max(0, cur.rowcount)
-            conn.execute("COMMIT;")
-        except Exception:
-            conn.execute("ROLLBACK;")
-            raise
+        if candidates:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                for i in range(0, len(candidates), PRUNE_DELETE_BATCH_SIZE):
+                    batch = candidates[i : i + PRUNE_DELETE_BATCH_SIZE]
+                    placeholders = ",".join("?" for _ in batch)
+                    cur = conn.execute(
+                        f"""
+                        DELETE FROM tasks
+                        WHERE id IN ({placeholders})
+                          AND status IN ('done', 'failed', 'cancelled')
+                          AND NOT EXISTS (
+                              SELECT 1 FROM file_tasks ft
+                              WHERE ft.task_id = tasks.id AND ft.cleanup_status = 'pending'
+                          );
+                        """,
+                        batch,
+                    )
+                    actually_deleted += max(0, cur.rowcount)
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+        remaining_task_ids = {str(r[0]) for r in conn.execute("SELECT id FROM tasks;").fetchall()}
 
     dir_fd = None
     try:
         dir_fd = open_trusted_logs_dir_fd(resolved_bus, create=False)
-    except OSError:
+    except (OSError, PermissionError):
         dir_fd = None
     try:
-        for tid in candidates:
-            if dir_fd is not None and is_valid_task_id(tid):
-                fname = f"{tid}.log"
-                try:
-                    st = os.lstat(fname, dir_fd=dir_fd)
-                    if stat.S_ISREG(st.st_mode):
-                        os.unlink(fname, dir_fd=dir_fd)
-                        deleted_logs += 1
-                        freed_bytes += st.st_size
-                except OSError:
-                    pass
+        if dir_fd is not None:
+            handled = set()
+            for tid in candidates:
+                if is_valid_task_id(tid) and tid not in remaining_task_ids:
+                    fname = f"{tid}.log"
+                    handled.add(fname)
+                    try:
+                        st = os.lstat(fname, dir_fd=dir_fd)
+                        if stat.S_ISREG(st.st_mode):
+                            os.unlink(fname, dir_fd=dir_fd)
+                            deleted_logs += 1
+                            freed_bytes += st.st_size
+                    except OSError:
+                        pass
+            if keep_days > 0:
+                orph_cnt, orph_bytes = _scan_orphan_task_logs(
+                    dir_fd,
+                    live_task_ids=remaining_task_ids,
+                    skip_filenames=handled,
+                    cutoff_epoch=cutoff_epoch,
+                    dry_run=False,
+                )
+                deleted_orphan_logs += orph_cnt
+                deleted_logs += orph_cnt
+                freed_bytes += orph_bytes
     finally:
         if dir_fd is not None:
             os.close(dir_fd)
@@ -3376,6 +3471,7 @@ def prune_tasks(
     return {
         "deleted_tasks": actually_deleted,
         "deleted_logs": deleted_logs,
+        "deleted_orphan_logs": deleted_orphan_logs,
         "freed_bytes": freed_bytes,
         "keep_days": keep_days,
         "keep_min": keep_min,

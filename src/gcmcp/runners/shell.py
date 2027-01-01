@@ -136,15 +136,22 @@ def _is_trusted_wait_pr_ci_script(arg0: str) -> bool:
 def _resolve_trusted_gcmcp_binary(arg0: str) -> Path | None:
     """Resolve arg0 to a verified canonical installed gcmcp CLI entrypoint, or None if untrusted.
 
-    Each trusted anchor (`<bus_dir>/bin/gcmcp`, `<runtime_root>/.venv/bin/gcmcp`) must itself
-    resolve to an executable regular file strictly inside its trusted directory (blocking symlink
-    escapes), and the candidate must reside in one of those trusted directories.
+    Accepts bare `gcmcp` (resolved via `shutil.which("gcmcp")`) as well as absolute paths and
+    symlinks (e.g. `~/.local/bin/gcmcp -> ~/.gcmcp/bin/gcmcp`), while rejecting relative paths
+    such as `./gcmcp`. Each trusted anchor (`<bus_dir>/bin/gcmcp`, `<runtime_root>/.venv/bin/gcmcp`)
+    must itself resolve to an executable regular file strictly inside its trusted directory
+    (blocking symlink escapes), and `real_cand` must match `real_anchor` exactly.
     """
-    candidate = Path(os.path.expanduser(arg0))
+    if arg0 == "gcmcp":
+        resolved_which = shutil.which("gcmcp")
+        if not resolved_which:
+            return None
+        candidate = Path(os.path.expanduser(resolved_which))
+    else:
+        candidate = Path(os.path.expanduser(arg0))
     if not candidate.is_absolute() or candidate.name != "gcmcp":
         return None
     try:
-        cand_parent_real = Path(os.path.realpath(str(candidate.parent)))
         real_cand = Path(os.path.realpath(str(candidate)))
     except OSError:
         return None
@@ -175,7 +182,7 @@ def _resolve_trusted_gcmcp_binary(arg0: str) -> Path | None:
                 continue
         except ValueError:
             continue
-        if cand_parent_real == real_dir and real_cand == real_anchor:
+        if real_cand == real_anchor:
             return real_anchor
     return None
 
@@ -500,7 +507,7 @@ def verify_readonly_shell_command(command: str) -> tuple[bool, str | None]:
             return True, None
         return False, f"untrusted wait_pr_ci.sh path {raw_prog!r}"
 
-    # Trusted installed gcmcp CLI entrypoint (absolute realpath match + strict read-only subcommands only).
+    # Trusted installed gcmcp CLI entrypoint (bare `gcmcp` or absolute/symlink canonical anchor match + strict read-only subcommands).
     if Path(raw_prog).name == "gcmcp":
         if not _is_trusted_gcmcp_binary(raw_prog):
             return False, f"untrusted gcmcp path {raw_prog!r}"

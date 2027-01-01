@@ -191,7 +191,8 @@ def test_gcmcp_readonly_allowlist_positive_and_adversarial(
     untrusted_bin.chmod(0o755)
     nonexec_bin.chmod(0o644)
 
-    # External symlinks with exact basename 'gcmcp' (pointing to untrusted OR trusted) must be rejected
+    # External symlink pointing to untrusted binary must be rejected;
+    # symlink pointing to a verified trusted anchor (e.g. ~/.local/bin/gcmcp -> ~/.gcmcp/bin/gcmcp) is allowed.
     ext_link_untrusted = tmp_path / "ext1" / "gcmcp"
     ext_link_untrusted.parent.mkdir(parents=True, exist_ok=True)
     ext_link_untrusted.symlink_to(untrusted_bin)
@@ -201,9 +202,15 @@ def test_gcmcp_readonly_allowlist_positive_and_adversarial(
 
     monkeypatch.setattr(config, "get_bus_dir", lambda _b=None: bus)
     monkeypatch.setattr(config, "get_runtime_root", lambda: runtime_root)
+    monkeypatch.setattr(shutil, "which", lambda name, *_a, **_kw: str(ext_link_to_trusted) if name == "gcmcp" else None)
 
-    # Positive cases
+    # Positive cases (including bare `gcmcp` resolved via PATH and symlink to trusted anchor)
     for cmd in (
+        "gcmcp status",
+        "gcmcp status --limit 10",
+        "gcmcp doctor --json",
+        f"{ext_link_to_trusted} status",
+        f"{ext_link_to_trusted} doctor --json",
         f"{trusted_bus_bin} status",
         f"{trusted_bus_bin} status --limit 10",
         f"{trusted_bus_bin} status --limit=5 --status running --runner codex",
@@ -220,13 +227,6 @@ def test_gcmcp_readonly_allowlist_positive_and_adversarial(
 
     # ShellRunner.build_command resolves canonical trusted entrypoint for mutex_exempt gcmcp
     sr = ShellRunner()
-    task_spec = TaskSpec(
-        task_id="task_1700000000_a1b2c3d4",
-        runner="shell",
-        prompt=f"{trusted_bus_bin} status",
-        cwd=str(tmp_path),
-        project_root=str(tmp_path),
-    )
     ro_policy = ResolvedExecutionPolicy(
         mode="read_only",
         approval_mode="default",
@@ -235,17 +235,22 @@ def test_gcmcp_readonly_allowlist_positive_and_adversarial(
         project_root=tmp_path,
         cwd=tmp_path,
     )
-    built = sr.build_command(task_spec, ro_policy, tmp_path, RunnerPreparationPlan())
-    assert built.argv == [os.path.realpath(str(trusted_bus_bin)), "status"]
+    for prompt_cmd in (f"{ext_link_to_trusted} status", "gcmcp status", f"{trusted_bus_bin} status"):
+        task_spec = TaskSpec(
+            task_id="task_1700000000_a1b2c3d4",
+            runner="shell",
+            prompt=prompt_cmd,
+            cwd=str(tmp_path),
+            project_root=str(tmp_path),
+        )
+        built = sr.build_command(task_spec, ro_policy, tmp_path, RunnerPreparationPlan())
+        assert built.argv == [os.path.realpath(str(trusted_bus_bin)), "status"]
 
     # Adversarial / rejected cases (including Unicode digit ² & oversized limit)
     for bad in (
-        "gcmcp status",
-        "gcmcp doctor",
         "./gcmcp status",
         f"{untrusted_bin} status",
         f"{ext_link_untrusted} status",
-        f"{ext_link_to_trusted} status",
         f"{trusted_bus_bin}",
         f"{trusted_bus_bin} update",
         f"{trusted_bus_bin} restart",
@@ -274,6 +279,12 @@ def test_gcmcp_readonly_allowlist_positive_and_adversarial(
         ok, reason = verify_readonly_shell_command(bad)
         assert ok is False, f"expected reject for {bad!r}"
         assert reason
+
+    # Bare `gcmcp` pointing to untrusted binary or missing from PATH must be rejected
+    monkeypatch.setattr(shutil, "which", lambda name, *_a, **_kw: str(untrusted_bin) if name == "gcmcp" else None)
+    assert verify_readonly_shell_command("gcmcp status")[0] is False
+    monkeypatch.setattr(shutil, "which", lambda *_a, **_kw: None)
+    assert verify_readonly_shell_command("gcmcp doctor --json")[0] is False
 
     # Trusted anchor replaced with a symlink escaping its trusted dir must be rejected
     trusted_bus_bin.unlink()
