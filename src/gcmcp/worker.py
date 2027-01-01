@@ -1808,6 +1808,7 @@ class GCmcpWorker:
         is_auto_routed = row.get("routing_decision") is not None
         prestart_blocked = False
         launch_gate_ever_released = False
+        should_invalidate_caps = False
         last_retry_after: float | None = None
         task_tmp_dir: Path | None = None
         task_tmp_identity: tuple[int, int] | None = None
@@ -2445,7 +2446,7 @@ class GCmcpWorker:
                             parsed.summary,
                         )
                         if classification.invalidate_capabilities:
-                            self.invalidate_capabilities()
+                            should_invalidate_caps = True
                     else:
                         failure_class = "io_error"
                         err_detail = io_error_detail or stdin_error_detail
@@ -2483,7 +2484,7 @@ class GCmcpWorker:
                     if failure_class == "timeout" and timeout_reason is None:
                         timeout_reason = "runner_timeout"
                     if classification.invalidate_capabilities:
-                        self.invalidate_capabilities()
+                        should_invalidate_caps = True
 
                 if (
                     runner.pool_type == "agent"
@@ -2581,9 +2582,12 @@ class GCmcpWorker:
                     "release_reservation_immediately": not launch_gate_ever_released,
                 }
             )
-            if not prestart_blocked and task.runner in ("agy", "codex"):
+            if not prestart_blocked:
                 eff_fc = failure_class or ("ok" if status == "done" else "runtime_error")
-                if launch_gate_ever_released or eff_fc in ("quota_exhausted", "auth_error"):
+                if should_invalidate_caps or (
+                    task.runner in ("agy", "codex")
+                    and (launch_gate_ever_released or eff_fc in ("quota_exhausted", "auth_error"))
+                ):
                     self.invalidate_capabilities(providers=[task.runner])
 
             active_lease.release_once()

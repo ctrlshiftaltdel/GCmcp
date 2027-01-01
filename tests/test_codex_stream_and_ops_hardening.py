@@ -149,6 +149,24 @@ def test_codex_stream_parser_init_item_completed_still_protocol_error() -> None:
     assert res.error_code == "protocol_error"
 
 
+def test_codex_stream_parser_implicit_turn_marks_side_effects_started() -> None:
+    """Implicit turn via reasoning item marks side_effects_started=True so transient failure is not retried."""
+    parser = CodexStreamParser()
+    parser.feed_line(json.dumps({"type": "thread.started", "thread_id": VALID_UUID}) + "\n", stream="stdout")
+    parser.feed_line(
+        json.dumps({"type": "item.started", "item": {"type": "reasoning"}}) + "\n",
+        stream="stdout",
+    )
+    parser.feed_line(
+        json.dumps({"type": "turn.failed", "error": {"message": "connection reset by peer"}}) + "\n",
+        stream="stdout",
+    )
+    res = parser.finalize(exit_code=1, aux_files={})
+    assert res.side_effects_started is True
+    classification = CodexRunner().classify_failure(exit_code=1, parsed=res, stderr_tail="")
+    assert classification.retryable_startup is False
+
+
 def test_codex_telemetry_sessions_roots_excludes_bucket(tmp_path: Path) -> None:
     """CodexRunner.telemetry_sessions_roots() must only inspect trusted codex_source_dir."""
     src_dir = tmp_path / "codex_src"
@@ -202,6 +220,7 @@ class _FakeCodexRunner:
         protocol_valid: bool = True,
         terminal_state: str = "completed",
         failure_class: str = "ok",
+        invalidate_capabilities: bool = False,
     ) -> None:
         self.name = "codex"
         self.pool_type = "agent"
@@ -209,6 +228,7 @@ class _FakeCodexRunner:
         self._protocol_valid = protocol_valid
         self._terminal_state = terminal_state
         self._failure_class = failure_class
+        self._invalidate_capabilities = invalidate_capabilities
 
     def probe_capabilities(self, timeout: float = 10.0) -> RunnerCapabilities:
         del timeout
@@ -255,7 +275,10 @@ class _FakeCodexRunner:
         stderr_tail: str,
     ) -> FailureClassification:
         del exit_code, parsed, stderr_tail
-        return FailureClassification(failure_class=self._failure_class)
+        return FailureClassification(
+            failure_class=self._failure_class,
+            invalidate_capabilities=self._invalidate_capabilities,
+        )
 
 
 def _make_worker_for_p1(tmp_path: Path, name: str, runner: _FakeCodexRunner) -> tuple[Path, Path, worker_mod.GCmcpWorker, list[Any]]:
@@ -350,6 +373,47 @@ def test_p1_unlaunched_tasks_do_not_trigger_invalidate_capabilities(tmp_path: Pa
     final_b = db.get_task(t_b["id"], bus_dir=bus_b)
     assert final_b is not None and final_b["failure_class"] == "prestart_gate_blocked"
     assert calls_b == []
+
+
+def test_p1_quota_exhausted_invalidates_once_post_commit_scoped(tmp_path: Path) -> None:
+    """quota_exhausted/auth_error calls invalidate_capabilities once, scoped to [task.runner], after DB commit."""
+    for fc in ("quota_exhausted", "auth_error"):
+        runner = _FakeCodexRunner(
+            exit_code=1,
+            protocol_valid=True,
+            terminal_state="failed",
+            failure_class=fc,
+            invalidate_capabilities=True,
+        )
+        bus, proj, w, _ = _make_worker_for_p1(tmp_path, f"post_commit_{fc}", runner)
+        t, _ = db.enqueue_task(
+            runner="codex",
+            prompt=fc,
+            cwd=str(proj),
+            mode="full",
+            write_policy="host",
+            bus_dir=bus,
+        )
+        observed_calls: list[tuple[Any, str | None]] = []
+        orig = w.invalidate_capabilities
+
+        def _post_commit_spy(
+            providers: list[str] | set[str] | None = None,
+            *,
+            force: bool = False,
+            _tid: str = t["id"],
+            _bus: Path = bus,
+            _orig: Any = orig,
+        ) -> None:
+            snap = db.get_task(_tid, bus_dir=_bus)
+            observed_calls.append((list(providers) if providers is not None else None, snap["status"] if snap else None))
+            _orig(providers=providers, force=force)
+
+        w.invalidate_capabilities = _post_commit_spy  # type: ignore[method-assign]
+        claimed = db.claim_next_task(bus_dir=bus)
+        assert claimed is not None
+        w.execute_task(claimed)
+        assert observed_calls == [(["codex"], "failed")], f"fc={fc} got {observed_calls!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -531,3 +595,26 @@ def test_p3_prune_tasks_cleans_expired_orphan_logs_safely(tmp_path: Path) -> Non
     assert fresh_orphan.exists()
     assert sym_orphan.is_symlink() and outside.exists()
     assert service_log.exists()
+
+
+def test_p3_checkpoint_wal_rejects_empty_and_non_string_mode(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    with pytest.raises(ValueError):
+        db.checkpoint_wal(bus_dir=bus, mode="")
+    with pytest.raises(ValueError):
+        db.checkpoint_wal(bus_dir=bus, mode=None)  # type: ignore[arg-type]
+
+
+def test_p3_prune_tasks_keep_days_zero_preserves_orphan_logs(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    logs_dir = db.get_logs_dir(bus)
+    old_orphan = logs_dir / "task_1700000099_abcd1234.log"
+    old_orphan.write_text("keep when keep_days=0\n", encoding="utf-8")
+    old_epoch = time.time() - 30 * 86400
+    os.utime(old_orphan, (old_epoch, old_epoch))
+
+    res = db.prune_tasks(keep_days=0, keep_min=1, max_tasks=100, dry_run=False, bus_dir=bus)
+    assert res["deleted_orphan_logs"] == 0
+    assert old_orphan.exists()

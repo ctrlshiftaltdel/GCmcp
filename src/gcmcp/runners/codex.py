@@ -311,6 +311,7 @@ class CodexStreamParser:
             if self._state == "THREAD_STARTED":
                 self._state = "TURN_STARTED"
                 self._implicit_turn = True
+                self._side_effects_started = True
             if self._state != "TURN_STARTED":
                 self._fail_protocol(f"Illegal {ev_type} in state {self._state}")
                 return StreamUpdate(log_text=f"[protocol_error] {self._protocol_error_reason}\n", is_progress=True)

@@ -423,7 +423,9 @@ def checkpoint_wal(
     busy_timeout_ms: int = 1000,
 ) -> dict[str, int]:
     """Run `PRAGMA wal_checkpoint(<mode>)` safely; degrades once to PASSIVE if TRUNCATE is busy."""
-    mode_upper = (mode or "TRUNCATE").strip().upper()
+    if not isinstance(mode, str):
+        raise ValueError(f"Invalid WAL checkpoint mode: {mode!r}")
+    mode_upper = mode.strip().upper()
     if mode_upper not in _VALID_WAL_CHECKPOINT_MODES:
         raise ValueError(f"Invalid WAL checkpoint mode: {mode!r}")
     resolved_bus = get_bus_dir(bus_dir)
