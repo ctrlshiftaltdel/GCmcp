@@ -218,6 +218,8 @@ class CodexStreamParser:
         self._agent_message_len = 0
 
         self._state: Literal["INIT", "THREAD_STARTED", "TURN_STARTED", "COMPLETED", "FAILED", "PROTOCOL_ERROR"] = "INIT"
+        self._implicit_turn: bool = False
+        self._turn_started_seen: bool = False
         self._protocol_error_reason: str | None = None
         self._session_id: str | None = None
         self._side_effects_started = False
@@ -288,6 +290,15 @@ class CodexStreamParser:
             self._side_effects_started = True
             if self._state == "THREAD_STARTED":
                 self._state = "TURN_STARTED"
+                self._turn_started_seen = True
+                return StreamUpdate(
+                    log_text="[turn.started]\n",
+                    live_activity="thinking",
+                    is_progress=True,
+                )
+            if self._state == "TURN_STARTED" and self._implicit_turn and not self._turn_started_seen:
+                self._turn_started_seen = True
+                self._implicit_turn = False
                 return StreamUpdate(
                     log_text="[turn.started]\n",
                     live_activity="thinking",
@@ -297,6 +308,9 @@ class CodexStreamParser:
             return StreamUpdate(log_text=f"[protocol_error] {self._protocol_error_reason}\n", is_progress=True)
 
         if ev_type in ("item.started", "item.updated", "item.completed"):
+            if self._state == "THREAD_STARTED":
+                self._state = "TURN_STARTED"
+                self._implicit_turn = True
             if self._state != "TURN_STARTED":
                 self._fail_protocol(f"Illegal {ev_type} in state {self._state}")
                 return StreamUpdate(log_text=f"[protocol_error] {self._protocol_error_reason}\n", is_progress=True)
