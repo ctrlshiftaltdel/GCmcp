@@ -30,8 +30,8 @@ curl -fsSL https://github.com/ctrlshiftaltdel/GCmcp/releases/latest/download/ins
 Pin a specific version or customize paths:
 
 ```bash
-curl -fsSL https://github.com/ctrlshiftaltdel/GCmcp/releases/download/v1.1.0/install-online.sh | \
-  bash -s -- --version v1.1.0 --install-root "$HOME/.local/share/gcmcp" --bus-dir "$HOME/.gcmcp"
+curl -fsSL https://github.com/ctrlshiftaltdel/GCmcp/releases/download/v1.2.0/install-online.sh | \
+  bash -s -- --version v1.2.0 --install-root "$HOME/.local/share/gcmcp" --bus-dir "$HOME/.gcmcp"
 ```
 
 ### Option 2: Local Source Clone (Developer Mode)
