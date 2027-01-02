@@ -341,10 +341,16 @@ def parse_agy_usage_to_windows(
             if match:
                 val = float(match.group(1))
                 if math.isfinite(val) and 0.0 <= val <= 100.0:
-                    # Preserve definite remaining_pct even when reset_at is malformed (P1-12);
-                    # routing treats reset_at=None as freshness-uncertain + refresh_required.
-                    state = "known"
-                    remaining_pct = round(val, 4)
+                    rounded = round(val, 4)
+                    if reset_malformed and rounded >= 100.0:
+                        # Never let a malformed reset_at masquerade as an untouched 100% window.
+                        state = "unknown"
+                        remaining_pct = None
+                    else:
+                        # Preserve definite remaining_pct < 100% even when reset_at is malformed (P1-12)
+                        # so 0%/low-quota hard gates continue blocking; routing marks it refresh_required.
+                        state = "known"
+                        remaining_pct = rounded
                 else:
                     state = "unknown"
                     remaining_pct = None

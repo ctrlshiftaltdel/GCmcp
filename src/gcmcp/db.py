@@ -3890,6 +3890,8 @@ def upsert_quota_snapshots(
                     # Reject future-dated telemetry beyond bounded clock skew across all sources (R2-P1-08 / R4-P1-03).
                     if new_obs_dt is not None and new_obs_dt > future_cutoff:
                         continue
+                    if win.source == "codex_bucket_jsonl" and new_obs_dt is None:
+                        continue
 
                     existing = conn.execute(
                         """
@@ -3929,7 +3931,7 @@ def upsert_quota_snapshots(
                         and old_obs_dt is not None
                         and (
                             new_obs_dt < old_obs_dt
-                            or (win.source == "codex_session_jsonl" and new_obs_dt == old_obs_dt)
+                            or (win.source in ("codex_session_jsonl", "codex_bucket_jsonl") and new_obs_dt == old_obs_dt)
                         )
                     ):
                         continue
@@ -3940,6 +3942,10 @@ def upsert_quota_snapshots(
                         else routing.DEFAULT_FLOOR_WEEK
                     )
                     prev_exh_flag = int(existing["last_known_exhausted"] or 0) if existing is not None else 0
+                    # Privilege downgrade for opt-in runner-writable bucket telemetry (R3-P1-04):
+                    # never clear or overwrite an already-exhausted window; require trusted source or explicit recovery.
+                    if win.source == "codex_bucket_jsonl" and prev_exh_flag == 1:
+                        continue
                     prev_exh_at = (
                         str(existing["exhausted_at"] or existing["updated_at"] or existing["observed_at"])
                         if (existing is not None and prev_exh_flag == 1)
@@ -4047,7 +4053,7 @@ def upsert_quota_snapshots(
                 if (
                     clear_auth_error_buckets is not None
                     and bkey in clear_auth_error_buckets
-                    and any(w.state in ("known", "disabled") for w in win_map.values())
+                    and any(w.state in ("known", "disabled") and w.source != "codex_bucket_jsonl" for w in win_map.values())
                 ):
                     cd_row = conn.execute(
                         """

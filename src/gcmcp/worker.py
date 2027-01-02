@@ -1011,9 +1011,118 @@ class GCmcpWorker:
             except Exception as exc:
                 logger.debug("Codex passive quota collection error: %s", exc)
                 return False
+            if cfg_mod.parse_env_bool("GCMCP_CODEX_BUCKET_TELEMETRY", False):
+                try:
+                    bucket_roots = self._discover_validated_codex_bucket_sessions_roots(runner)
+                    if bucket_roots:
+                        bucket_snaps = quota.collect_codex_quota_snapshots(
+                            bucket_roots,
+                            source="codex_bucket_jsonl",
+                        )
+                        if bucket_snaps:
+                            db.upsert_quota_snapshots(
+                                bucket_snaps,
+                                bus_dir=self.config.bus_dir,
+                                now_iso=eff_probe_started,
+                            )
+                except Exception as exc:
+                    logger.debug("Codex bucket quota collection error: %s", exc)
             # Do NOT clear codex auth_error on version-only probe_capabilities();
             # codex auth_error is cleared only upon a real successful task execution.
         return True
+
+    def _discover_validated_codex_bucket_sessions_roots(self, runner: Any) -> list[Path]:
+        """Return symlink/owner/overlap-validated `<codex_home_root>/<domain>/<proj_hash>/sessions` dirs."""
+        home_root_fn = getattr(runner, "_home_root", None)
+        if callable(home_root_fn):
+            codex_home_root = Path(home_root_fn(os.environ))
+        else:
+            explicit = getattr(runner, "_explicit_home_root", None)
+            if explicit is not None:
+                codex_home_root = Path(explicit)
+            else:
+                env_root = os.environ.get("GCMCP_CODEX_HOME")
+                codex_home_root = (
+                    Path(os.path.expanduser(env_root.strip()))
+                    if (env_root and env_root.strip())
+                    else (Path.home() / ".cache" / "gcmcp" / "codex-home")
+                )
+
+        my_uid = os.geteuid()
+        try:
+            root_st = os.lstat(str(codex_home_root))
+        except OSError:
+            return []
+        if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid != my_uid:
+            return []
+        try:
+            isolation.assert_no_symlink_components(codex_home_root)
+            resolved = cfg_mod.canonicalize_path(codex_home_root)
+            resolved_st = os.lstat(str(resolved))
+            if stat.S_ISLNK(resolved_st.st_mode) or not stat.S_ISDIR(resolved_st.st_mode) or resolved_st.st_uid != my_uid:
+                return []
+            home_real = cfg_mod.canonicalize_path(Path.home())
+            broad_forbidden = {
+                cfg_mod.path_comparison_key("/"),
+                cfg_mod.path_comparison_key(home_real),
+                cfg_mod.path_comparison_key(home_real / ".cache"),
+                cfg_mod.path_comparison_key("/tmp"),
+                cfg_mod.path_comparison_key("/var"),
+                cfg_mod.path_comparison_key("/Users") if Path("/Users").exists() else cfg_mod.path_comparison_key("/"),
+            }
+            if cfg_mod.path_comparison_key(resolved) in broad_forbidden:
+                return []
+            forbidden_overlaps: list[Path] = [self.config.bus_dir, Path.home() / ".gemini"]
+            codex_src = getattr(runner, "codex_source_dir", None)
+            if codex_src is not None:
+                forbidden_overlaps.append(Path(codex_src))
+            else:
+                forbidden_overlaps.append(Path.home() / ".codex")
+            for proj_root in self.iso_config.allowed_project_roots:
+                forbidden_overlaps.append(Path(proj_root))
+            for forb in forbidden_overlaps:
+                try:
+                    if cfg_mod.paths_overlap(resolved, forb):
+                        return []
+                except (OSError, RuntimeError):
+                    return []
+        except (isolation.IsolationError, OSError, RuntimeError):
+            return []
+
+        roots: list[Path] = []
+        try:
+            with os.scandir(resolved) as domains:
+                for domain_entry in domains:
+                    try:
+                        if domain_entry.is_symlink() or not domain_entry.is_dir(follow_symlinks=False):
+                            continue
+                        if domain_entry.stat(follow_symlinks=False).st_uid != my_uid:
+                            continue
+                        with os.scandir(domain_entry.path) as projs:
+                            for proj_entry in projs:
+                                try:
+                                    if proj_entry.is_symlink() or not proj_entry.is_dir(follow_symlinks=False):
+                                        continue
+                                    if proj_entry.stat(follow_symlinks=False).st_uid != my_uid:
+                                        continue
+                                    sess_dir = Path(proj_entry.path) / "sessions"
+                                    try:
+                                        sess_st = os.lstat(str(sess_dir))
+                                    except OSError:
+                                        continue
+                                    if (
+                                        not stat.S_ISLNK(sess_st.st_mode)
+                                        and stat.S_ISDIR(sess_st.st_mode)
+                                        and sess_st.st_uid == my_uid
+                                    ):
+                                        roots.append(sess_dir)
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except OSError:
+            return []
+        return roots
 
     def _probe_single_runner(self, runner: Any) -> bool:
         name = runner.name
@@ -1182,23 +1291,38 @@ class GCmcpWorker:
                         max_tasks=self.config.prune_max_tasks,
                         bus_dir=self.config.bus_dir,
                     )
+                    deleted_tasks = int(prune_res.get("deleted_tasks", 0)) if isinstance(prune_res, dict) else 0
+                    deleted_logs = int(prune_res.get("deleted_logs", 0)) if isinstance(prune_res, dict) else 0
+                    deleted_orphan_logs = (
+                        int(prune_res.get("deleted_orphan_logs", 0)) if isinstance(prune_res, dict) else 0
+                    )
+                    freed_bytes = int(prune_res.get("freed_bytes", 0)) if isinstance(prune_res, dict) else 0
+                    if deleted_tasks > 0 or deleted_logs > 0:
+                        logger.info(
+                            "Background prune completed: deleted_tasks=%d deleted_logs=%d deleted_orphan_logs=%d freed_bytes=%d",
+                            deleted_tasks,
+                            deleted_logs,
+                            deleted_orphan_logs,
+                            freed_bytes,
+                        )
                     if not self._shutdown.is_set() and self._active_task_count() == 0:
                         wal_path = Path(self.config.bus_dir) / "bus.db-wal"
                         try:
                             wal_size = wal_path.stat().st_size
                         except OSError:
                             wal_size = 0
-                        deleted_tasks = int(prune_res.get("deleted_tasks", 0)) if isinstance(prune_res, dict) else 0
                         if wal_size > WAL_CHECKPOINT_THRESHOLD_BYTES or deleted_tasks > 0:
                             cp = db.checkpoint_wal(bus_dir=self.config.bus_dir, mode="TRUNCATE")
-                            logger.debug(
-                                "Idle WAL checkpoint completed: %s (wal_size=%d, deleted_tasks=%d)",
-                                cp,
+                            logger.info(
+                                "Idle WAL checkpoint completed: busy=%s log=%s checkpointed=%s wal_size_before=%d deleted_tasks=%d",
+                                cp.get("busy"),
+                                cp.get("log"),
+                                cp.get("checkpointed"),
                                 wal_size,
                                 deleted_tasks,
                             )
                 except Exception as exc:
-                    logger.debug("Background prune error: %s", exc)
+                    logger.warning("Background prune error: %s", exc)
 
             # Advance handled_gen; if a new refresh arrived during probing, loop immediately
             # so `_compute_next_probe_wait_seconds()` schedules the exact throttle/reset wakeup.
