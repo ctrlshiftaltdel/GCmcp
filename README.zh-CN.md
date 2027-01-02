@@ -30,8 +30,8 @@ curl -fsSL https://github.com/ctrlshiftaltdel/GCmcp/releases/latest/download/ins
 指定版本或自定义目录：
 
 ```bash
-curl -fsSL https://github.com/ctrlshiftaltdel/GCmcp/releases/download/v1.1.0/install-online.sh | \
-  bash -s -- --version v1.1.0 --install-root "$HOME/.local/share/gcmcp" --bus-dir "$HOME/.gcmcp"
+curl -fsSL https://github.com/ctrlshiftaltdel/GCmcp/releases/download/v1.2.0/install-online.sh | \
+  bash -s -- --version v1.2.0 --install-root "$HOME/.local/share/gcmcp" --bus-dir "$HOME/.gcmcp"
 ```
 
 ### 方式二：本地源码安装（开发者模式）
