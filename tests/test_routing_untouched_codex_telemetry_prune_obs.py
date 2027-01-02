@@ -1162,3 +1162,68 @@ def test_r1_p3_orphan_only_prune_and_wal_threshold_and_failure_warning(
     with caplog.at_level(logging.DEBUG, logger="gcmcp.worker"):
         _run_single_prune_iteration(w2, monkeypatch)
     assert any("Idle WAL checkpoint failed" in r.message and r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_r2_p1_codex_collectors_do_not_block_on_fifo_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulated TOCTOU FIFO swap between lstat and open must never block the worker thread."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo unavailable on this platform")
+
+    now = datetime.now(timezone.utc)
+    codex_home = tmp_path / "codex_home"
+    sess = codex_home / "restricted" / "0123456789abcdef" / "sessions"
+    sess.mkdir(parents=True)
+
+    # Create a real regular file initially so lstat passes, then swap in a FIFO right before os.open.
+    target = sess / "race.jsonl"
+    target.write_text("{}\n", encoding="utf-8")
+    fifo_path = tmp_path / "evil.fifo"
+    os.mkfifo(fifo_path)
+
+    real_open = os.open
+    swapped = False
+
+    def _swap_to_fifo_on_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        nonlocal swapped
+        if not swapped and str(path).endswith("race.jsonl"):
+            swapped = True
+            os.replace(fifo_path, target)
+            # Confirm O_NONBLOCK is set so opening the FIFO cannot hang forever.
+            assert flags & getattr(os, "O_NONBLOCK", 0)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _swap_to_fifo_on_open)
+
+    # 1. Bucket collector (dir_fd-pinned) must not block and must ignore the swapped FIFO.
+    root_fd, _, _ = config.open_strict_dir_fd(codex_home)
+    try:
+        snaps_bucket = quota.collect_codex_quota_snapshots_from_bucket_root(root_fd, now=now)
+    finally:
+        os.close(root_fd)
+    assert swapped is True
+    assert snaps_bucket == {}
+
+    # 2. Trusted session collector must also use O_NONBLOCK and never hang on a swapped FIFO.
+    sessions_dir = tmp_path / "trusted_sessions"
+    sessions_dir.mkdir()
+    target2 = sessions_dir / "race2.jsonl"
+    target2.write_text("{}\n", encoding="utf-8")
+    fifo2 = tmp_path / "evil2.fifo"
+    os.mkfifo(fifo2)
+    swapped2 = False
+
+    def _swap_to_fifo_on_open_2(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        nonlocal swapped2
+        if not swapped2 and str(path).endswith("race2.jsonl"):
+            swapped2 = True
+            os.replace(fifo2, target2)
+            assert flags & getattr(os, "O_NONBLOCK", 0)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _swap_to_fifo_on_open_2)
+    snaps_trusted = quota.collect_codex_quota_snapshots([sessions_dir], now=now)
+    assert swapped2 is True
+    assert snaps_trusted == {}
+

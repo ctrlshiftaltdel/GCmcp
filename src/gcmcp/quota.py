@@ -659,7 +659,12 @@ def collect_codex_quota_snapshots(
 
     # Track best (observed_dt, file_mtime, line_idx, QuotaWindow) per (bucket_key, window_seconds).
     best: dict[tuple[tuple[str, str, str], int], tuple[datetime, float, int, QuotaWindow]] = {}
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     seen_limit_ids: set[str] | None = set() if is_bucket_source else None
     max_lids = DEFAULT_CODEX_BUCKET_MAX_LIMIT_IDS if is_bucket_source else None
 
@@ -729,7 +734,12 @@ def collect_codex_quota_snapshots_from_bucket_root(
 
     my_uid = os.geteuid()
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
 
     best: dict[tuple[tuple[str, str, str], int], tuple[datetime, float, int, QuotaWindow]] = {}
     seen_real: set[tuple[int, int]] = set()
