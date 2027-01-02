@@ -3885,6 +3885,41 @@ def upsert_quota_snapshots(
                 if not win_map:
                     continue
                 trusted_updates_by_window: dict[int, tuple[int, str]] = {}
+                accepted_non_bucket_trusted = False
+
+                # Bucket-level exhaustion check for opt-in runner-writable telemetry (R3-P1-04):
+                # block cross-window writes whenever ANY window or active cooldown marks the bucket exhausted.
+                bucket_has_exhausted = False
+                if any(w.source == "codex_bucket_jsonl" for w in win_map.values()):
+                    exh_row = conn.execute(
+                        """
+                        SELECT 1 FROM quota_snapshots
+                        WHERE provider = ? AND account_scope = ? AND limit_id = ?
+                          AND last_known_exhausted = 1
+                        LIMIT 1;
+                        """,
+                        (provider, account_scope, limit_id),
+                    ).fetchone()
+                    if exh_row is not None:
+                        bucket_has_exhausted = True
+                    else:
+                        cd_exh = conn.execute(
+                            """
+                            SELECT reason, until_at, timed_reason, timed_until_at
+                            FROM route_cooldowns
+                            WHERE provider = ? AND account_scope = ? AND limit_id = ?
+                            LIMIT 1;
+                            """,
+                            (provider, account_scope, limit_id),
+                        ).fetchone()
+                        if cd_exh is not None:
+                            for r_col, u_col in (("reason", "until_at"), ("timed_reason", "timed_until_at")):
+                                if cd_exh[r_col] == "quota_exhausted":
+                                    u_dt = quota.parse_utc_iso(cd_exh[u_col]) if cd_exh[u_col] else None
+                                    if u_dt is None or u_dt > now_dt:
+                                        bucket_has_exhausted = True
+                                        break
+
                 for window_seconds, win in win_map.items():
                     new_obs_dt = quota.parse_utc_iso(win.observed_at)
                     # Reject future-dated telemetry beyond bounded clock skew across all sources (R2-P1-08 / R4-P1-03).
@@ -3904,6 +3939,7 @@ def upsert_quota_snapshots(
                         (provider, account_scope, limit_id, int(window_seconds)),
                     ).fetchone()
 
+                    existing_src = str(existing["source"]) if existing is not None else ""
                     old_obs_dt = quota.parse_utc_iso(existing["observed_at"]) if existing is not None else None
                     old_upd_dt = (
                         quota.parse_utc_iso(existing["updated_at"])
@@ -3913,7 +3949,7 @@ def upsert_quota_snapshots(
                     old_is_implausible_future = bool(
                         existing is not None
                         and (
-                            str(existing["source"]) == "quarantined_future_telemetry"
+                            existing_src == "quarantined_future_telemetry"
                             or (old_obs_dt is not None and old_obs_dt > future_cutoff)
                             or (
                                 old_obs_dt is not None
@@ -3923,10 +3959,45 @@ def upsert_quota_snapshots(
                         )
                     )
 
+                    # Do not let untrusted bucket telemetry overwrite quarantined future telemetry.
+                    if win.source == "codex_bucket_jsonl" and existing is not None and old_is_implausible_future:
+                        continue
+
+                    # Source precedence (R3-P1-04):
+                    # 1. Untrusted `codex_bucket_jsonl` cannot overwrite a still-valid trusted `codex_session_jsonl` row.
+                    if win.source == "codex_bucket_jsonl" and existing is not None and existing_src == "codex_session_jsonl":
+                        old_reset_dt = quota.parse_utc_iso(existing["reset_at"]) if existing["reset_at"] else None
+                        trusted_still_valid = False
+                        if str(existing["state"]) in ("known", "disabled"):
+                            if old_reset_dt is not None and old_reset_dt > now_dt:
+                                trusted_still_valid = True
+                            elif (
+                                old_reset_dt is None
+                                and old_obs_dt is not None
+                                and old_obs_dt <= future_cutoff
+                                and (now_dt - old_obs_dt).total_seconds()
+                                <= routing.DEFAULT_UNTOUCHED_SNAPSHOT_MAX_AGE_SECONDS
+                            ):
+                                trusted_still_valid = True
+                        if trusted_still_valid:
+                            continue
+
+                    # 2. Trusted `codex_session_jsonl` supersedes `codex_bucket_jsonl` on equal or future-skewed timestamps.
+                    allow_trusted_supersede_bucket = bool(
+                        existing is not None
+                        and existing_src == "codex_bucket_jsonl"
+                        and win.source == "codex_session_jsonl"
+                        and (
+                            (new_obs_dt is not None and old_obs_dt is not None and new_obs_dt >= old_obs_dt)
+                            or (old_obs_dt is not None and old_obs_dt > now_dt)
+                        )
+                    )
+
                     # Reject stale observations consistently across providers (ignoring quarantined future timestamps) (R2-P1-06/08).
                     if (
                         existing is not None
                         and not old_is_implausible_future
+                        and not allow_trusted_supersede_bucket
                         and new_obs_dt is not None
                         and old_obs_dt is not None
                         and (
@@ -3943,8 +4014,8 @@ def upsert_quota_snapshots(
                     )
                     prev_exh_flag = int(existing["last_known_exhausted"] or 0) if existing is not None else 0
                     # Privilege downgrade for opt-in runner-writable bucket telemetry (R3-P1-04):
-                    # never clear or overwrite an already-exhausted window; require trusted source or explicit recovery.
-                    if win.source == "codex_bucket_jsonl" and prev_exh_flag == 1:
+                    # never write to a bucket/window with any active exhaustion; require trusted source or explicit recovery.
+                    if win.source == "codex_bucket_jsonl" and (bucket_has_exhausted or prev_exh_flag == 1):
                         continue
                     prev_exh_at = (
                         str(existing["exhausted_at"] or existing["updated_at"] or existing["observed_at"])
@@ -3992,6 +4063,7 @@ def upsert_quota_snapshots(
                         old_ver = int(existing["observation_version"] or 1)
                         obs_advanced = (
                             old_is_implausible_future
+                            or allow_trusted_supersede_bucket
                             or (
                                 new_obs_dt is not None
                                 and (old_obs_dt is None or new_obs_dt > old_obs_dt)
@@ -4008,6 +4080,10 @@ def upsert_quota_snapshots(
                         else:
                             new_version = old_ver
                             is_newer_trusted = False
+
+                    # Runner-writable bucket telemetry must NEVER self-reconcile awaiting_reconcile reservations (R3-P1-04).
+                    if win.source == "codex_bucket_jsonl":
+                        is_newer_trusted = False
 
                     conn.execute(
                         """
@@ -4043,17 +4119,19 @@ def upsert_quota_snapshots(
                             ts,
                         ),
                     )
+                    if win.source != "codex_bucket_jsonl" and win.state in ("known", "disabled"):
+                        accepted_non_bucket_trusted = True
                     if is_newer_trusted:
                         trusted_updates_by_window[int(window_seconds)] = (new_version, win.observed_at)
 
                 # Conditional auth_error recovery inside the SAME transaction (R2-P1-06 / R3-P1-02):
-                # requires at least one trusted (known/disabled) window AND causal probe_started_at > auth_error_updated_at;
+                # requires at least one ACCEPTED non-bucket trusted (known/disabled) window AND causal probe_started_at > auth_error_updated_at;
                 # restores any still-active layered timed cooldown instead of deleting it.
                 bkey = (provider, account_scope, limit_id)
                 if (
                     clear_auth_error_buckets is not None
                     and bkey in clear_auth_error_buckets
-                    and any(w.state in ("known", "disabled") and w.source != "codex_bucket_jsonl" for w in win_map.values())
+                    and accepted_non_bucket_trusted
                 ):
                     cd_row = conn.execute(
                         """

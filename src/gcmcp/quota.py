@@ -314,7 +314,7 @@ def parse_agy_usage_to_windows(
             continue
         group = str(entry.get("group") or "").strip()
         metric = str(entry.get("metric") or "").strip()
-        raw_remaining = str(entry.get("remaining") or "").strip()
+        raw_remaining = "" if entry.get("remaining") is None else str(entry.get("remaining")).strip()
         raw_reset = entry.get("reset_at")
 
         limit_id = _map_agy_group_to_limit_id(group)
@@ -406,11 +406,25 @@ def _parse_codex_window_obj(
 
     raw_reset = win_obj.get("resets_at") if "resets_at" in win_obj else win_obj.get("reset_at")
     parsed_reset: str | None = None
+    reset_malformed = False
     if raw_reset is not None and str(raw_reset).strip() != "":
         parsed_reset = parse_epoch_or_iso_utc(raw_reset)
+        if parsed_reset is None:
+            reset_malformed = True
 
-    # Preserve definite remaining_pct even if reset_at is missing/malformed (P1-12).
     remaining_pct = round(max(0.0, min(100.0, 100.0 - used_val)), 4)
+    if reset_malformed and remaining_pct >= 100.0:
+        # Never let a malformed resets_at masquerade as an untouched 100% window (parity with agy).
+        return QuotaWindow(
+            window_seconds=window_seconds,
+            remaining_pct=None,
+            reset_at=None,
+            observed_at=observed_at,
+            state="unknown",
+            source=source,
+        )
+
+    # Preserve definite remaining_pct < 100% even if reset_at is missing/malformed (P1-12).
     return QuotaWindow(
         window_seconds=window_seconds,
         remaining_pct=remaining_pct,
@@ -421,12 +435,19 @@ def _parse_codex_window_obj(
     )
 
 
+_CODEX_BUCKET_LIMIT_ID_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
+_CODEX_BUCKET_PROJ_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
+DEFAULT_CODEX_BUCKET_MAX_LIMIT_IDS = 8
+DEFAULT_CODEX_BUCKET_MAX_SUBDIR_DEPTH = 6
+
+
 def _iter_safe_session_jsonl_files(
     sessions_roots: Sequence[Path],
     *,
     max_files: int,
     max_file_bytes: int,
     cutoff_epoch: float | None,
+    max_future_epoch: float | None = None,
 ) -> list[tuple[float, Path]]:
     """Bounded, symlink-safe discovery of `sessions/**/*.jsonl` files (newest first)."""
     candidates: list[tuple[float, Path]] = []
@@ -459,6 +480,8 @@ def _iter_safe_session_jsonl_files(
                                 if st.st_size <= 0 or st.st_size > max_file_bytes:
                                     continue
                                 if cutoff_epoch is not None and st.st_mtime < cutoff_epoch:
+                                    continue
+                                if max_future_epoch is not None and st.st_mtime > max_future_epoch:
                                     continue
                                 dev_ino = (st.st_dev, st.st_ino)
                                 if dev_ino in seen_real:
@@ -502,6 +525,106 @@ def discover_codex_sessions_roots(
     return roots
 
 
+def _parse_codex_jsonl_stream(
+    fh: Any,
+    *,
+    mtime: float,
+    ref_now: datetime,
+    account_scope: str,
+    source: str,
+    best: dict[tuple[tuple[str, str, str], int], tuple[datetime, float, int, QuotaWindow]],
+    require_explicit_timestamp: bool = False,
+    seen_limit_ids: set[str] | None = None,
+    max_limit_ids: int | None = None,
+) -> None:
+    """Parse `token_count` `rate_limits` events from an already-validated binary file stream."""
+    fallback_dt = datetime.fromtimestamp(mtime, tz=timezone.utc)
+    future_cutoff = ref_now + timedelta(seconds=MAX_TELEMETRY_FUTURE_SKEW_SECONDS)
+    is_bucket_source = source == "codex_bucket_jsonl"
+
+    line_idx = 0
+    while True:
+        raw_line = fh.readline(DEFAULT_CODEX_MAX_LINE_BYTES + 1)
+        if not raw_line:
+            break
+        line_idx += 1
+        if len(raw_line) > DEFAULT_CODEX_MAX_LINE_BYTES:
+            # Skip oversized line without allocating unbounded memory.
+            if not raw_line.endswith(b"\n"):
+                while True:
+                    chunk = fh.readline(65536)
+                    if not chunk or chunk.endswith(b"\n"):
+                        break
+            continue
+        # Fast byte-level prefilter to avoid JSON-parsing prompt/assistant messages.
+        if b'"token_count"' not in raw_line or b'"rate_limits"' not in raw_line:
+            continue
+        try:
+            obj = json.loads(raw_line.decode("utf-8", errors="strict"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(obj, dict) or obj.get("type") != "event_msg":
+            continue
+        payload = obj.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "token_count":
+            continue
+        rate_limits = payload.get("rate_limits")
+        if not isinstance(rate_limits, dict):
+            continue
+
+        primary = rate_limits.get("primary")
+        secondary = rate_limits.get("secondary")
+        # Ignore records where both windows are null (e.g., empty `premium` records).
+        if primary is None and secondary is None:
+            continue
+
+        raw_ts = obj.get("timestamp")
+        if raw_ts is not None and (not isinstance(raw_ts, str) or raw_ts.strip() != ""):
+            obs_dt = parse_utc_iso(raw_ts)
+            if obs_dt is None:
+                # Never fall back to mtime when an explicit timestamp field is malformed.
+                continue
+        elif require_explicit_timestamp or is_bucket_source:
+            continue
+        else:
+            obs_dt = fallback_dt
+
+        # Reject future-dated telemetry beyond bounded clock skew (R2-P1-08).
+        if obs_dt > future_cutoff:
+            continue
+
+        raw_limit_id = rate_limits.get("limit_id")
+        if isinstance(raw_limit_id, str) and raw_limit_id.strip():
+            limit_id = raw_limit_id.strip().lower()
+            if is_bucket_source and not _CODEX_BUCKET_LIMIT_ID_RE.fullmatch(limit_id):
+                continue
+        elif raw_limit_id is None or (isinstance(raw_limit_id, str) and not raw_limit_id.strip()):
+            limit_id = "codex"
+        else:
+            if is_bucket_source:
+                continue
+            limit_id = "codex"
+
+        if seen_limit_ids is not None and max_limit_ids is not None:
+            if limit_id not in seen_limit_ids:
+                if len(seen_limit_ids) >= max_limit_ids:
+                    continue
+                seen_limit_ids.add(limit_id)
+
+        obs_iso = format_utc_iso(obs_dt)
+        bucket = QuotaBucket(provider="codex", account_scope=account_scope, limit_id=limit_id)
+
+        for raw_win in (primary, secondary):
+            win = _parse_codex_window_obj(raw_win, observed_at=obs_iso, source=source)
+            if win is None:
+                continue
+            slot = (bucket.key, win.window_seconds)
+            rank = (obs_dt, mtime, line_idx)
+            prev = best.get(slot)
+            if prev is None or rank > (prev[0], prev[1], prev[2]):
+                best[slot] = (obs_dt, mtime, line_idx, win)
+
+
 def collect_codex_quota_snapshots(
     sessions_roots: Sequence[Path],
     *,
@@ -521,89 +644,51 @@ def collect_codex_quota_snapshots(
     cutoff_epoch: float | None = None
     if max_scan_age_days > 0:
         cutoff_epoch = (ref_now - timedelta(days=max_scan_age_days)).timestamp()
+    is_bucket_source = source == "codex_bucket_jsonl"
+    max_future_epoch: float | None = (
+        ref_now.timestamp() + MAX_TELEMETRY_FUTURE_SKEW_SECONDS if is_bucket_source else None
+    )
 
     files = _iter_safe_session_jsonl_files(
         sessions_roots,
         max_files=max_files,
         max_file_bytes=max_file_bytes,
         cutoff_epoch=cutoff_epoch,
+        max_future_epoch=max_future_epoch,
     )
 
     # Track best (observed_dt, file_mtime, line_idx, QuotaWindow) per (bucket_key, window_seconds).
     best: dict[tuple[tuple[str, str, str], int], tuple[datetime, float, int, QuotaWindow]] = {}
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    seen_limit_ids: set[str] | None = set() if is_bucket_source else None
+    max_lids = DEFAULT_CODEX_BUCKET_MAX_LIMIT_IDS if is_bucket_source else None
 
     for mtime, path in files:
-        fallback_dt = datetime.fromtimestamp(mtime, tz=timezone.utc)
-        fallback_iso = format_utc_iso(fallback_dt)
         fd: int | None = None
         try:
             fd = os.open(str(path), open_flags)
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_file_bytes:
+                os.close(fd)
+                fd = None
+                continue
+            if max_future_epoch is not None and st.st_mtime > max_future_epoch:
                 os.close(fd)
                 fd = None
                 continue
             with os.fdopen(fd, "rb") as fh:
                 fd = None
-                line_idx = 0
-                while True:
-                    raw_line = fh.readline(DEFAULT_CODEX_MAX_LINE_BYTES + 1)
-                    if not raw_line:
-                        break
-                    line_idx += 1
-                    if len(raw_line) > DEFAULT_CODEX_MAX_LINE_BYTES:
-                        # Skip oversized line without allocating unbounded memory.
-                        if not raw_line.endswith(b"\n"):
-                            while True:
-                                chunk = fh.readline(65536)
-                                if not chunk or chunk.endswith(b"\n"):
-                                    break
-                        continue
-                    # Fast byte-level prefilter to avoid JSON-parsing prompt/assistant messages.
-                    if b'"token_count"' not in raw_line or b'"rate_limits"' not in raw_line:
-                        continue
-                    try:
-                        obj = json.loads(raw_line.decode("utf-8", errors="strict"))
-                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-                        continue
-                    if not isinstance(obj, dict) or obj.get("type") != "event_msg":
-                        continue
-                    payload = obj.get("payload")
-                    if not isinstance(payload, dict) or payload.get("type") != "token_count":
-                        continue
-                    rate_limits = payload.get("rate_limits")
-                    if not isinstance(rate_limits, dict):
-                        continue
-
-                    primary = rate_limits.get("primary")
-                    secondary = rate_limits.get("secondary")
-                    # Ignore records where both windows are null (e.g., empty `premium` records).
-                    if primary is None and secondary is None:
-                        continue
-
-                    raw_limit_id = rate_limits.get("limit_id")
-                    if isinstance(raw_limit_id, str) and raw_limit_id.strip():
-                        limit_id = raw_limit_id.strip().lower()
-                    else:
-                        limit_id = "codex"
-
-                    obs_dt = parse_utc_iso(obj.get("timestamp")) or fallback_dt
-                    # Reject future-dated telemetry beyond bounded clock skew (R2-P1-08).
-                    if obs_dt > ref_now + timedelta(seconds=MAX_TELEMETRY_FUTURE_SKEW_SECONDS):
-                        continue
-                    obs_iso = format_utc_iso(obs_dt)
-                    bucket = QuotaBucket(provider="codex", account_scope=account_scope, limit_id=limit_id)
-
-                    for raw_win in (primary, secondary):
-                        win = _parse_codex_window_obj(raw_win, observed_at=obs_iso, source=source)
-                        if win is None:
-                            continue
-                        slot = (bucket.key, win.window_seconds)
-                        rank = (obs_dt, mtime, line_idx)
-                        prev = best.get(slot)
-                        if prev is None or rank > (prev[0], prev[1], prev[2]):
-                            best[slot] = (obs_dt, mtime, line_idx, win)
+                _parse_codex_jsonl_stream(
+                    fh,
+                    mtime=st.st_mtime,
+                    ref_now=ref_now,
+                    account_scope=account_scope,
+                    source=source,
+                    best=best,
+                    require_explicit_timestamp=is_bucket_source,
+                    seen_limit_ids=seen_limit_ids,
+                    max_limit_ids=max_lids,
+                )
         except OSError:
             if fd is not None:
                 try:
@@ -611,6 +696,217 @@ def collect_codex_quota_snapshots(
                 except OSError:
                     pass
             continue
+
+    result: dict[tuple[str, str, str], dict[int, QuotaWindow]] = {}
+    for (bucket_key, win_sec), (_obs_dt, _mtime, _line_idx, win) in best.items():
+        result.setdefault(bucket_key, {})[win_sec] = win
+    return result
+
+
+def collect_codex_quota_snapshots_from_bucket_root(
+    root_dir_fd: int,
+    *,
+    account_scope: str = DEFAULT_ACCOUNT_SCOPE,
+    max_files: int = DEFAULT_CODEX_MAX_FILES,
+    max_file_bytes: int = DEFAULT_CODEX_MAX_FILE_BYTES,
+    max_scan_age_days: int = DEFAULT_CODEX_MAX_SCAN_AGE_DAYS,
+    max_limit_ids: int = DEFAULT_CODEX_BUCKET_MAX_LIMIT_IDS,
+    max_subdir_depth: int = DEFAULT_CODEX_BUCKET_MAX_SUBDIR_DEPTH,
+    now: datetime | None = None,
+    source: str = "codex_bucket_jsonl",
+) -> dict[tuple[str, str, str], dict[int, QuotaWindow]]:
+    """TOCTOU-safe, `dir_fd`-pinned traversal of `<codex_home_root>/{restricted,host}/<16-hex>/sessions/**/*.jsonl`.
+
+    Every directory hop and leaf file open is anchored to its parent `dir_fd` with `O_NOFOLLOW`
+    and verified via `os.fstat()` for type and `st_uid == os.geteuid()`, preventing intermediate-directory
+    symlink swaps by concurrently running sandboxed tasks (R3-P1-04).
+    """
+    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    cutoff_epoch: float | None = None
+    if max_scan_age_days > 0:
+        cutoff_epoch = (ref_now - timedelta(days=max_scan_age_days)).timestamp()
+    max_future_epoch = ref_now.timestamp() + MAX_TELEMETRY_FUTURE_SKEW_SECONDS
+
+    my_uid = os.geteuid()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+    best: dict[tuple[tuple[str, str, str], int], tuple[datetime, float, int, QuotaWindow]] = {}
+    seen_real: set[tuple[int, int]] = set()
+    seen_limit_ids: set[str] = set()
+    files_budget = max(1, int(max_files))
+    files_scanned = 0
+
+    def _open_owned_subdir(parent_fd: int, name: str) -> int | None:
+        if "/" in name or name in ("", ".", ".."):
+            return None
+        fd: int | None = None
+        try:
+            fd = os.open(name, dir_flags, dir_fd=parent_fd)
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != my_uid:
+                os.close(fd)
+                return None
+            return fd
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return None
+
+    def _scan_sessions_dir_fd(cur_fd: int, depth: int) -> None:
+        nonlocal files_scanned
+        if files_scanned >= files_budget or depth > max_subdir_depth:
+            return
+        try:
+            names = os.listdir(cur_fd)
+        except OSError:
+            return
+
+        file_entries: list[tuple[float, str]] = []
+        dir_entries: list[tuple[float, str]] = []
+        for name in names:
+            if "/" in name or name in ("", ".", ".."):
+                continue
+            try:
+                lst = os.lstat(name, dir_fd=cur_fd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(lst.st_mode) or lst.st_uid != my_uid:
+                continue
+            if stat.S_ISDIR(lst.st_mode):
+                dir_entries.append((lst.st_mtime, name))
+            elif stat.S_ISREG(lst.st_mode) and name.endswith(".jsonl"):
+                if lst.st_size <= 0 or lst.st_size > max_file_bytes:
+                    continue
+                if cutoff_epoch is not None and lst.st_mtime < cutoff_epoch:
+                    continue
+                if lst.st_mtime > max_future_epoch:
+                    continue
+                file_entries.append((lst.st_mtime, name))
+
+        # Visit newest files and newest subdirectories first so bounded scans prefer recent telemetry.
+        file_entries.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, fname in file_entries:
+            if files_scanned >= files_budget:
+                return
+            fd: int | None = None
+            try:
+                fd = os.open(fname, file_flags, dir_fd=cur_fd)
+                st = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or st.st_uid != my_uid
+                    or st.st_size <= 0
+                    or st.st_size > max_file_bytes
+                    or (cutoff_epoch is not None and st.st_mtime < cutoff_epoch)
+                    or st.st_mtime > max_future_epoch
+                ):
+                    os.close(fd)
+                    fd = None
+                    continue
+                dev_ino = (st.st_dev, st.st_ino)
+                if dev_ino in seen_real:
+                    os.close(fd)
+                    fd = None
+                    continue
+                seen_real.add(dev_ino)
+                files_scanned += 1
+                with os.fdopen(fd, "rb") as fh:
+                    fd = None
+                    _parse_codex_jsonl_stream(
+                        fh,
+                        mtime=st.st_mtime,
+                        ref_now=ref_now,
+                        account_scope=account_scope,
+                        source=source,
+                        best=best,
+                        require_explicit_timestamp=True,
+                        seen_limit_ids=seen_limit_ids,
+                        max_limit_ids=max_limit_ids,
+                    )
+            except OSError:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                continue
+
+        if depth < max_subdir_depth and files_scanned < files_budget:
+            dir_entries.sort(key=lambda item: item[0], reverse=True)
+            for _mtime, dname in dir_entries:
+                if files_scanned >= files_budget:
+                    return
+                sub_fd = _open_owned_subdir(cur_fd, dname)
+                if sub_fd is None:
+                    continue
+                try:
+                    _scan_sessions_dir_fd(sub_fd, depth + 1)
+                finally:
+                    try:
+                        os.close(sub_fd)
+                    except OSError:
+                        pass
+
+    try:
+        root_st = os.fstat(root_dir_fd)
+        if not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid != my_uid:
+            return {}
+    except OSError:
+        return {}
+
+    for domain_name in ("restricted", "host"):
+        if files_scanned >= files_budget:
+            break
+        domain_fd = _open_owned_subdir(root_dir_fd, domain_name)
+        if domain_fd is None:
+            continue
+        try:
+            try:
+                proj_names = os.listdir(domain_fd)
+            except OSError:
+                continue
+            proj_candidates: list[tuple[float, str]] = []
+            for pname in proj_names:
+                if not _CODEX_BUCKET_PROJ_HASH_RE.fullmatch(pname):
+                    continue
+                try:
+                    pst = os.lstat(pname, dir_fd=domain_fd)
+                    if not stat.S_ISLNK(pst.st_mode) and stat.S_ISDIR(pst.st_mode) and pst.st_uid == my_uid:
+                        proj_candidates.append((pst.st_mtime, pname))
+                except OSError:
+                    continue
+            proj_candidates.sort(key=lambda item: item[0], reverse=True)
+            for _pmtime, pname in proj_candidates:
+                if files_scanned >= files_budget:
+                    break
+                proj_fd = _open_owned_subdir(domain_fd, pname)
+                if proj_fd is None:
+                    continue
+                try:
+                    sess_fd = _open_owned_subdir(proj_fd, "sessions")
+                    if sess_fd is None:
+                        continue
+                    try:
+                        _scan_sessions_dir_fd(sess_fd, 0)
+                    finally:
+                        try:
+                            os.close(sess_fd)
+                        except OSError:
+                            pass
+                finally:
+                    try:
+                        os.close(proj_fd)
+                    except OSError:
+                        pass
+        finally:
+            try:
+                os.close(domain_fd)
+            except OSError:
+                pass
 
     result: dict[tuple[str, str, str], dict[int, QuotaWindow]] = {}
     for (bucket_key, win_sec), (_obs_dt, _mtime, _line_idx, win) in best.items():
