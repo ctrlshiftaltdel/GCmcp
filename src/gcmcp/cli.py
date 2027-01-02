@@ -193,6 +193,39 @@ def _cmd_doctor(as_json: bool = False) -> int:
     iso_source = "worker" if worker_iso is not None else "local_env"
     bus_size_bytes = _dir_size_bytes(bus_dir)
 
+    try:
+        db_bytes = db_path.stat().st_size if (db_path.is_file() and not db_path.is_symlink()) else 0
+    except OSError:
+        db_bytes = 0
+    wal_path = bus_dir / "bus.db-wal"
+    try:
+        wal_bytes = wal_path.stat().st_size if (wal_path.is_file() and not wal_path.is_symlink()) else 0
+    except OSError:
+        wal_bytes = 0
+    logs_dir = db.get_logs_dir(bus_dir)
+    log_file_count = 0
+    try:
+        if logs_dir.is_dir() and not logs_dir.is_symlink():
+            with os.scandir(logs_dir) as it:
+                for entry in it:
+                    try:
+                        if (
+                            entry.name.endswith(".log")
+                            and not entry.is_symlink()
+                            and entry.is_file(follow_symlinks=False)
+                        ):
+                            log_file_count += 1
+                    except OSError:
+                        continue
+    except OSError:
+        log_file_count = 0
+    prune_keep_days = config.parse_env_int(
+        "GCMCP_PRUNE_KEEP_DAYS",
+        config.DEFAULT_PRUNE_KEEP_DAYS,
+        minimum=1,
+        maximum=365,
+    )
+
     healthy = bool(not is_net_fs and effective_iso.get("valid", False) and not install_id_mismatch)
 
     if as_json:
@@ -210,6 +243,10 @@ def _cmd_doctor(as_json: bool = False) -> int:
             "is_network_fs": is_net_fs,
             "bus_size_bytes": bus_size_bytes,
             "db_ok": db_exists,
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+            "log_file_count": log_file_count,
+            "prune_keep_days": prune_keep_days,
             "cli_in_path": cli_in_path,
             "mcp_command": mcp_path,
             "wrappers_ok": wrapper_check["wrappers_ok"],

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import math
 import os
 from pathlib import Path
@@ -18,6 +18,7 @@ DEFAULT_FLOOR_WEEK = 2.0
 DEFAULT_COST_5H = 3.0
 DEFAULT_COST_WEEK = 1.0
 DEFAULT_UNKNOWN_MAX_INFLIGHT = 1
+DEFAULT_UNTOUCHED_SNAPSHOT_MAX_AGE_SECONDS = 900
 MAX_ROUTING_CONFIG_BYTES = 262144
 
 
@@ -559,6 +560,40 @@ def _earliest_iso(timestamps: Sequence[str | None], *, after: datetime | None = 
     return best_iso
 
 
+def _evaluate_window_freshness(
+    win: quota.QuotaWindow | None,
+    *,
+    now_utc: datetime,
+    untouched_max_age_seconds: float = DEFAULT_UNTOUCHED_SNAPSHOT_MAX_AGE_SECONDS,
+) -> tuple[bool, bool, bool]:
+    """Return `(is_fresh, is_expired, refresh_required)` for a single quota window.
+
+    An untouched 100% window with `reset_at is None` is treated as fresh when its
+    `observed_at` is valid, does not exceed `now_utc + MAX_TELEMETRY_FUTURE_SKEW_SECONDS`,
+    and its age is within `untouched_max_age_seconds`.
+    """
+    if win is None:
+        return False, False, False
+    if win.reset_at:
+        reset_dt = quota.parse_utc_iso(win.reset_at)
+        if reset_dt is None:
+            return False, False, (win.state == "known")
+        if now_utc >= reset_dt:
+            return False, True, True
+        return (win.state == "known" and win.remaining_pct is not None), False, False
+    if win.state != "known" or win.remaining_pct is None:
+        return False, False, False
+    if win.remaining_pct >= 100.0:
+        obs_dt = quota.parse_utc_iso(win.observed_at)
+        if (
+            obs_dt is not None
+            and obs_dt <= now_utc + timedelta(seconds=quota.MAX_TELEMETRY_FUTURE_SKEW_SECONDS)
+            and (now_utc - obs_dt).total_seconds() <= untouched_max_age_seconds
+        ):
+            return True, False, False
+    return False, False, True
+
+
 def evaluate_route(
     *,
     now: datetime,
@@ -641,23 +676,9 @@ def evaluate_route(
         w5 = snap.window_5h() if snap is not None else None
         ww = snap.window_week() if snap is not None else None
 
-        w5_expired = False
-        ww_expired = False
-        if w5 is not None and w5.reset_at:
-            r5_dt = quota.parse_utc_iso(w5.reset_at)
-            if r5_dt is not None and now_utc >= r5_dt:
-                w5_expired = True
-                cand_refresh_required = True
-        elif w5 is not None and w5.state == "known" and w5.reset_at is None:
-            cand_refresh_required = True
-
-        if ww is not None and ww.reset_at:
-            rw_dt = quota.parse_utc_iso(ww.reset_at)
-            if rw_dt is not None and now_utc >= rw_dt:
-                ww_expired = True
-                cand_refresh_required = True
-        elif ww is not None and ww.state == "known" and ww.reset_at is None:
-            cand_refresh_required = True
+        w5_fresh, w5_expired, w5_refresh = _evaluate_window_freshness(w5, now_utc=now_utc)
+        ww_fresh, ww_expired, ww_refresh = _evaluate_window_freshness(ww, now_utc=now_utc)
+        cand_refresh_required = w5_refresh or ww_refresh
 
         # Check disabled on either window.
         if (w5 is not None and w5.state == "disabled") or (ww is not None and ww.state == "disabled"):
@@ -729,23 +750,7 @@ def evaluate_route(
             continue
 
         # Determine freshness & completeness for Tier 2 vs Tier 1.
-        both_known = (
-            w5 is not None
-            and w5.state == "known"
-            and w5.remaining_pct is not None
-            and ww is not None
-            and ww.state == "known"
-            and ww.remaining_pct is not None
-        )
-        both_fresh = (
-            both_known
-            and not w5_expired
-            and not ww_expired
-            and w5 is not None
-            and w5.reset_at is not None
-            and ww is not None
-            and ww.reset_at is not None
-        )
+        both_fresh = w5_fresh and ww_fresh
 
         if not both_fresh:
             # Tier 1 fallback path (missing/unknown window or expired/uncertain-reset non-exhausted snapshot).
@@ -948,18 +953,8 @@ def check_prestart_hard_gate(
         if ww is not None and ww.state == "known" and ww.remaining_pct is not None and ww.remaining_pct <= floor_week:
             return False, "quota_week_at_or_below_floor"
 
-        w5_fresh = (
-            w5 is not None
-            and w5.state == "known"
-            and w5.remaining_pct is not None
-            and (w5.reset_at is not None and (quota.parse_utc_iso(w5.reset_at) or now_utc) > now_utc)
-        )
-        ww_fresh = (
-            ww is not None
-            and ww.state == "known"
-            and ww.remaining_pct is not None
-            and (ww.reset_at is not None and (quota.parse_utc_iso(ww.reset_at) or now_utc) > now_utc)
-        )
+        w5_fresh, _, _ = _evaluate_window_freshness(w5, now_utc=now_utc)
+        ww_fresh, _, _ = _evaluate_window_freshness(ww, now_utc=now_utc)
         if snap.last_known_exhausted and not (w5_fresh and ww_fresh):
             return False, "previously_exhausted_unknown"
 
